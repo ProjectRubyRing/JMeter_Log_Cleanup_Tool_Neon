@@ -1,0 +1,534 @@
+#!/bin/bash
+# ==============================================================================
+# test_cleanup_logs.sh
+# cleanup_logs.sh 向けの自動検証テストスイート (Linux / Bash 5.1+)
+# ==============================================================================
+
+set -euo pipefail
+
+SCRIPT_DIR="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd -P)"
+PROJECT_ROOT="$(dirname -- "$SCRIPT_DIR")"
+TARGET_SCRIPT="${PROJECT_ROOT}/cleanup_logs.sh"
+
+PASS_COUNT=0
+FAIL_COUNT=0
+
+# テスト用ルート一時ディレクトリ
+TEST_ROOT="$(mktemp -d)"
+cleanup_test_root() {
+  # 権限テストで変更したパーミッションを戻してから削除
+  chmod -R u+rwx "$TEST_ROOT" 2>/dev/null || true
+  rm -rf -- "$TEST_ROOT"
+}
+trap cleanup_test_root EXIT
+
+TODAY="$(date +%Y-%m-%d)"
+YESTERDAY="$(date -d 'yesterday' +%Y-%m-%d)"
+TWO_DAYS_AGO="$(date -d '2 days ago' +%Y-%m-%d)"
+TOMORROW="$(date -d 'tomorrow' +%Y-%m-%d)"
+
+pass() {
+  PASS_COUNT=$(( PASS_COUNT + 1 ))
+  printf '[PASS] %s\n' "$1"
+}
+
+fail() {
+  FAIL_COUNT=$(( FAIL_COUNT + 1 ))
+  printf '[FAIL] %s\n' "$1" >&2
+}
+
+assert_exists() {
+  local p="$1" msg="$2"
+  if [[ -e "$p" || -L "$p" ]]; then
+    pass "$msg"
+  else
+    fail "$msg (存在しません: $p)"
+  fi
+}
+
+assert_not_exists() {
+  local p="$1" msg="$2"
+  if [[ ! -e "$p" && ! -L "$p" ]]; then
+    pass "$msg"
+  else
+    fail "$msg (まだ存在しています: $p)"
+  fi
+}
+
+assert_contains() {
+  local haystack="$1" needle="$2" msg="$3"
+  if grep -Fq -- "$needle" <<< "$haystack"; then
+    pass "$msg"
+  else
+    fail "$msg (期待文字列が見つかりません: $needle)"
+  fi
+}
+
+assert_not_contains() {
+  local haystack="$1" needle="$2" msg="$3"
+  if ! grep -Fq -- "$needle" <<< "$haystack"; then
+    pass "$msg"
+  else
+    fail "$msg (含まれてはいけない文字列が含まれています: $needle)"
+  fi
+}
+
+assert_file_contains() {
+  local file="$1" needle="$2" msg="$3"
+  if grep -Fq -- "$needle" "$file"; then
+    pass "$msg"
+  else
+    fail "$msg (ファイル $file に期待文字列なし: $needle)"
+  fi
+}
+
+assert_file_not_contains() {
+  local file="$1" needle="$2" msg="$3"
+  if ! grep -Fq -- "$needle" "$file"; then
+    pass "$msg"
+  else
+    fail "$msg (ファイル $file に不要文字列あり: $needle)"
+  fi
+}
+
+assert_eq() {
+  local actual="$1" expected="$2" msg="$3"
+  if [[ "$actual" == "$expected" ]]; then
+    pass "$msg"
+  else
+    fail "$msg (actual=[$actual], expected=[$expected])"
+  fi
+}
+
+make_old_file() {
+  local p="$1" ts="${2:-${YESTERDAY} 23:59:59.999999999}"
+  mkdir -p -- "$(dirname -- "$p")"
+  printf 'dummy log data for %s\n' "$p" > "$p"
+  touch -d "$ts" -- "$p"
+}
+
+make_today_file() {
+  local p="$1" ts="${2:-${TODAY} 00:00:00.000000000}"
+  mkdir -p -- "$(dirname -- "$p")"
+  printf 'today log data for %s\n' "$p" > "$p"
+  touch -d "$ts" -- "$p"
+}
+
+make_old_symlink() {
+  local target="$1" linkpath="$2"
+  mkdir -p -- "$(dirname -- "$linkpath")"
+  ln -s -- "$target" "$linkpath"
+  touch -h -d "${TWO_DAYS_AGO} 10:00:00" -- "$linkpath"
+}
+
+# ==============================================================================
+# Test 1: フル機能 E2E テスト (削除実行 = y)
+# ==============================================================================
+run_test_1_full_e2e() {
+  printf '\n=== Test 1: フル機能 E2E テスト (削除実行) ===\n'
+  local base="${TEST_ROOT}/t1/mnt/logs"
+  local out_dir="${TEST_ROOT}/t1/out"
+
+  # 8サービス全ディレクトリを作成
+  local tier svc
+  for tier in front back; do
+    for svc in intra-web intra-api sf-api inter-api; do
+      mkdir -p -- "${base}/${tier}/logs/${svc}/mid"
+    done
+  done
+
+  # --- front/logs/intra-web ---
+  local iw="${base}/front/logs/intra-web"
+  # non-mid: 旧ファイル (昨日23:59:59.999999999境界含む), ネスト配下, sub/mid/old.log
+  make_old_file "${iw}/access_yest_end.log" "${YESTERDAY} 23:59:59.999999999"
+  make_old_file "${iw}/sub/nested_old.log" "${TWO_DAYS_AGO} 12:00:00"
+  make_old_file "${iw}/sub/mid/non_toplevel_mid_old.log" "${TWO_DAYS_AGO} 12:00:00"
+  # non-mid: 本日ファイル (00:00:00.000000000境界, +1ns, 未来)
+  make_today_file "${iw}/access_today_exact_zero.log" "${TODAY} 00:00:00.000000000"
+  make_today_file "${iw}/access_today_plus_1ns.log" "${TODAY} 00:00:00.000000001"
+  make_today_file "${iw}/access_future.log" "${TOMORROW} 01:00:00"
+
+  # mid: current 相対リンク -> 20261125_active (中身はすべて旧ファイルでも保護)
+  make_old_file "${iw}/mid/20261125_active/active_old.log" "${TWO_DAYS_AGO} 08:00:00"
+  make_old_file "${iw}/mid/20261125_active/deep/active_deep_old.log" "${TWO_DAYS_AGO} 08:00:00"
+  make_old_symlink "20261125_active" "${iw}/mid/current"
+
+  # mid: 同名プレフィックスだが別ディレクトリ (20261125_active_extra -> 誤保護せず削除!)
+  make_old_file "${iw}/mid/20261125_active_extra/old_extra.log" "${TWO_DAYS_AGO} 08:00:00"
+
+  # mid: 多階層すべて旧ファイル -> ファイルと全親ディレクトリ(a/b/c/d)を削除、mid自体は残存
+  make_old_file "${iw}/mid/a/b/c/d/deep_old.log" "${TWO_DAYS_AGO} 08:00:00"
+
+  # mid: 混在ディレクトリ (old + today -> oldのみ削除、ディレクトリ残存)
+  make_old_file "${iw}/mid/mixed/old_in_mixed.log" "${TWO_DAYS_AGO} 08:00:00"
+  make_today_file "${iw}/mid/mixed/today_in_mixed.log" "${TODAY} 01:00:00"
+  # mid: mixed配下の旧サブディレクトリ -> サブディレクトリは空になり削除、mixedは残存
+  make_old_file "${iw}/mid/mixed/old_sub/old_sub_file.log" "${TWO_DAYS_AGO} 08:00:00"
+
+  # mid: もともと空の旧ディレクトリ -> 削除
+  mkdir -p -- "${iw}/mid/empty_old_dir"
+  touch -d "${TWO_DAYS_AGO} 05:00:00" -- "${iw}/mid/empty_old_dir"
+
+  # mid: もともと空の本日ディレクトリ -> 保持
+  mkdir -p -- "${iw}/mid/empty_today_dir"
+  touch -d "${TODAY} 00:00:00" -- "${iw}/mid/empty_today_dir"
+
+  # mid: 旧ファイル + もともと空の旧サブディレクトリ -> 両方削除され親も削除
+  make_old_file "${iw}/mid/old_with_empty_old_sub/f.log" "${TWO_DAYS_AGO} 05:00:00"
+  mkdir -p -- "${iw}/mid/old_with_empty_old_sub/empty_sub"
+  touch -d "${TWO_DAYS_AGO} 05:00:00" -- "${iw}/mid/old_with_empty_old_sub/empty_sub"
+
+  # mid: 旧ファイル + もともと空の本日サブディレクトリ -> 旧ファイルのみ削除、本日サブと親は保持
+  make_old_file "${iw}/mid/old_with_empty_today_sub/f.log" "${TWO_DAYS_AGO} 05:00:00"
+  mkdir -p -- "${iw}/mid/old_with_empty_today_sub/today_sub"
+  touch -d "${TODAY} 00:00:01" -- "${iw}/mid/old_with_empty_today_sub/today_sub"
+
+  # mid: 隠しファイル (旧ドットファイル vs 本日ドットファイル)
+  make_old_file "${iw}/mid/hidden_old_dir/.old_dot" "${TWO_DAYS_AGO} 05:00:00"
+  make_today_file "${iw}/mid/hidden_today_dir/.today_dot" "${TODAY} 00:00:00"
+
+  # mid: current以外の旧シンボリックリンクと本日シンボリックリンク
+  make_old_symlink "dummy_target" "${iw}/mid/old_link_dir/stale_link"
+  mkdir -p -- "${iw}/mid/today_link_dir"
+  ln -s -- "dummy_target" "${iw}/mid/today_link_dir/fresh_link"
+  touch -h -d "${TODAY} 01:00:00" -- "${iw}/mid/today_link_dir/fresh_link"
+
+  # --- front/logs/intra-api: 絶対パス current + 空ディレクトリをcurrentが指すケース ---
+  local ia="${base}/front/logs/intra-api"
+  mkdir -p -- "${ia}/mid/empty_current_target"
+  touch -d "${TWO_DAYS_AGO} 05:00:00" -- "${ia}/mid/empty_current_target"
+  make_old_symlink "${ia}/mid/empty_current_target" "${ia}/mid/current"
+  make_old_file "${ia}/app_old.log" "${TWO_DAYS_AGO} 05:00:00"
+
+  # --- front/logs/sf-api: 多段シンボリックリンク current -> latest -> actual_run ---
+  local sf="${base}/front/logs/sf-api"
+  make_old_file "${sf}/mid/actual_run/sf_active_old.log" "${TWO_DAYS_AGO} 05:00:00"
+  make_old_symlink "actual_run" "${sf}/mid/latest_link"
+  make_old_symlink "latest_link" "${sf}/mid/current"
+  make_old_file "${sf}/mid/obsolete_run/sf_old.log" "${TWO_DAYS_AGO} 05:00:00"
+
+  # --- back/logs/inter-api: back配下の non-mid と mid + ネストされた current ---
+  local bi="${base}/back/logs/inter-api"
+  make_old_file "${bi}/back_old.log" "${YESTERDAY} 23:59:59"
+  make_today_file "${bi}/back_today.log" "${TODAY} 00:00:00"
+  make_old_file "${bi}/mid/task1/protected_dir/p.log" "${TWO_DAYS_AGO} 05:00:00"
+  make_old_symlink "protected_dir" "${bi}/mid/task1/current"
+  make_old_file "${bi}/mid/task1/old_run/o.log" "${TWO_DAYS_AGO} 05:00:00"
+  make_old_file "${bi}/mid/task2/old_run2/o2.log" "${TWO_DAYS_AGO} 05:00:00"
+
+  # 実行 (確認に 'y' で応答)
+  local stdout_out
+  stdout_out="$(printf 'y\n' | bash "$TARGET_SCRIPT" -d "$base" -o "$out_dir")"
+  local report="${out_dir}/delete_target_list.txt"
+
+  # 画面出力検証
+  assert_contains "$stdout_out" "${base}/front/logs/intra-web" "画面出力: front/intra-web 表示"
+  assert_contains "$stdout_out" "${base}/front/logs/intra-api" "画面出力: front/intra-api 表示"
+  assert_contains "$stdout_out" "${base}/front/logs/sf-api" "画面出力: front/sf-api 表示"
+  assert_contains "$stdout_out" "${base}/front/logs/inter-api" "画面出力: front/inter-api 表示"
+  assert_contains "$stdout_out" "${base}/back/logs/inter-api" "画面出力: back/inter-api 表示"
+  assert_contains "$stdout_out" "current シンボリックリンクは削除対象としません" "画面出力: currentリンク除外メッセージ"
+  assert_contains "$stdout_out" "current シンボリックリンクの指すディレクトリとそのディレクトリ配下のファイル群はすべて削除対象としません" "画面出力: currentリンク先除外メッセージ"
+  assert_contains "$stdout_out" "削除前のディスク容量" "画面出力: 削除前ディスク容量"
+  assert_contains "$stdout_out" "指定されたディレクトリに削除対象一覧ファイルを出力しました" "画面出力: 出力完了通知"
+  assert_contains "$stdout_out" "$report" "画面出力: 出力ファイルパス表示"
+  assert_contains "$stdout_out" "削除後のディスク容量" "画面出力: 削除後ディスク容量"
+
+  # 出力順序の検証 (current除外説明 -> ファイル出力通知 -> 削除確認プロンプト -> 削除後ディスク容量)
+  local line_current line_outmsg line_prompt line_after
+  line_current="$(grep -n -F 'current シンボリックリンクは削除対象としません' <<< "$stdout_out" | head -n1 | cut -d: -f1)"
+  line_outmsg="$(grep -n -F '指定されたディレクトリに削除対象一覧ファイルを出力しました' <<< "$stdout_out" | head -n1 | cut -d: -f1)"
+  line_prompt="$(grep -n -F 'を削除しますか？' <<< "$stdout_out" | head -n1 | cut -d: -f1)"
+  line_after="$(grep -n -F '削除後のディスク容量' <<< "$stdout_out" | head -n1 | cut -d: -f1)"
+  if (( line_current < line_outmsg && line_outmsg < line_prompt && line_prompt < line_after )); then
+    pass "画面出力の表示順序が要件通り (除外説明 -> ファイル出力通知 -> 削除確認 -> 削除後容量)"
+  else
+    fail "画面出力の表示順序不正 (current=$line_current, out=$line_outmsg, prompt=$line_prompt, after=$line_after)"
+  fi
+
+  # レポートファイル検証
+  assert_exists "$report" "レポートファイル生成確認"
+  assert_file_contains "$report" "削除対象ファイル総数    : 16 件" "レポート: 削除対象ファイル総数が厳密に16件"
+  assert_file_contains "$report" "削除対象ディレクトリ総数: 15 件" "レポート: 削除対象ディレクトリ総数が厳密に15件"
+  assert_file_contains "$report" "削除済みファイル数      : 16 件 (スキップ: 0 件, 失敗: 0 件)" "レポート: 実削除ファイル数が厳密に16件"
+  assert_file_contains "$report" "削除済みディレクトリ数  : 15 件 (スキップ: 0 件, 失敗: 0 件)" "レポート: 実削除ディレクトリ数が厳密に15件"
+  assert_file_contains "$report" "[削除前のディスク容量]" "レポート: 削除前ディスク容量あり"
+  assert_file_contains "$report" "[削除後のディスク容量]" "レポート: 削除後ディスク容量あり"
+  assert_file_contains "$report" "${iw}/access_yest_end.log" "レポート: non-mid 昨日境界ファイル記載"
+  assert_file_contains "$report" "${iw}/sub/mid/non_toplevel_mid_old.log" "レポート: sub/mid配下の旧ファイル記載"
+  assert_file_contains "$report" "${iw}/mid/a/b/c/d/deep_old.log" "レポート: mid多階層旧ファイル記載"
+  assert_file_contains "$report" "${iw}/mid/a/b/c/d" "レポート: mid多階層空ディレクトリ記載"
+  assert_file_not_contains "$report" "${iw}/access_today_exact_zero.log" "レポート: 本日00:00:00境界ファイル除外"
+  assert_file_not_contains "$report" "${iw}/mid/20261125_active/active_old.log" "レポート: current配下ファイル除外"
+  assert_file_not_contains "$report" "${sf}/mid/actual_run/sf_active_old.log" "レポート: 多段current配下ファイル除外"
+  assert_file_not_contains "$report" "${sf}/mid/latest_link" "レポート: 多段current中間リンク除外"
+
+  # ファイルシステム実状態検証: 削除されたはずのもの
+  assert_not_exists "${iw}/access_yest_end.log" "実削除: non-mid 昨日23:59:59.999999999 ファイル削除"
+  assert_not_exists "${iw}/sub/nested_old.log" "実削除: non-mid ネスト旧ファイル削除"
+  assert_not_exists "${iw}/sub/mid/non_toplevel_mid_old.log" "実削除: non-mid sub/mid旧ファイル削除"
+  assert_not_exists "${iw}/mid/20261125_active_extra" "実削除: 同名プレフィックス別ディレクトリ削除"
+  assert_not_exists "${iw}/mid/a" "実削除: mid多階層 a/b/c/d すべて削除"
+  assert_not_exists "${iw}/mid/mixed/old_in_mixed.log" "実削除: mixed内旧ファイル削除"
+  assert_not_exists "${iw}/mid/mixed/old_sub" "実削除: mixed内空サブディレクトリ削除"
+  assert_not_exists "${iw}/mid/empty_old_dir" "実削除: もともと空の旧ディレクトリ削除"
+  assert_not_exists "${iw}/mid/old_with_empty_old_sub" "実削除: 旧ファイル+空旧サブの親削除"
+  assert_not_exists "${iw}/mid/old_with_empty_today_sub/f.log" "実削除: 本日空サブ同居の旧ファイル削除"
+  assert_not_exists "${iw}/mid/hidden_old_dir" "実削除: 隠し旧ファイルと親ディレクトリ削除"
+  assert_not_exists "${iw}/mid/old_link_dir" "実削除: current以外の旧リンクと親ディレクトリ削除"
+  assert_not_exists "${ia}/app_old.log" "実削除: intra-api non-mid旧ファイル削除"
+  assert_not_exists "${sf}/mid/obsolete_run" "実削除: sf-api mid旧ディレクトリ削除"
+  assert_not_exists "${bi}/back_old.log" "実削除: back/inter-api non-mid旧ファイル削除"
+  assert_not_exists "${bi}/mid/task1/old_run" "実削除: back/inter-api mid task1/old_run削除"
+  assert_not_exists "${bi}/mid/task2" "実削除: back/inter-api mid task2全削除"
+
+  # ファイルシステム実状態検証: 保持されるべきもの
+  assert_exists "${iw}/sub" "保持: non-mid ディレクトリ sub は空でも削除しない"
+  assert_exists "${iw}/sub/mid" "保持: non-mid ディレクトリ sub/mid は空でも削除しない"
+  assert_exists "${iw}/access_today_exact_zero.log" "保持: 本日00:00:00.000000000境界ファイル"
+  assert_exists "${iw}/access_today_plus_1ns.log" "保持: 本日00:00:00.000000001ファイル"
+  assert_exists "${iw}/access_future.log" "保持: 未来タイムスタンプファイル"
+  assert_exists "${iw}/mid" "保持: midディレクトリ自体は削除しない"
+  assert_exists "${iw}/mid/current" "保持: currentシンボリックリンク自体"
+  assert_exists "${iw}/mid/20261125_active/active_old.log" "保持: currentリンク先ディレクトリの旧ファイル"
+  assert_exists "${iw}/mid/20261125_active/deep/active_deep_old.log" "保持: currentリンク先サブディレクトリの旧ファイル"
+  assert_exists "${iw}/mid/mixed" "保持: 本日ファイルが残るmixedディレクトリ"
+  assert_exists "${iw}/mid/mixed/today_in_mixed.log" "保持: mixed内本日ファイル"
+  assert_exists "${iw}/mid/empty_today_dir" "保持: 本日作成の空ディレクトリ"
+  assert_exists "${iw}/mid/old_with_empty_today_sub/today_sub" "保持: 本日作成の空サブディレクトリ"
+  assert_exists "${iw}/mid/hidden_today_dir/.today_dot" "保持: 本日隠しファイルと親ディレクトリ"
+  assert_exists "${iw}/mid/today_link_dir/fresh_link" "保持: 本日シンボリックリンクと親ディレクトリ"
+  assert_exists "${ia}/mid/current" "保持: intra-api 絶対パスcurrentリンク"
+  assert_exists "${ia}/mid/empty_current_target" "保持: currentが指す空の旧ディレクトリ"
+  assert_exists "${sf}/mid/current" "保持: sf-api 多段currentリンク"
+  assert_exists "${sf}/mid/latest_link" "保持: sf-api 多段current中間リンク"
+  assert_exists "${sf}/mid/actual_run/sf_active_old.log" "保持: sf-api 多段current最終リンク先ファイル"
+  assert_exists "${bi}/back_today.log" "保持: back/inter-api 本日ファイル"
+  assert_exists "${bi}/mid/task1" "保持: ネストcurrentが残る親ディレクトリ task1"
+  assert_exists "${bi}/mid/task1/current" "保持: ネストcurrentリンク"
+  assert_exists "${bi}/mid/task1/protected_dir/p.log" "保持: ネストcurrentリンク先ファイル"
+}
+
+# ==============================================================================
+# Test 2: キャンセル応答 (n / 空Enter / EOF) で何も削除されないこと
+# ==============================================================================
+run_test_2_cancel() {
+  printf '\n=== Test 2: 削除キャンセル (n / 空Enter / EOF) ===\n'
+  local base="${TEST_ROOT}/t2/logs"
+  local out_dir="${TEST_ROOT}/t2/out"
+  make_old_file "${base}/front/logs/intra-web/old.log" "${TWO_DAYS_AGO} 00:00:00"
+  make_old_file "${base}/back/logs/sf-api/mid/old_dir/old_mid.log" "${TWO_DAYS_AGO} 00:00:00"
+
+  local resp out
+  for resp in "n" "" "EOF"; do
+    if [[ "$resp" == "EOF" ]]; then
+      out="$(bash "$TARGET_SCRIPT" -d "$base" -o "$out_dir" < /dev/null)"
+    else
+      out="$(printf '%s\n' "$resp" | bash "$TARGET_SCRIPT" -d "$base" -o "$out_dir")"
+    fi
+    assert_contains "$out" "削除をキャンセルしました" "応答[$resp]: キャンセルメッセージ表示"
+    assert_exists "${base}/front/logs/intra-web/old.log" "応答[$resp]: non-mid旧ファイルが残存"
+    assert_exists "${base}/back/logs/sf-api/mid/old_dir/old_mid.log" "応答[$resp]: mid旧ファイルが残存"
+    assert_file_contains "${out_dir}/delete_target_list.txt" "${base}/front/logs/intra-web/old.log" "応答[$resp]: 対象一覧ファイルは出力済み"
+    assert_file_contains "${out_dir}/delete_target_list.txt" "キャンセル" "応答[$resp]: キャンセル記録あり"
+  done
+}
+
+# ==============================================================================
+# Test 3: デフォルト出力先 (スクリプト配置ディレクトリ) と上書き挙動
+# ==============================================================================
+run_test_3_default_output_and_overwrite() {
+  printf '\n=== Test 3: デフォルト出力先 (スクリプト配置先) と上書き ===\n'
+  local tool_dir="${TEST_ROOT}/t3/tool_dir"
+  local work_dir="${TEST_ROOT}/t3/work_dir"
+  local base="${TEST_ROOT}/t3/logs"
+  mkdir -p -- "$tool_dir" "$work_dir"
+  cp -- "$TARGET_SCRIPT" "${tool_dir}/cleanup_logs.sh"
+  chmod +x -- "${tool_dir}/cleanup_logs.sh"
+
+  # 同名の既存ファイルを配置
+  printf 'STALE_OLD_CONTENT_MUST_BE_OVERWRITTEN\n' > "${tool_dir}/delete_target_list.txt"
+  make_old_file "${base}/front/logs/intra-web/old1.log" "${TWO_DAYS_AGO} 00:00:00"
+
+  # 別ディレクトリから -o なしで実行
+  (cd -- "$work_dir" && printf 'n\n' | "${tool_dir}/cleanup_logs.sh" -d "$base" > /dev/null)
+
+  assert_exists "${tool_dir}/delete_target_list.txt" "デフォルト出力先: スクリプト配置ディレクトリに出力"
+  assert_not_exists "${work_dir}/delete_target_list.txt" "デフォルト出力先: カレント作業ディレクトリには出力しない"
+  assert_file_not_contains "${tool_dir}/delete_target_list.txt" "STALE_OLD_CONTENT_MUST_BE_OVERWRITTEN" "同名ファイル上書き: 旧内容が完全に消去されている"
+  assert_file_contains "${tool_dir}/delete_target_list.txt" "${base}/front/logs/intra-web/old1.log" "同名ファイル上書き: 新内容が書き込まれている"
+}
+
+# ==============================================================================
+# Test 4: 特殊文字を含むパス・ファイル名 (スペース, [], クォート, 先頭ハイフン, 日本語)
+# ==============================================================================
+run_test_4_special_chars() {
+  printf '\n=== Test 4: 特殊文字・スペース・日本語・グロブ文字耐性 ===\n'
+  local base="${TEST_ROOT}/t4/dir with [brackets] space/logs"
+  local out_dir="${TEST_ROOT}/t4/out dir"
+  local svc="${base}/front/logs/intra-web"
+
+  make_old_file "${svc}/file with spaces.log" "${TWO_DAYS_AGO} 00:00:00"
+  make_old_file "${svc}/-leading-dash.log" "${TWO_DAYS_AGO} 00:00:00"
+  make_old_file "${svc}/日本語ログ_旧.log" "${TWO_DAYS_AGO} 00:00:00"
+  make_old_file "${svc}/mid/dir [\$(echo PWN)] name/old 'quoted' \"file\".log" "${TWO_DAYS_AGO} 00:00:00"
+  make_old_file "${svc}/mid/active [dir]/keep me.log" "${TWO_DAYS_AGO} 00:00:00"
+  make_old_symlink "active [dir]" "${svc}/mid/current"
+
+  local out
+  out="$(printf 'y\n' | bash "$TARGET_SCRIPT" -d "$base" -o "$out_dir")"
+  assert_not_contains "$out" "PWN" "コマンドインジェクションが発生していないこと"
+  assert_not_exists "${svc}/file with spaces.log" "スペース入りファイル削除"
+  assert_not_exists "${svc}/-leading-dash.log" "先頭ハイフンファイル削除"
+  assert_not_exists "${svc}/日本語ログ_旧.log" "日本語ファイル削除"
+  assert_not_exists "${svc}/mid/dir [\$(echo PWN)] name" "グロブ・コマンド置換文字入りディレクトリ削除"
+  assert_exists "${svc}/mid/active [dir]/keep me.log" "ブラケット入りcurrentリンク先保護"
+}
+
+# ==============================================================================
+# Test 5: シンボリックリンク BASE_DIR / 壊れた current / 循環 current / mid外を指す current
+# ==============================================================================
+run_test_5_symlink_edge_cases() {
+  printf '\n=== Test 5: シンボリックリンク異常系・境界ケース ===\n'
+  local real_base="${TEST_ROOT}/t5/real_logs"
+  local link_base="${TEST_ROOT}/t5/link_logs"
+  local out_dir="${TEST_ROOT}/t5/out"
+
+  mkdir -p -- "${real_base}/front/logs/intra-web/mid"
+  mkdir -p -- "${real_base}/front/logs/intra-api/mid"
+  mkdir -p -- "${real_base}/front/logs/sf-api/mid"
+  mkdir -p -- "${real_base}/front/logs/inter-api/mid"
+  ln -s -- "$real_base" "$link_base"
+
+  # 1. シンボリックリンク BASE_DIR 経由での通常 current 保護
+  make_old_file "${real_base}/front/logs/intra-web/mid/active_real/a.log" "${TWO_DAYS_AGO} 00:00:00"
+  make_old_symlink "${real_base}/front/logs/intra-web/mid/active_real" "${real_base}/front/logs/intra-web/mid/current"
+  make_old_file "${real_base}/front/logs/intra-web/mid/old_real/b.log" "${TWO_DAYS_AGO} 00:00:00"
+
+  # 2. リンク先が存在しない壊れた current (リンク自体は保護、エラー停止しない)
+  make_old_symlink "nonexistent_target_dir" "${real_base}/front/logs/intra-api/mid/current"
+  make_old_file "${real_base}/front/logs/intra-api/mid/old_dir/c.log" "${TWO_DAYS_AGO} 00:00:00"
+
+  # 3. 循環 current (current -> loop_a -> current) (無限ループせず保護)
+  make_old_symlink "loop_a" "${real_base}/front/logs/sf-api/mid/current"
+  make_old_symlink "current" "${real_base}/front/logs/sf-api/mid/loop_a"
+  make_old_file "${real_base}/front/logs/sf-api/mid/old_sf/d.log" "${TWO_DAYS_AGO} 00:00:00"
+
+  # 4. mid外のディレクトリを指す current (non-mid配下のリンク先ファイルも保護!)
+  make_old_file "${real_base}/front/logs/inter-api/outside_active/keep_outside.log" "${TWO_DAYS_AGO} 00:00:00"
+  make_old_symlink "../outside_active" "${real_base}/front/logs/inter-api/mid/current"
+  make_old_file "${real_base}/front/logs/inter-api/outside_old.log" "${TWO_DAYS_AGO} 00:00:00"
+
+  local out
+  out="$(printf 'y\n' | bash "$TARGET_SCRIPT" -d "$link_base" -o "$out_dir" 2>&1)"
+
+  assert_exists "${real_base}/front/logs/intra-web/mid/active_real/a.log" "symlink BASE_DIR経由でもcurrent配下保護"
+  assert_not_exists "${real_base}/front/logs/intra-web/mid/old_real" "symlink BASE_DIR経由で旧ディレクトリ削除"
+  assert_exists "${real_base}/front/logs/intra-api/mid/current" "壊れたcurrentリンク自体は保持"
+  assert_not_exists "${real_base}/front/logs/intra-api/mid/old_dir" "壊れたcurrent共存でも他旧ディレクトリ削除"
+  assert_exists "${real_base}/front/logs/sf-api/mid/current" "循環currentリンク保持"
+  assert_exists "${real_base}/front/logs/sf-api/mid/loop_a" "循環current中間リンク保持"
+  assert_not_exists "${real_base}/front/logs/sf-api/mid/old_sf" "循環current共存でも他旧ディレクトリ削除"
+  assert_exists "${real_base}/front/logs/inter-api/outside_active/keep_outside.log" "mid外を指すcurrentリンク先ファイル保護"
+  assert_not_exists "${real_base}/front/logs/inter-api/outside_old.log" "mid外非保護旧ファイル削除"
+  assert_contains "$out" "循環シンボリックリンク" "循環シンボリックリンク警告出力"
+}
+
+# ==============================================================================
+# Test 6: 一部ディレクトリ欠損・削除対象 0 件・自己保護テスト
+# ==============================================================================
+run_test_6_zero_targets_and_self_protection() {
+  printf '\n=== Test 6: ディレクトリ欠損・削除対象0件・スクリプト自己保護 ===\n'
+  local base="${TEST_ROOT}/t6/logs"
+  local svc="${base}/front/logs/intra-web"
+  mkdir -p -- "$svc"
+  make_today_file "${svc}/today_only.log" "${TODAY} 00:00:00"
+
+  # スクリプト本体と出力ファイルをスキャン対象ディレクトリ内に配置し、旧タイムスタンプを付与
+  cp -- "$TARGET_SCRIPT" "${svc}/cleanup_logs.sh"
+  chmod +x -- "${svc}/cleanup_logs.sh"
+  touch -d "${TWO_DAYS_AGO} 00:00:00" -- "${svc}/cleanup_logs.sh"
+  printf 'old report\n' > "${svc}/delete_target_list.txt"
+  touch -d "${TWO_DAYS_AGO} 00:00:00" -- "${svc}/delete_target_list.txt"
+
+  local out
+  out="$("${svc}/cleanup_logs.sh" -d "$base")"
+  assert_contains "$out" "削除対象のファイルおよびディレクトリはありません" "0件時スキップメッセージ表示"
+  assert_contains "$out" "[ディレクトリなし]" "存在しないサービスの注記表示"
+  assert_exists "${svc}/cleanup_logs.sh" "スクリプト本体は自己保護で削除対象外"
+  assert_exists "${svc}/delete_target_list.txt" "出力ファイル自身も自己保護で削除対象外"
+  assert_file_not_contains "${svc}/delete_target_list.txt" "old report" "0件でも既存出力ファイルは上書きされる"
+}
+
+# ==============================================================================
+# Test 7: 引数バリデーション・権限エラー時の部分的失敗ハンドリング
+# ==============================================================================
+run_test_7_errors_and_permissions() {
+  printf '\n=== Test 7: 引数エラー・権限エラーハンドリング ===\n'
+  local rc
+
+  # --help は exit 0
+  rc=0
+  bash "$TARGET_SCRIPT" --help > /dev/null 2>&1 || rc=$?
+  assert_eq "$rc" "0" "--help は exit 0"
+
+  # 存在しないベースディレクトリ -> exit 1
+  rc=0
+  bash "$TARGET_SCRIPT" -d "${TEST_ROOT}/no_such_dir" > /dev/null 2>&1 || rc=$?
+  assert_eq "$rc" "1" "存在しないベースディレクトリは exit 1"
+
+  # 出力ファイル名にスラッシュ -> exit 2
+  rc=0
+  bash "$TARGET_SCRIPT" -d "$TEST_ROOT" -f "sub/out.txt" > /dev/null 2>&1 || rc=$?
+  assert_eq "$rc" "2" "-f にパス区切り文字は exit 2"
+
+  # 不明オプション -> exit 2
+  rc=0
+  bash "$TARGET_SCRIPT" --unknown-flag > /dev/null 2>&1 || rc=$?
+  assert_eq "$rc" "2" "不明オプションは exit 2"
+
+  # 値欠落 -> exit 2
+  rc=0
+  bash "$TARGET_SCRIPT" -d > /dev/null 2>&1 || rc=$?
+  assert_eq "$rc" "2" "オプション値欠落は exit 2"
+
+  # 非root環境での削除失敗 (親ディレクトリ書き込み不可) -> 継続実行 + 削除後容量出力 + 非0終了
+  if (( EUID != 0 )); then
+    local base="${TEST_ROOT}/t7/logs"
+    local out_dir="${TEST_ROOT}/t7/out"
+    make_old_file "${base}/front/logs/intra-web/ro_dir/locked.log" "${TWO_DAYS_AGO} 00:00:00"
+    make_old_file "${base}/front/logs/intra-web/ok_old.log" "${TWO_DAYS_AGO} 00:00:00"
+    chmod 555 -- "${base}/front/logs/intra-web/ro_dir"
+
+    rc=0
+    local out
+    out="$(printf 'y\n' | bash "$TARGET_SCRIPT" -d "$base" -o "$out_dir" 2>&1)" || rc=$?
+    chmod 755 -- "${base}/front/logs/intra-web/ro_dir"
+
+    assert_eq "$rc" "1" "削除権限エラー発生時は exit 1"
+    assert_not_exists "${base}/front/logs/intra-web/ok_old.log" "権限エラーがあっても他の対象ファイルは削除継続"
+    assert_exists "${base}/front/logs/intra-web/ro_dir/locked.log" "権限なしファイルは残存"
+    assert_contains "$out" "削除後のディスク容量" "部分失敗時でも削除後ディスク容量を出力"
+    assert_file_contains "${out_dir}/delete_target_list.txt" "[削除後のディスク容量]" "部分失敗時でもレポートに削除後ディスク容量を追記"
+  fi
+}
+
+# ==============================================================================
+# テスト実行
+# ==============================================================================
+run_test_1_full_e2e
+run_test_2_cancel
+run_test_3_default_output_and_overwrite
+run_test_4_special_chars
+run_test_5_symlink_edge_cases
+run_test_6_zero_targets_and_self_protection
+run_test_7_errors_and_permissions
+
+printf '\n================================================================================\n'
+printf 'テスト結果サマリ: PASS=%d, FAIL=%d\n' "$PASS_COUNT" "$FAIL_COUNT"
+printf '================================================================================\n'
+
+if (( FAIL_COUNT > 0 )); then
+  exit 1
+fi
+exit 0
