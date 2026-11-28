@@ -2,6 +2,8 @@
 # ==============================================================================
 # cleanup_logs.sh
 # RHEL 9.8 環境向け ログファイル・空ディレクトリ削除スクリプト (シェルスクリプト単体動作)
+# 削除対象一覧に加え、ベースディレクトリ配下のディレクトリ構造、ファイルサイズ、
+# ディレクトリサイズ、ECSサービス別情報を同一テキストへ出力する。
 #
 # 対象ディレクトリ構成:
 #   <BASE_DIR>/front/logs/<ecsサービス名>
@@ -68,6 +70,10 @@ declare -a ALL_DEL_DIRS=() # find -depth の順 (深い階層から親の順) �
 
 SCAN_WARNINGS=0
 
+# ディレクトリ構造・サイズ一覧 (レポート内 TSV。削除実行前のスナップショット)
+declare -a INV_SERVICE_ROWS=()
+declare -a INV_ENTRY_ROWS=()
+
 # ------------------------------------------------------------------------------
 # ヘルプ表示
 # ------------------------------------------------------------------------------
@@ -87,6 +93,11 @@ usage() {
 
 対象 ECS サービス:
   ${ECS_SERVICES[*]}
+
+出力ファイル:
+  削除対象一覧、ディスク容量に加え、ベースディレクトリ配下のディレクトリ構造、
+  ファイルサイズ、ディレクトリサイズ、ECSサービス別情報を同一テキストへ書き出します。
+  サイズは削除実行前のスナップショットです。
 EOF
 }
 
@@ -611,6 +622,316 @@ format_service_summary() {
 }
 
 # ------------------------------------------------------------------------------
+# TSV フィールドのエスケープ (\ -> \\, TAB/LF/CR -> \t \n \r)
+# ------------------------------------------------------------------------------
+tsv_escape() {
+  local s="${1-}"
+  s="${s//\\/\\\\}"
+  s="${s//$'\t'/\\t}"
+  s="${s//$'\n'/\\n}"
+  s="${s//$'\r'/\\r}"
+  printf '%s' "$s"
+}
+
+# ------------------------------------------------------------------------------
+# 見かけバイト数の概算表示 (1024 刻み、小数1桁)
+# ------------------------------------------------------------------------------
+human_bytes() {
+  local n="${1:-0}"
+  if [[ ! "$n" =~ ^[0-9]+$ ]]; then
+    printf '%s' "-"
+    return 0
+  fi
+  local -a units=('B' 'KB' 'MB' 'GB' 'TB' 'PB')
+  local i=0
+  local whole="$n"
+  local frac=0
+  while (( whole >= 1024 && i < 5 )); do
+    frac=$(( (whole % 1024) * 10 / 1024 ))
+    whole=$(( whole / 1024 ))
+    i=$(( i + 1 ))
+  done
+  if (( i == 0 )); then
+    printf '%d B' "$n"
+  else
+    printf '%d.%d %s' "$whole" "$frac" "${units[$i]}"
+  fi
+}
+
+# ------------------------------------------------------------------------------
+# レコード (0x1e 区切り、第5フィールド以降はパス) を INV_F1..INV_F5 へ分解
+# ------------------------------------------------------------------------------
+split_inventory_record() {
+  local rest="$1"
+  local rs=$'\x1e'
+  local i part
+  INV_F1=''
+  INV_F2=''
+  INV_F3=''
+  INV_F4=''
+  INV_F5=''
+  for i in 1 2 3 4; do
+    if [[ "$rest" == *"$rs"* ]]; then
+      part="${rest%%"$rs"*}"
+      rest="${rest#*"$rs"}"
+    else
+      part="$rest"
+      rest=''
+    fi
+    case "$i" in
+      1) INV_F1="$part" ;;
+      2) INV_F2="$part" ;;
+      3) INV_F3="$part" ;;
+      4) INV_F4="$part" ;;
+    esac
+  done
+  INV_F5="$rest"
+}
+
+# ------------------------------------------------------------------------------
+# BASE_DIR からの深さ (BASE_DIR 自身は 0) を INV_DEPTH に設定
+# ------------------------------------------------------------------------------
+inventory_set_depth() {
+  local path="$1"
+  local base="${BASE_DIR%/}"
+  local rel="${path#"$base"}"
+  rel="${rel#/}"
+  if [[ -z "$rel" || "$path" == "$base" ]]; then
+    INV_DEPTH=0
+    return 0
+  fi
+  local depth=1
+  local cursor="$rel"
+  while [[ "$cursor" == */* ]]; do
+    cursor="${cursor#*/}"
+    depth=$(( depth + 1 ))
+  done
+  INV_DEPTH=$depth
+}
+
+# ------------------------------------------------------------------------------
+# パスが属する ECS サービスを INV_TIER / INV_SERVICE に設定 (該当なしは -)
+# ------------------------------------------------------------------------------
+inventory_assign_service() {
+  local path="$1"
+  local base="${BASE_DIR%/}"
+  local tier service prefix
+  INV_TIER='-'
+  INV_SERVICE='-'
+  for tier in "${TIERS[@]}"; do
+    for service in "${ECS_SERVICES[@]}"; do
+      prefix="${base}/${tier}/logs/${service}"
+      if [[ "$path" == "$prefix" || "$path" == "$prefix/"* ]]; then
+        INV_TIER="$tier"
+        INV_SERVICE="$service"
+        return 0
+      fi
+    done
+  done
+}
+
+# ------------------------------------------------------------------------------
+# ベースディレクトリ配下の構造と見かけサイズを収集する (シンボリックリンクは辿らない)
+# ディレクトリサイズ = 自身の st_size + 配下すべての見かけサイズ
+# ------------------------------------------------------------------------------
+collect_size_inventory() {
+  INV_SERVICE_ROWS=()
+  INV_ENTRY_ROWS=()
+  INV_SERVICE_ROWS_HUMAN=()
+
+  local base_prefix="${BASE_DIR%/}"
+  local rs=$'\x1e'
+  local fmt="%y${rs}%s${rs}%TY-%Tm-%Td %TH:%TM:%TS${rs}%l${rs}%p\0"
+
+  declare -A OWN_SIZE=()
+  declare -A AGG_SIZE=()
+  declare -A KIND=()
+  declare -A MTIME_TEXT=()
+  declare -A LINK_TARGET=()
+  declare -A DEPTH=()
+  declare -A TIER_OF=()
+  declare -A SERVICE_OF=()
+  declare -a ALL_PATHS=()
+
+  declare -A SVC_FILES=()
+  declare -A SVC_DIRS=()
+  declare -A SVC_LINKS=()
+  declare -A SVC_OTHER=()
+  declare -A SVC_EXISTS=()
+
+  local tier service key prefix
+  for tier in "${TIERS[@]}"; do
+    for service in "${ECS_SERVICES[@]}"; do
+      key="${tier}/${service}"
+      prefix="${base_prefix}/${tier}/logs/${service}"
+      SVC_FILES["$key"]=0
+      SVC_DIRS["$key"]=0
+      SVC_LINKS["$key"]=0
+      SVC_OTHER["$key"]=0
+      if [[ -d "$prefix" ]]; then
+        SVC_EXISTS["$key"]=1
+      else
+        SVC_EXISTS["$key"]=0
+      fi
+    done
+  done
+
+  local max_depth=0
+  local record find_pid find_rc
+  find_rc=0
+  while IFS= read -r -d '' record; do
+    split_inventory_record "$record"
+    local ftype="$INV_F1"
+    local size_raw="$INV_F2"
+    local mtime_raw="$INV_F3"
+    local link_target="$INV_F4"
+    local fpath="$INV_F5"
+
+    if [[ -z "$fpath" ]]; then
+      continue
+    fi
+    if [[ -n "${OWN_SIZE["$fpath"]+x}" ]]; then
+      continue
+    fi
+    if [[ ! "$size_raw" =~ ^[0-9]+$ ]]; then
+      warn "サイズ値が不正なためインベントリからスキップしました: ${fpath}"
+      SCAN_WARNINGS=$(( SCAN_WARNINGS + 1 ))
+      continue
+    fi
+
+    local kind mtime_text
+    case "$ftype" in
+      d) kind='D' ;;
+      f) kind='F' ;;
+      l) kind='L' ;;
+      *) kind='O' ;;
+    esac
+    mtime_text="${mtime_raw%%.*}"
+
+    inventory_set_depth "$fpath"
+    inventory_assign_service "$fpath"
+
+    OWN_SIZE["$fpath"]="$size_raw"
+    AGG_SIZE["$fpath"]="$size_raw"
+    KIND["$fpath"]="$kind"
+    MTIME_TEXT["$fpath"]="$mtime_text"
+    LINK_TARGET["$fpath"]="$link_target"
+    DEPTH["$fpath"]="$INV_DEPTH"
+    TIER_OF["$fpath"]="$INV_TIER"
+    SERVICE_OF["$fpath"]="$INV_SERVICE"
+    ALL_PATHS+=("$fpath")
+
+    if (( INV_DEPTH > max_depth )); then
+      max_depth=$INV_DEPTH
+    fi
+
+    if [[ "$INV_TIER" != '-' ]]; then
+      key="${INV_TIER}/${INV_SERVICE}"
+      case "$kind" in
+        F) SVC_FILES["$key"]=$(( SVC_FILES["$key"] + 1 )) ;;
+        D) SVC_DIRS["$key"]=$(( SVC_DIRS["$key"] + 1 )) ;;
+        L) SVC_LINKS["$key"]=$(( SVC_LINKS["$key"] + 1 )) ;;
+        *) SVC_OTHER["$key"]=$(( SVC_OTHER["$key"] + 1 )) ;;
+      esac
+    fi
+  done < <(LC_ALL=C find -H "$BASE_DIR" -printf "$fmt")
+  find_pid=$!
+  wait "$find_pid" || find_rc=$?
+  if (( find_rc != 0 )); then
+    warn "ディレクトリ構造の取得中にエラーが発生しました (exit=${find_rc}): ${BASE_DIR}"
+    SCAN_WARNINGS=$(( SCAN_WARNINGS + 1 ))
+  fi
+
+  # 深い順に子の合算サイズを親へ加算する。
+  # パスは空白や [ ] を含み得るため、算術式の中では数値だけを展開する。
+  local depth_cursor p parent child_depth child_agg parent_agg
+  for (( depth_cursor = max_depth; depth_cursor >= 1; depth_cursor-- )); do
+    for p in "${ALL_PATHS[@]}"; do
+      child_depth="${DEPTH["$p"]}"
+      if (( child_depth == depth_cursor )); then
+        parent="${p%/*}"
+        if [[ -n "${AGG_SIZE["$parent"]+x}" ]]; then
+          child_agg="${AGG_SIZE["$p"]}"
+          parent_agg="${AGG_SIZE["$parent"]}"
+          AGG_SIZE["$parent"]=$(( parent_agg + child_agg ))
+        fi
+      fi
+    done
+  done
+
+  local exists_flag bytes status_text files dirs links others
+  for tier in "${TIERS[@]}"; do
+    for service in "${ECS_SERVICES[@]}"; do
+      key="${tier}/${service}"
+      prefix="${base_prefix}/${tier}/logs/${service}"
+      exists_flag="${SVC_EXISTS["$key"]}"
+      files="${SVC_FILES["$key"]}"
+      dirs="${SVC_DIRS["$key"]}"
+      links="${SVC_LINKS["$key"]}"
+      others="${SVC_OTHER["$key"]}"
+      if [[ "$exists_flag" == 1 ]]; then
+        bytes="${AGG_SIZE["$prefix"]:-0}"
+        status_text='存在'
+      else
+        bytes=0
+        status_text='なし'
+      fi
+      INV_SERVICE_ROWS+=(
+        "$(printf 'S\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s' \
+          "$tier" \
+          "$service" \
+          "$(tsv_escape "$prefix")" \
+          "$exists_flag" \
+          "$bytes" \
+          "$files" \
+          "$dirs" \
+          "$links" \
+          "$others")"
+      )
+      # 人が読めるサービス別サイズ (TSV マーカーの外)
+      INV_SERVICE_ROWS_HUMAN+=("$(printf '%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s' \
+        "${tier}/${service}" \
+        "$status_text" \
+        "$bytes" \
+        "$(human_bytes "$bytes")" \
+        "$files" \
+        "$dirs" \
+        "$links" \
+        "$others" \
+        "$prefix")")
+    done
+  done
+
+  if (( ${#ALL_PATHS[@]} > 0 )); then
+    local sorted_path sort_pid sort_rc
+    sort_rc=0
+    while IFS= read -r -d '' sorted_path; do
+      INV_ENTRY_ROWS+=(
+        "$(printf 'E\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s' \
+          "${TIER_OF["$sorted_path"]}" \
+          "${SERVICE_OF["$sorted_path"]}" \
+          "${KIND["$sorted_path"]}" \
+          "$(tsv_escape "$sorted_path")" \
+          "$(tsv_escape "${LINK_TARGET["$sorted_path"]}")" \
+          "${OWN_SIZE["$sorted_path"]}" \
+          "${AGG_SIZE["$sorted_path"]}" \
+          "$(tsv_escape "${MTIME_TEXT["$sorted_path"]}")" \
+          "${DEPTH["$sorted_path"]}")"
+      )
+    done < <(printf '%s\0' "${ALL_PATHS[@]}" | LC_ALL=C sort -z)
+    sort_pid=$!
+    wait "$sort_pid" || sort_rc=$?
+    if (( sort_rc != 0 )); then
+      warn "ディレクトリ構造の並べ替えに失敗しました (exit=${sort_rc})"
+      SCAN_WARNINGS=$(( SCAN_WARNINGS + 1 ))
+    fi
+  fi
+}
+
+# 人が読めるサービス別サイズ行 (collect_size_inventory が埋める)
+declare -a INV_SERVICE_ROWS_HUMAN=()
+
+# ------------------------------------------------------------------------------
 # 削除対象一覧ファイル出力 (上書き)
 # ------------------------------------------------------------------------------
 write_initial_report_file() {
@@ -627,6 +948,7 @@ write_initial_report_file() {
     printf '                          current シンボリックリンクの指すディレクトリおよびその配下すべてを削除対象外\n'
     printf '削除対象ファイル総数    : %d 件\n' "${#ALL_DEL_FILES[@]}"
     printf '削除対象ディレクトリ総数: %d 件\n' "${#ALL_DEL_DIRS[@]}"
+    printf 'スキャン警告件数        : %d\n' "$SCAN_WARNINGS"
     printf '\n'
 
     printf '%s\n' "[検出された current シンボリックリンク (除外対象)]"
@@ -661,6 +983,35 @@ write_initial_report_file() {
     else
       printf '%s\n' "(なし)"
     fi
+    printf '\n'
+
+    printf '%s\n' "================================================================================"
+    printf '%s\n' "[ディレクトリ構造・ファイルサイズ・ディレクトリサイズ]"
+    printf '%s\n' "================================================================================"
+    printf '%s\n' "取得時点            : 削除実行前"
+    printf '%s\n' "サイズの定義        : 見かけのバイト数 (シンボリックリンクの先は辿らない)"
+    printf '%s\n' "ディレクトリサイズ  : ディレクトリ自身と配下すべての見かけサイズの合計"
+    printf '\n'
+    printf '%s\n' "[ECSサービス別 ディレクトリサイズ]"
+    printf 'サービス\t状態\tサイズ(bytes)\t表示サイズ\tファイル\tディレクトリ\tリンク\tその他\tパス\n'
+    if (( ${#INV_SERVICE_ROWS_HUMAN[@]} > 0 )); then
+      printf '%s\n' "${INV_SERVICE_ROWS_HUMAN[@]}"
+    else
+      printf '%s\n' "(取得できませんでした)"
+    fi
+    printf '\n'
+    printf '%s\n' "INVENTORY_TSV_BEGIN"
+    printf 'H\tversion\t1\n'
+    printf 'H\tbase_dir\t%s\n' "$(tsv_escape "$BASE_DIR")"
+    printf 'H\tsize_basis\tapparent_bytes_symlink_not_followed\n'
+    printf 'H\tsnapshot\tbefore_delete\n'
+    if (( ${#INV_SERVICE_ROWS[@]} > 0 )); then
+      printf '%s\n' "${INV_SERVICE_ROWS[@]}"
+    fi
+    if (( ${#INV_ENTRY_ROWS[@]} > 0 )); then
+      printf '%s\n' "${INV_ENTRY_ROWS[@]}"
+    fi
+    printf '%s\n' "INVENTORY_TSV_END"
   } > "$OUTPUT_FILE"
 }
 
@@ -708,6 +1059,7 @@ display_summary_before_prompt() {
   printf '%s\n' "--------------------------------------------------------------------------------"
   printf '指定されたディレクトリに削除対象一覧ファイルを出力しました:\n'
   printf '  %s\n' "$OUTPUT_FILE"
+  printf '%s\n' "  (ディレクトリ構造、ファイルサイズ、ディレクトリサイズ、ECSサービス別情報を含みます)"
   printf '%s\n' "--------------------------------------------------------------------------------"
 }
 
@@ -823,17 +1175,20 @@ main() {
     done
   done
 
-  # 3. 削除前のディスク容量取得
+  # 3. ディレクトリ構造・ファイルサイズ・ディレクトリサイズ・ECSサービス別情報
+  collect_size_inventory
+
+  # 4. 削除前のディスク容量取得
   local disk_before
   disk_before="$(capture_disk_usage "削除前のディスク容量")"
 
-  # 4. 削除対象一覧ファイル出力 (同名ファイルがある場合は上書き)
+  # 5. 削除対象一覧ファイル出力 (同名ファイルがある場合は上書き)
   write_initial_report_file "$disk_before"
 
-  # 5. 画面表示 (サービス別件数・current除外・削除前ディスク容量・ファイル出力通知)
+  # 6. 画面表示 (サービス別件数・current除外・削除前ディスク容量・ファイル出力通知)
   display_summary_before_prompt "$disk_before"
 
-  # 6. 削除対象が 0 件の場合
+  # 7. 削除対象が 0 件の場合
   if (( ${#ALL_DEL_FILES[@]} == 0 && ${#ALL_DEL_DIRS[@]} == 0 )); then
     printf '\n%s\n' "削除対象のファイルおよびディレクトリはありません。削除処理をスキップします。"
     {
@@ -845,7 +1200,7 @@ main() {
     exit 0
   fi
 
-  # 7. ユーザーへ削除実行確認
+  # 8. ユーザーへ削除実行確認
   printf '\n'
   local answer=""
   printf '削除対象ファイル (%d 件) およびディレクトリ (%d 件) を削除しますか？ [y/N]: ' \

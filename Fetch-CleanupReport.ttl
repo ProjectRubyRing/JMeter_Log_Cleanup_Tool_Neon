@@ -1,0 +1,152 @@
+; Fetch-CleanupReport.ttl
+; Tera Term 4.57 以降の SSH SCP で cleanup_logs.sh のレポートを受信し、
+; Windows PowerShell 5.1 で Excel へ変換する。
+;
+; 起動例:
+;   ttpmacro.exe Fetch-CleanupReport.ttl 10.0.0.5 ec2-user /var/tmp/cleanup_reports/delete_target_list.txt C:\Temp\delete_target_list.txt 22
+;
+; 引数:
+;   param2  SSHホスト
+;   param3  SSHユーザー
+;   param4  リモートのテキストフルパス
+;   param5  Windows側の保存フルパス
+;   param6  ポート (省略時 22)
+;   param7  秘密鍵ファイル (省略時はパスワードダイアログ)
+;
+; パスワードはマクロに書かない。/ask4passwd により Tera Term のダイアログで入力する。
+
+host = param2
+user = param3
+remote = param4
+local = param5
+port = '22'
+keyfile = ''
+
+if paramcnt >= 6 then
+  if param6 <> '' then
+    port = param6
+  endif
+endif
+if paramcnt >= 7 then
+  keyfile = param7
+endif
+
+if host = '' then
+  inputbox 'SSHホスト名またはIPアドレス' 'ログクリーンアップレポート取得' ''
+  if result = 0 then
+    end
+  endif
+  host = inputstr
+endif
+if user = '' then
+  inputbox 'SSHユーザー' 'ログクリーンアップレポート取得' ''
+  if result = 0 then
+    end
+  endif
+  user = inputstr
+endif
+if remote = '' then
+  inputbox 'リモートのレポートファイル（フルパス）' 'ログクリーンアップレポート取得' '/var/tmp/cleanup_reports/delete_target_list.txt'
+  if result = 0 then
+    end
+  endif
+  remote = inputstr
+endif
+if local = '' then
+  inputbox 'Windows側の保存ファイル（フルパス）' 'ログクリーンアップレポート取得' 'C:\Temp\delete_target_list.txt'
+  if result = 0 then
+    end
+  endif
+  local = inputstr
+endif
+
+localnorm = local
+:slashloop
+strreplace localnorm 1 '/' '\'
+if result = 1 then
+  goto slashloop
+endif
+
+strmatch localnorm '^(.*)\\[^\\]+$'
+if result = 0 then
+  messagebox 'ローカルファイルはフルパスで指定してください。' 'パス'
+  end
+endif
+localdir = groupmatchstr1
+foldersearch localdir
+if result = 0 then
+  foldercreate localdir
+endif
+foldersearch localdir
+if result = 0 then
+  messagebox '保存先フォルダを作成できませんでした。' 'パス'
+  end
+endif
+
+if keyfile = '' then
+  sprintf2 connectcmd '%s:%s /ssh /2 /auth=password /user=%s /ask4passwd' host port user
+else
+  sprintf2 connectcmd '%s:%s /ssh /2 /auth=publickey /user=%s /ask4passwd /keyfile=%s' host port user keyfile
+endif
+connect connectcmd
+if result <> 2 then
+  messagebox 'SSH接続に失敗しました。ホスト、ユーザー、認証を確認してください。' '接続エラー'
+  end
+endif
+
+timeout = 15
+wait '$' '#' '>'
+
+scprecv remote localnorm
+
+retry = 0
+prevsize = -1
+stable = 0
+:waitloop
+mpause 1000
+retry = retry + 1
+filesearch localnorm
+if result = 0 goto waitnext
+filestat localnorm cursize mtime drive
+if result = -1 goto waitnext
+if cursize <= 0 goto waitnext
+if cursize <> prevsize goto sizenext
+stable = 1
+goto received
+:sizenext
+prevsize = cursize
+:waitnext
+if retry < 90 goto waitloop
+messagebox 'SCP受信の完了を確認できませんでした。保存先のファイルを確認してください。' 'SCP'
+end
+
+:received
+ps1 = param1
+strreplace ps1 1 'Fetch-CleanupReport\.ttl$' 'Convert-CleanupReportToExcel.ps1'
+if result <> 1 then
+  messagebox '変換スクリプトのパスを特定できませんでした。受信したテキストを手動で変換してください。' '変換'
+  end
+endif
+filesearch ps1
+if result <> 1 then
+  messagebox 'Convert-CleanupReportToExcel.ps1 がマクロと同じフォルダにありません。' '変換'
+  end
+endif
+
+ps_exe = 'C:\Windows\Sysnative\WindowsPowerShell\v1.0\powershell.exe'
+filesearch ps_exe
+if result <> 1 then
+  ps_exe = 'C:\Windows\System32\WindowsPowerShell\v1.0\powershell.exe'
+endif
+
+sprintf2 pscmd '"%s" -NoProfile -ExecutionPolicy Bypass -File "%s" -InputFile "%s"' ps_exe ps1 localnorm
+exec pscmd 'show' 1
+if result <> 0 then
+  messagebox 'Excel変換に失敗しました。PowerShellのメッセージを確認してください。' '変換エラー'
+  end
+endif
+
+messagebox 'Excelファイルを出力しました。入力テキストと同じフォルダに、拡張子 xlsx で保存しています。' '完了'
+sendln 'exit'
+closett
+end

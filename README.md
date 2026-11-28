@@ -45,18 +45,52 @@ chmod +x ./cleanup_logs.sh
 ## 実行フロー
 
 1. 対象ディレクトリのスキャンおよび `current` シンボリックリンクの保護対象解決
-2. 削除前ディスク容量の取得（`df -hP` および `du -sh`）
-3. 削除対象一覧テキストファイル（フルパス一覧・サービス別集計・削除前ディスク容量）を出力先ディレクトリに上書き出力
-4. 画面に以下を表示
+2. ベースディレクトリ配下のディレクトリ構造、ファイルサイズ、ディレクトリサイズ、ECSサービス別情報を取得
+3. 削除前ディスク容量の取得（`df -hP` および `du -sh`）
+4. 削除対象一覧テキストファイル（フルパス一覧・サービス別集計・削除前ディスク容量・構造とサイズ）を出力先ディレクトリに上書き出力
+5. 画面に以下を表示
    - サービスごとの削除対象ファイル数・ディレクトリ数
    - `current` シンボリックリンクおよびそのリンク先ディレクトリ配下を削除対象としない旨と検出結果
    - 削除前ディスク容量
    - 削除対象一覧ファイルを出力した旨と出力先フルパス
-5. 削除実行確認（`y` / `yes` で実行、それ以外はキャンセル）
-6. 削除実行後、削除結果および削除後ディスク容量を画面表示・出力ファイルへ追記
+   - ディレクトリ構造、ファイルサイズ、ディレクトリサイズ、ECSサービス別情報を含む旨
+6. 削除実行確認（`y` / `yes` で実行、それ以外はキャンセル）
+7. 削除実行後、削除結果および削除後ディスク容量を画面表示・出力ファイルへ追記
+
+テキストファイルには、削除対象一覧に加えて次を書き出します。サイズは削除実行前のスナップショットです。
+
+- `/mnt/logs` 配下のディレクトリ構造
+- ファイルサイズとディレクトリサイズ（見かけのバイト数。シンボリックリンクの先は辿りません）
+- ECSサービスごとの件数とディレクトリサイズ
+
+機械可読な範囲は `INVENTORY_TSV_BEGIN` から `INVENTORY_TSV_END` までのタブ区切りです。
+
+## Windows で Excel に出力する
+
+Linux 側で出力したテキストを、Tera Term の SSH SCP で Windows へコピーし、Windows PowerShell 5.1 で Excel ブックにします。Microsoft Excel がインストールされている必要があります。
+
+書式は Meiryo UI、本文色 `#333333`、見出しのアクセント `#1A2B4C`（ミッドナイトネイビー）、警告・注意 `#800020`（バーガンディ）です。地色は白とグレーのモノトーンです。見出し行の固定、オートフィルタ、数値書式、印刷設定（A4 横、幅 1 ページ）を設定します。
+
+```powershell
+powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\Convert-CleanupReportToExcel.ps1 -InputFile C:\Temp\delete_target_list.txt
+```
+
+省略時の出力先は、入力と同じフォルダの同名 `.xlsx` です。`-OutputFile` で変更できます。
+
+Tera Term マクロ `Fetch-CleanupReport.ttl` は、SSH SCP でテキストを受信したあと、同じフォルダの変換スクリプトを 64bit の PowerShell 5.1 で起動します。パスワードはマクロに書かず、Tera Term の入力ダイアログを使います。
+
+```text
+ttpmacro.exe Fetch-CleanupReport.ttl 10.0.0.5 ec2-user /var/tmp/cleanup_reports/delete_target_list.txt C:\Temp\delete_target_list.txt 22
+```
+
+秘密鍵を使う場合は、最後にポートと鍵ファイルを追加します。引数を省略するとダイアログで聞きます。
 
 ## テスト実行
 
 ```bash
 bash tests/test_cleanup_logs.sh
+```
+
+```powershell
+powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\tests\test_convert_report.ps1
 ```

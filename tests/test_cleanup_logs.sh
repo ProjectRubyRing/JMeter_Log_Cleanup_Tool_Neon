@@ -91,6 +91,28 @@ assert_file_not_contains() {
   fi
 }
 
+# 削除対象ファイル/ディレクトリ節だけを見る。構造一覧には保持ファイルも載る。
+delete_target_section() {
+  local file="$1"
+  awk '
+    /\[削除対象ファイル一覧/ { capture = 1 }
+    /INVENTORY_TSV_BEGIN/ { capture = 0 }
+    /\[削除実行結果\]/ { capture = 0 }
+    capture { print }
+  ' "$file"
+}
+
+assert_delete_section_not_contains() {
+  local file="$1" needle="$2" msg="$3"
+  local section
+  section="$(delete_target_section "$file")"
+  if ! grep -Fq -- "$needle" <<< "$section"; then
+    pass "$msg"
+  else
+    fail "$msg (削除対象節に不要文字列あり: $needle)"
+  fi
+}
+
 assert_eq() {
   local actual="$1" expected="$2" msg="$3"
   if [[ "$actual" == "$expected" ]]; then
@@ -254,14 +276,19 @@ run_test_1_full_e2e() {
   assert_file_contains "$report" "削除済みディレクトリ数  : 15 件 (スキップ: 0 件, 失敗: 0 件)" "レポート: 実削除ディレクトリ数が厳密に15件"
   assert_file_contains "$report" "[削除前のディスク容量]" "レポート: 削除前ディスク容量あり"
   assert_file_contains "$report" "[削除後のディスク容量]" "レポート: 削除後ディスク容量あり"
+  assert_file_contains "$report" "INVENTORY_TSV_BEGIN" "レポート: インベントリTSV開始"
+  assert_file_contains "$report" "INVENTORY_TSV_END" "レポート: インベントリTSV終了"
+  assert_file_contains "$report" "取得時点            : 削除実行前" "レポート: サイズは削除前スナップショット"
+  assert_contains "$stdout_out" "ディレクトリ構造、ファイルサイズ、ディレクトリサイズ、ECSサービス別情報を含みます" "画面出力: サイズ情報を含む旨"
   assert_file_contains "$report" "${iw}/access_yest_end.log" "レポート: non-mid 昨日境界ファイル記載"
   assert_file_contains "$report" "${iw}/sub/mid/non_toplevel_mid_old.log" "レポート: sub/mid配下の旧ファイル記載"
   assert_file_contains "$report" "${iw}/mid/a/b/c/d/deep_old.log" "レポート: mid多階層旧ファイル記載"
   assert_file_contains "$report" "${iw}/mid/a/b/c/d" "レポート: mid多階層空ディレクトリ記載"
-  assert_file_not_contains "$report" "${iw}/access_today_exact_zero.log" "レポート: 本日00:00:00境界ファイル除外"
-  assert_file_not_contains "$report" "${iw}/mid/20261125_active/active_old.log" "レポート: current配下ファイル除外"
-  assert_file_not_contains "$report" "${sf}/mid/actual_run/sf_active_old.log" "レポート: 多段current配下ファイル除外"
-  assert_file_not_contains "$report" "${sf}/mid/latest_link" "レポート: 多段current中間リンク除外"
+  assert_delete_section_not_contains "$report" "${iw}/access_today_exact_zero.log" "レポート: 本日00:00:00境界ファイルは削除対象外"
+  assert_delete_section_not_contains "$report" "${iw}/mid/20261125_active/active_old.log" "レポート: current配下ファイルは削除対象外"
+  assert_delete_section_not_contains "$report" "${sf}/mid/actual_run/sf_active_old.log" "レポート: 多段current配下ファイルは削除対象外"
+  assert_delete_section_not_contains "$report" "${sf}/mid/latest_link" "レポート: 多段current中間リンクは削除対象外"
+  assert_file_contains "$report" "${iw}/access_today_exact_zero.log" "レポート: 保持ファイルもディレクトリ構造に含む"
 
   # ファイルシステム実状態検証: 削除されたはずのもの
   assert_not_exists "${iw}/access_yest_end.log" "実削除: non-mid 昨日23:59:59.999999999 ファイル削除"
@@ -514,6 +541,155 @@ run_test_7_errors_and_permissions() {
 }
 
 # ==============================================================================
+# Test 8: ディレクトリ構造・ファイルサイズ・ディレクトリサイズ・ECSサービス別TSV
+# ==============================================================================
+tsv_unescape_field() {
+  local s="$1"
+  local out="" i=0 len ch next
+  len=${#s}
+  while (( i < len )); do
+    ch="${s:$i:1}"
+    if [[ "$ch" == '\' && $(( i + 1 )) -lt $len ]]; then
+      next="${s:$(( i + 1 )):1}"
+      case "$next" in
+        \\) out+='\' ;;
+        t) out+=$'\t' ;;
+        n) out+=$'\n' ;;
+        r) out+=$'\r' ;;
+        *) out+="$ch$next" ;;
+      esac
+      i=$(( i + 2 ))
+    else
+      out+="$ch"
+      i=$(( i + 1 ))
+    fi
+  done
+  printf '%s' "$out"
+}
+
+run_test_8_inventory_sizes() {
+  printf '\n=== Test 8: ディレクトリ構造・サイズ・ECSサービス別 TSV ===\n'
+  local base="${TEST_ROOT}/t8/logs"
+  local out_dir="${TEST_ROOT}/t8/out"
+  local svc="${base}/front/logs/intra-web"
+
+  mkdir -p -- "${svc}/mid/sub"
+  printf 'hello\n' > "${svc}/hello.log"
+  printf 'abc' > "${svc}/mid/sub/old.log"
+  printf 'OUTSIDE_CONTENT_12345\n' > "${base}/outside.dat"
+  ln -s -- "${base}/outside.dat" "${svc}/mid/current"
+  # タブとバックスラッシュを含むファイル名が TSV で壊れないこと
+  printf 'xyz' > "${svc}/tab"$'\t'"name.log"
+  printf 'Q' > "${svc}/a\\b.log"
+  # 本日作成のままだと削除対象が 0 件になり確認プロンプトが出ない
+  touch -d "${TWO_DAYS_AGO} 10:00:00" -- \
+    "${svc}/hello.log" \
+    "${svc}/mid/sub/old.log" \
+    "${base}/outside.dat" \
+    "${svc}/tab"$'\t'"name.log" \
+    "${svc}/a\\b.log"
+  touch -h -d "${TWO_DAYS_AGO} 10:00:00" -- "${svc}/mid/current"
+
+  local out
+  out="$(printf 'n\n' | bash "$TARGET_SCRIPT" -d "$base" -o "$out_dir")"
+  local report="${out_dir}/delete_target_list.txt"
+  assert_contains "$out" "削除をキャンセルしました" "Test8: 削除はキャンセル"
+  assert_exists "$report" "Test8: レポート生成"
+
+  local line_inv line_result
+  line_inv="$(grep -n -F 'INVENTORY_TSV_BEGIN' "$report" | head -n1 | cut -d: -f1)"
+  line_result="$(grep -n -F '[削除実行結果]' "$report" | head -n1 | cut -d: -f1)"
+  if [[ -n "$line_inv" && -n "$line_result" && "$line_inv" -lt "$line_result" ]]; then
+    pass "Test8: サイズ一覧は削除結果より前（削除前スナップショット）"
+  else
+    fail "Test8: サイズ一覧の位置が不正 (inv=$line_inv, result=$line_result)"
+  fi
+
+  declare -A ENTRY_KIND=()
+  declare -A ENTRY_OWN=()
+  declare -A ENTRY_AGG=()
+  declare -A ENTRY_LINK=()
+  declare -A ENTRY_DEPTH=()
+  declare -A ENTRY_MTIME=()
+  declare -A SERVICE_EXISTS=()
+  declare -A SERVICE_BYTES=()
+  local in_block=0 line fields_line
+  while IFS= read -r line || [[ -n "$line" ]]; do
+    if [[ "$line" == "INVENTORY_TSV_BEGIN" ]]; then
+      in_block=1
+      continue
+    fi
+    if [[ "$line" == "INVENTORY_TSV_END" ]]; then
+      break
+    fi
+    if (( in_block == 0 )) || [[ -z "$line" || "$line" == \#* ]]; then
+      continue
+    fi
+    # read -a は連続タブ（空のリンク先）を捨てるため、空フィールドを残して分割する
+    local -a cols=()
+    local rest="$line" part
+    while [[ "$rest" == *$'\t'* ]]; do
+      part="${rest%%$'\t'*}"
+      cols+=("$part")
+      rest="${rest#*$'\t'}"
+    done
+    cols+=("$rest")
+    local kind="-"
+    local i
+    for i in "${!cols[@]}"; do
+      cols[$i]="$(tsv_unescape_field "${cols[$i]}")"
+    done
+    kind="${cols[0]}"
+    if [[ "$kind" == "E" && ${#cols[@]} -ge 10 ]]; then
+      local path="${cols[4]}"
+      ENTRY_KIND["$path"]="${cols[3]}"
+      ENTRY_LINK["$path"]="${cols[5]}"
+      ENTRY_OWN["$path"]="${cols[6]}"
+      ENTRY_AGG["$path"]="${cols[7]}"
+      ENTRY_MTIME["$path"]="${cols[8]}"
+      ENTRY_DEPTH["$path"]="${cols[9]}"
+    elif [[ "$kind" == "S" && ${#cols[@]} -ge 10 ]]; then
+      SERVICE_EXISTS["${cols[1]}/${cols[2]}"]="${cols[4]}"
+      SERVICE_BYTES["${cols[1]}/${cols[2]}"]="${cols[5]}"
+    fi
+  done < "$report"
+
+  assert_eq "${ENTRY_KIND["${svc}/hello.log"]:-}" "F" "Test8: hello.log はファイル"
+  assert_eq "${ENTRY_OWN["${svc}/hello.log"]:-}" "$(stat -c '%s' -- "${svc}/hello.log")" "Test8: hello.log のサイズが stat と一致"
+  assert_eq "${ENTRY_DEPTH["${svc}/hello.log"]:-}" "4" "Test8: hello.log の深さ"
+  assert_eq "${ENTRY_KIND["${svc}/mid/current"]:-}" "L" "Test8: current はシンボリックリンク"
+  assert_eq "${ENTRY_LINK["${svc}/mid/current"]:-}" "${base}/outside.dat" "Test8: current のリンク先"
+  assert_eq "${ENTRY_OWN["${svc}/mid/current"]:-}" "$(stat -c '%s' -- "${svc}/mid/current")" "Test8: リンク自身のサイズ（辿らない）"
+  assert_eq "${ENTRY_KIND["${svc}"]:-}" "D" "Test8: サービスディレクトリ"
+  assert_eq "${ENTRY_DEPTH["${svc}"]:-}" "3" "Test8: サービスディレクトリの深さ"
+
+  local du_svc du_base
+  du_svc="$(du -sb -- "$svc" | awk 'NR==1 { print $1; exit }')"
+  du_base="$(du -sb -- "$base" | awk 'NR==1 { print $1; exit }')"
+  assert_eq "${ENTRY_AGG["${svc}"]:-}" "$du_svc" "Test8: サービスディレクトリサイズが du -sb と一致"
+  assert_eq "${SERVICE_BYTES["front/intra-web"]:-}" "$du_svc" "Test8: ECSサービス行のサイズが du -sb と一致"
+  assert_eq "${ENTRY_AGG["${base}"]:-}" "$du_base" "Test8: ベースディレクトリサイズが du -sb と一致"
+  assert_eq "${SERVICE_EXISTS["front/intra-web"]:-}" "1" "Test8: intra-web は存在する"
+  assert_eq "${SERVICE_EXISTS["front/intra-api"]:-}" "0" "Test8: 未作成の intra-api はなし"
+  assert_eq "${SERVICE_BYTES["front/intra-api"]:-}" "0" "Test8: 未作成サービスのサイズは 0"
+
+  local tab_path="${svc}/tab"$'\t'"name.log"
+  local slash_path="${svc}/a\\b.log"
+  assert_eq "${ENTRY_KIND["$tab_path"]:-}" "F" "Test8: タブ入りファイル名を復元できる"
+  assert_eq "${ENTRY_OWN["$tab_path"]:-}" "$(stat -c '%s' -- "$tab_path")" "Test8: タブ入りファイルのサイズ"
+  assert_eq "${ENTRY_KIND["$slash_path"]:-}" "F" "Test8: バックスラッシュ入りファイル名を復元できる"
+  assert_eq "${ENTRY_OWN["$slash_path"]:-}" "1" "Test8: バックスラッシュ入りファイルのサイズ"
+
+  local mtime_stat
+  mtime_stat="$(stat -c '%y' -- "${svc}/hello.log")"
+  assert_eq "${ENTRY_MTIME["${svc}/hello.log"]:-}" "${mtime_stat:0:19}" "Test8: 更新日時が秒まで一致"
+
+  # リンク先の実体はサービス配下のサイズに混ざらない（du 一致で担保）。実体自体はベース直下に残る。
+  assert_eq "${ENTRY_KIND["${base}/outside.dat"]:-}" "F" "Test8: リンク先ファイルは辿らず別エントリ"
+  assert_eq "${ENTRY_OWN["${base}/outside.dat"]:-}" "$(stat -c '%s' -- "${base}/outside.dat")" "Test8: リンク先ファイル自身のサイズ"
+}
+
+# ==============================================================================
 # テスト実行
 # ==============================================================================
 run_test_1_full_e2e
@@ -523,6 +699,7 @@ run_test_4_special_chars
 run_test_5_symlink_edge_cases
 run_test_6_zero_targets_and_self_protection
 run_test_7_errors_and_permissions
+run_test_8_inventory_sizes
 
 printf '\n================================================================================\n'
 printf 'テスト結果サマリ: PASS=%d, FAIL=%d\n' "$PASS_COUNT" "$FAIL_COUNT"
