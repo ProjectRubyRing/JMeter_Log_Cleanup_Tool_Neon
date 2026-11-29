@@ -153,6 +153,62 @@ Assert-True ($findingText.Contains('6 バイト')) '所見に削除見込'
 Assert-True ($findingText.Contains('20.0%')) '所見に割合'
 Assert-True ($findingText.Contains('1〜7日前')) '所見に経過'
 Assert-True ($findingText.Contains('成功してサイズも分かる対象は 0 バイトです。サイズ不明の成功分があるため、空いた合計は確定できません。')) '実回収は未確定'
+Assert-Equal ([int]$report.Analytics.Retention.CandidateCount) 1 '保持内訳の削除対象件数'
+Assert-Equal ([int64]$report.Analytics.Retention.CandidateBytes) ([int64]6) '保持内訳の削除対象サイズ'
+Assert-Equal ([int]$report.Analytics.Retention.FreshCount) 2 '基準日以降は2件'
+Assert-Equal ([int64]$report.Analytics.Retention.FreshBytes) ([int64]10) '基準日以降は10バイト'
+Assert-Equal ([int]$report.Analytics.Retention.ProtectedOldCount) 0 '保護で残る古いファイルは0'
+Assert-Equal ([int]$report.Analytics.ProtectedNestedSkipped) 0 '入れ子の保護先は無い'
+Assert-True ($findingText.Contains('サービス行と構造行の不一致')) '手製フィクスチャの不整合を所見に書く'
+Assert-True ($findingText.Contains('件数の不一致はありません。')) '件数の一致は別の所見として残す'
+$frontTier = @($report.Analytics.TierRows | Where-Object { $_.Tier -eq 'front' })[0]
+$backTier = @($report.Analytics.TierRows | Where-Object { $_.Tier -eq 'back' })[0]
+Assert-Equal ([int]$frontTier.Present) 1 'front の存在するサービス'
+Assert-Equal ([int64]$frontTier.Reclaim) ([int64]6) 'front の削除見込'
+Assert-True (-not [bool]$backTier.HasRow) 'back のサービス行は無い'
+$qualityText = [string]($report.Analytics.QualityNotes -join "`n")
+Assert-True ($qualityText.Contains('30') -and $qualityText.Contains('20')) 'サービスサイズと構造行の差を検出'
+
+$overlap = @'
+実行日時                : 2026-11-28 10:00:00 JST
+対象ベースディレクトリ  : /logs
+削除基準                : 2026-11-28 00:00:00 より前に更新されたファイル
+削除対象ファイル総数    : 0 件
+削除対象ディレクトリ総数: 0 件
+
+[検出された current シンボリックリンク (除外対象)]
+  /logs/front/logs/intra-web/mid/current -> /logs/parent
+  /logs/front/logs/intra-web/mid/task/current -> /logs/parent/child
+
+[保護範囲の注意]
+  current のリンク先が mid の外です。リンク先とその配下は削除しません: /logs/front/logs/intra-web/mid/current -> /logs/parent
+
+[削除対象ファイル一覧 (フルパス) : 0 件]
+(なし)
+
+[削除対象ディレクトリ一覧 (フルパス) : 0 件]
+(なし)
+
+INVENTORY_TSV_BEGIN
+S	front	intra-web	/logs/front/logs/intra-web	1	9	1	1	0	0
+E	front	intra-web	D	/logs/front/logs/intra-web		0	9	2026-11-28 00:00:00	3
+E	front	intra-web	D	/logs/parent		10	80	2026-11-20 00:00:00	1
+E	front	intra-web	D	/logs/parent/child		10	40	2026-11-20 00:00:00	2
+E	front	intra-web	F	/logs/parent/old.log		15	15	2026-11-20 00:00:00	2
+E	front	intra-web	F	/logs/parent/child/old.log		7	7	2026-11-20 00:00:00	3
+E	front	intra-web	F	/logs/front/logs/intra-web/stale.log		9	9	2026-11-01 00:00:00	4
+INVENTORY_TSV_END
+'@
+$overlapReport = ConvertFrom-CleanupReportText -Text $overlap
+Assert-Equal ([int64]$overlapReport.Analytics.ProtectedBytes) ([int64]80) '入れ子の保護は外側だけ'
+Assert-Equal ([int]$overlapReport.Analytics.ProtectedNestedSkipped) 1 '内側のリンク先は足さない'
+Assert-Equal ([int]$overlapReport.Analytics.Retention.ProtectedOldCount) 2 '保護された古いファイルは2件'
+Assert-Equal ([int64]$overlapReport.Analytics.Retention.ProtectedOldBytes) ([int64]22) '保護された古いファイルは22バイト'
+Assert-Equal ([int]$overlapReport.Analytics.Retention.UnexplainedCount) 1 '保護先に無い古いファイル'
+Assert-Equal $overlapReport.ProtectionNotes.Count 1 '保護範囲の注意を読む'
+Assert-True (@($overlapReport.Warnings | Where-Object { $_ -match '保護範囲' }).Count -eq 1) '保護範囲は注意に入る'
+$overlapFindings = [string]($overlapReport.Analytics.Findings -join "`n")
+Assert-True ($overlapFindings.Contains('残している世代が想定どおりか確認してください。')) '保護の方が大きいときは確認を促す'
 
 $old = @'
 実行日時                : 2026-11-28 11:00:00 JST
@@ -213,6 +269,9 @@ printf 'n\n' | bash '$wslScript' -d '$wslRoot/logs' -o '$wslRoot/out' >/tmp/clea
             }
             Assert-Equal $parsedReal.InventoryServices.Count 8 '実レポートは8サービス'
             Assert-True ($parsedReal.Headers['対象ベースディレクトリ'] -like '*/logs') '実レポートのベースディレクトリ'
+            Assert-Equal @($parsedReal.Analytics.QualityNotes).Count 0 '実レポートのサービス行と構造行は一致する'
+            Assert-Equal ([int]$parsedReal.Analytics.Retention.CandidateCount) 0 '実レポートの当日ファイルは削除対象外'
+            Assert-True ([int]$parsedReal.Analytics.Retention.FreshCount -ge 1) '実レポートに基準日以降のファイルがある'
         }
     }
     finally {
@@ -356,6 +415,14 @@ try {
         }
     }
     Assert-True $foundAge '分析シートに経過日数'
+    $analysisText = ''
+    for ($row = 1; $row -le 80; $row++) {
+        $analysisText += [string]$analysis.Cells.Item($row, 1).Value2
+    }
+    Assert-True ($analysisText.Contains('データ品質')) '分析シートにデータ品質'
+    Assert-True ($analysisText.Contains('保持と削除の内訳')) '分析シートに保持と削除の内訳'
+    Assert-True ($analysisText.Contains('front と back の比較')) '分析シートに層の比較'
+    Assert-True ($analysisText.Contains('分析の限界')) '分析シートに分析の限界'
 
     $resultSheet = $workbook.Worksheets.Item('削除結果')
     $foundFailure = $false

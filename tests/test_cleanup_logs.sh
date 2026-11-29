@@ -289,6 +289,8 @@ run_test_1_full_e2e() {
   assert_delete_section_not_contains "$report" "${sf}/mid/actual_run/sf_active_old.log" "レポート: 多段current配下ファイルは削除対象外"
   assert_delete_section_not_contains "$report" "${sf}/mid/latest_link" "レポート: 多段current中間リンクは削除対象外"
   assert_file_contains "$report" "${iw}/access_today_exact_zero.log" "レポート: 保持ファイルもディレクトリ構造に含む"
+  assert_file_not_contains "$report" "[保護範囲の注意]" "レポート: 通常の current では保護範囲の注意を出さない"
+  assert_file_not_contains "$report" "サービスディレクトリ全体" "レポート: 通常の current ではサービス全体保護の警告を出さない"
 
   # ファイルシステム実状態検証: 削除されたはずのもの
   assert_not_exists "${iw}/access_yest_end.log" "実削除: non-mid 昨日23:59:59.999999999 ファイル削除"
@@ -461,6 +463,10 @@ run_test_5_symlink_edge_cases() {
   assert_contains "$out" "循環シンボリックリンク" "循環シンボリックリンク警告出力"
   assert_file_contains "${out_dir}/delete_target_list.txt" "[スキャン警告詳細]" "レポート: スキャン警告詳細"
   assert_file_contains "${out_dir}/delete_target_list.txt" "循環シンボリックリンク" "レポート: 循環リンクの警告本文"
+  assert_file_contains "${out_dir}/delete_target_list.txt" "スキャン警告件数        : 1" "レポート: スキャン警告は循環の1件"
+  assert_file_contains "${out_dir}/delete_target_list.txt" "[保護範囲の注意]" "レポート: mid の外を守る記録"
+  assert_file_contains "${out_dir}/delete_target_list.txt" "current のリンク先が mid の外です" "レポート: mid の外である旨"
+  assert_file_contains "${out_dir}/delete_target_list.txt" "outside_active" "レポート: mid の外のリンク先"
 }
 
 # ==============================================================================
@@ -833,6 +839,98 @@ run_test_10_keep_report_directory() {
 }
 
 # ==============================================================================
+# Test 11: current の保護範囲。全体を含む場合は警告し、mid の外の一部は注意に分ける
+# ==============================================================================
+run_test_11_protection_scope() {
+  printf '\n=== Test 11: current の保護範囲 ===\n'
+
+  local base="${TEST_ROOT}/t11/logs"
+  local out="${TEST_ROOT}/t11/out"
+  local own="${base}/front/logs/intra-web"
+  local other="${base}/front/logs/intra-api"
+  make_old_file "${own}/old.log" "${TWO_DAYS_AGO} 08:00:00"
+  make_old_file "${other}/old.log" "${TWO_DAYS_AGO} 08:00:00"
+  mkdir -p -- "${own}/mid"
+  ln -s -- ".." "${own}/mid/current"
+  touch -h -d "${TWO_DAYS_AGO} 08:00:00" -- "${own}/mid/current"
+
+  local rc=0
+  local text
+  text="$(printf 'y\n' | bash "$TARGET_SCRIPT" -d "$base" -o "$out" 2>&1)" || rc=$?
+  assert_eq "$rc" "0" "サービス全体を指す current でも exit 0"
+  assert_exists "${own}/old.log" "サービス全体保護: 自サービスの古いファイルは残る"
+  assert_not_exists "${other}/old.log" "サービス全体保護: 他サービスの古いファイルは消える"
+  assert_file_contains "${out}/delete_target_list.txt" "サービスディレクトリ全体を含む" "レポート: サービス全体の警告"
+  assert_contains "$text" "サービスディレクトリ全体を含む" "画面: サービス全体の警告"
+  assert_file_not_contains "${out}/delete_target_list.txt" "[保護範囲の注意]" "サービス全体は保護範囲の注意ではなくスキャン警告"
+
+  local base2="${TEST_ROOT}/t11/logs2"
+  local out2="${TEST_ROOT}/t11/out2"
+  local front2="${base2}/front/logs/intra-web"
+  local back2="${base2}/back/logs/sf-api"
+  make_old_file "${front2}/old.log" "${TWO_DAYS_AGO} 08:00:00"
+  make_old_file "${back2}/old.log" "${TWO_DAYS_AGO} 08:00:00"
+  mkdir -p -- "${front2}/mid"
+  ln -s -- "$base2" "${front2}/mid/current"
+  touch -h -d "${TWO_DAYS_AGO} 08:00:00" -- "${front2}/mid/current"
+  rc=0
+  text="$(printf 'y\n' | bash "$TARGET_SCRIPT" -d "$base2" -o "$out2" 2>&1)" || rc=$?
+  assert_eq "$rc" "0" "ベース全体を指す current でも exit 0"
+  assert_exists "${front2}/old.log" "ベース全体保護: front の古いファイルは残る"
+  assert_exists "${back2}/old.log" "ベース全体保護: back の古いファイルは残る"
+  assert_file_contains "${out2}/delete_target_list.txt" "ベースディレクトリ以上を含む" "レポート: ベース全体の警告"
+
+  local base3="${TEST_ROOT}/t11/logs3"
+  local out3="${TEST_ROOT}/t11/out3"
+  local svc3="${base3}/front/logs/intra-web"
+  make_old_file "${svc3}/outside_keep/keep.log" "${TWO_DAYS_AGO} 08:00:00"
+  make_old_file "${svc3}/remove.log" "${TWO_DAYS_AGO} 08:00:00"
+  mkdir -p -- "${svc3}/mid"
+  ln -s -- "../outside_keep" "${svc3}/mid/current"
+  touch -h -d "${TWO_DAYS_AGO} 08:00:00" -- "${svc3}/mid/current"
+  rc=0
+  text="$(printf 'y\n' | bash "$TARGET_SCRIPT" -d "$base3" -o "$out3" 2>&1)" || rc=$?
+  assert_eq "$rc" "0" "mid の外を指す current は exit 0"
+  assert_exists "${svc3}/outside_keep/keep.log" "mid の外: リンク先は残る"
+  assert_not_exists "${svc3}/remove.log" "mid の外: リンク先以外は消える"
+  assert_file_contains "${out3}/delete_target_list.txt" "[保護範囲の注意]" "レポート: 保護範囲の注意"
+  assert_file_contains "${out3}/delete_target_list.txt" "current のリンク先が mid の外です" "レポート: mid の外である旨"
+  assert_contains "$text" "これはスキャンエラーではありません" "画面: 保護範囲の注意はスキャンエラーではない"
+  assert_file_contains "${out3}/delete_target_list.txt" "スキャン警告件数        : 0" "mid の外だけではスキャン警告にしない"
+  assert_file_not_contains "${out3}/delete_target_list.txt" "[スキャン警告詳細]" "mid の外だけでは警告詳細を出さない"
+
+  local base4="${TEST_ROOT}/t11/logs4"
+  local out4="${TEST_ROOT}/t11/out4"
+  local svc4="${base4}/front/logs/intra-web"
+  make_old_file "${svc4}/mid/active/keep.log" "${TWO_DAYS_AGO} 08:00:00"
+  make_old_file "${svc4}/old.log" "${TWO_DAYS_AGO} 08:00:00"
+  ln -s -- "active" "${svc4}/mid/current"
+  touch -h -d "${TWO_DAYS_AGO} 08:00:00" -- "${svc4}/mid/current"
+  rc=0
+  text="$(printf 'y\n' | bash "$TARGET_SCRIPT" -d "$base4" -o "$out4" 2>&1)" || rc=$?
+  assert_eq "$rc" "0" "通常の current は exit 0"
+  assert_not_exists "${svc4}/old.log" "通常 current: 古いファイルは消える"
+  assert_exists "${svc4}/mid/active/keep.log" "通常 current: リンク先は残る"
+  assert_file_not_contains "${out4}/delete_target_list.txt" "[保護範囲の注意]" "通常 current: 保護範囲の注意は無い"
+  assert_file_not_contains "${out4}/delete_target_list.txt" "サービスディレクトリ全体" "通常 current: サービス全体の警告は無い"
+  assert_file_contains "${out4}/delete_target_list.txt" "スキャン警告件数        : 0" "通常 current: スキャン警告 0"
+
+  local base5="${TEST_ROOT}/t11/logs5"
+  local out5="${TEST_ROOT}/t11/out5"
+  local svc5="${base5}/front/logs/intra-web"
+  make_old_file "${svc5}/mid/old.log" "${TWO_DAYS_AGO} 08:00:00"
+  make_old_file "${svc5}/outside_mid.log" "${TWO_DAYS_AGO} 08:00:00"
+  ln -s -- "." "${svc5}/mid/current"
+  touch -h -d "${TWO_DAYS_AGO} 08:00:00" -- "${svc5}/mid/current"
+  rc=0
+  text="$(printf 'y\n' | bash "$TARGET_SCRIPT" -d "$base5" -o "$out5" 2>&1)" || rc=$?
+  assert_eq "$rc" "0" "mid 全体を指す current でも exit 0"
+  assert_exists "${svc5}/mid/old.log" "mid 全体保護: mid 配下の古いファイルは残る"
+  assert_not_exists "${svc5}/outside_mid.log" "mid 全体保護: mid の外の古いファイルは消える"
+  assert_file_contains "${out5}/delete_target_list.txt" "mid ディレクトリ全体です" "レポート: mid 全体の警告"
+}
+
+# ==============================================================================
 # テスト実行
 # ==============================================================================
 run_test_1_full_e2e
@@ -845,6 +943,7 @@ run_test_7_errors_and_permissions
 run_test_8_inventory_sizes
 run_test_9_report_only
 run_test_10_keep_report_directory
+run_test_11_protection_scope
 
 printf '\n================================================================================\n'
 printf 'テスト結果サマリ: PASS=%d, FAIL=%d\n' "$PASS_COUNT" "$FAIL_COUNT"

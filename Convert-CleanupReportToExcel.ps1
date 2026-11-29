@@ -210,7 +210,7 @@ function Get-HeaderInt {
     if (-not $matched.Success) {
         return $null
     }
-    return [int]$matched.Groups[1].Value
+    return [int64]$matched.Groups[1].Value
 }
 
 function Get-ReportSectionName {
@@ -224,6 +224,7 @@ function Get-ReportSectionName {
     if ($Title -eq '削除実行結果') { return 'result' }
     if ($Title -eq 'スキャン警告詳細') { return 'scandetails' }
     if ($Title -eq '削除失敗・スキップ詳細') { return 'deleteissues' }
+    if ($Title -eq '保護範囲の注意') { return 'protection' }
     return 'ignore'
 }
 
@@ -326,6 +327,7 @@ function New-CleanupReport {
         InventoryServices  = New-Object System.Collections.Generic.List[object]
         InventoryEntries   = New-Object System.Collections.Generic.List[object]
         ScanWarningDetails = New-Object System.Collections.Generic.List[string]
+        ProtectionNotes    = New-Object System.Collections.Generic.List[string]
         DeleteIssues       = New-Object System.Collections.Generic.List[object]
         Deletion           = $deletion
         ParseNotes         = New-Object System.Collections.Generic.List[string]
@@ -441,6 +443,18 @@ function Add-ScanDetailLine {
     [void]$Report.ScanWarningDetails.Add($trim)
 }
 
+function Add-ProtectionNoteLine {
+    param($Report, [string]$Line)
+    if ([string]::IsNullOrWhiteSpace($Line)) {
+        return
+    }
+    $trim = $Line.Trim()
+    if ($trim -eq '(なし)') {
+        return
+    }
+    [void]$Report.ProtectionNotes.Add($trim)
+}
+
 function Add-DeleteIssueLine {
     param($Report, [string]$Line)
     if ([string]::IsNullOrWhiteSpace($Line)) {
@@ -511,6 +525,9 @@ function Add-CleanupWarnings {
         if ($link.Warning) {
             [void]$list.Add("currentリンクの注意: $($link.Raw)")
         }
+    }
+    foreach ($note in $Report.ProtectionNotes) {
+        [void]$list.Add("保護範囲: $note")
     }
     $seenMissing = @{}
     foreach ($svc in $Report.ServiceSummaries) {
@@ -595,6 +612,7 @@ function ConvertFrom-CleanupReportText {
             'dirs' { Add-PathListLine -List $report.DeleteDirs -Line $line }
             'result' { Add-DeletionResultLine -Report $report -Line $line }
             'scandetails' { Add-ScanDetailLine -Report $report -Line $line }
+            'protection' { Add-ProtectionNoteLine -Report $report -Line $line }
             'deleteissues' { Add-DeleteIssueLine -Report $report -Line $line }
             default { }
         }
@@ -613,6 +631,9 @@ function ConvertFrom-CleanupReportText {
             }
             [void]$warningList.Add("件数の不一致: $($row.Name) はレポートが $reportedText 、一覧が $($row.Actual) です。")
         }
+    }
+    foreach ($note in $report.Analytics.QualityNotes) {
+        [void]$warningList.Add("データ品質: $note")
     }
     $report.Warnings = @($warningList)
     $report.Analytics.Findings = @(New-CleanupFindings -Report $report -Analytics $report.Analytics)
@@ -1005,7 +1026,7 @@ function Format-PercentText {
     }
     $pct = ([decimal]$Numerator) * 100 / $den
     $culture = [System.Globalization.CultureInfo]::InvariantCulture
-    return [string]::Format($culture, '{0:0.0}%', [double]$pct)
+    return [string]::Format($culture, '{0:0.0}%', $pct)
 }
 
 function Add-Int64 {
@@ -1178,6 +1199,321 @@ function New-ServiceStat {
         DirCount    = 0
         DirMissing  = 0
     }
+}
+
+function Test-UnixPathWithin {
+    param([string]$Child, [string]$Parent)
+    if ([string]::IsNullOrEmpty($Parent) -or [string]::IsNullOrEmpty($Child)) {
+        return $false
+    }
+    $parent = $Parent.TrimEnd('/')
+    if ($parent.Length -eq 0) {
+        $parent = '/'
+    }
+    $child = $Child.TrimEnd('/')
+    if ($child.Length -eq 0) {
+        $child = '/'
+    }
+    if ($parent -eq '/') {
+        return $true
+    }
+    if ($child -eq $parent) {
+        return $true
+    }
+    return $Child.StartsWith($parent + '/')
+}
+
+function Get-CurrentTargetPath {
+    param($Link)
+    $target = [string]$Link.Target
+    if ($target -match '^(.*)\s+\(') {
+        $target = $Matches[1].Trim()
+    }
+    return $target.Trim()
+}
+
+function Get-OuterProtectedTargets {
+    param($Report, $Index)
+    $raw = New-Object System.Collections.Generic.List[string]
+    foreach ($link in $Report.CurrentLinks) {
+        if ($link.Warning) {
+            continue
+        }
+        $target = Get-CurrentTargetPath $link
+        if ([string]::IsNullOrEmpty($target)) {
+            continue
+        }
+        if (-not $Index.ContainsKey($target)) {
+            continue
+        }
+        $seen = $false
+        foreach ($existing in $raw) {
+            if ($existing -eq $target) {
+                $seen = $true
+                break
+            }
+        }
+        if (-not $seen) {
+            [void]$raw.Add($target)
+        }
+    }
+    $sorted = @($raw | Sort-Object { $_.Length }, { $_ })
+    $outer = New-Object System.Collections.Generic.List[string]
+    $skipped = 0
+    foreach ($target in $sorted) {
+        if ([string]::IsNullOrEmpty([string]$target)) {
+            continue
+        }
+        $covered = $false
+        foreach ($parent in $outer) {
+            if (Test-UnixPathWithin -Child $target -Parent $parent) {
+                $covered = $true
+                break
+            }
+        }
+        if ($covered) {
+            $skipped++
+        }
+        else {
+            [void]$outer.Add([string]$target)
+        }
+    }
+    return [pscustomobject]@{
+        Targets = $outer
+        Skipped = $skipped
+    }
+}
+
+function Get-RetentionBreakdown {
+    param($Report, $Cutoff, $DeleteFileSet, $OuterTargets)
+    $result = [pscustomobject]@{
+        CandidateCount    = 0
+        CandidateBytes    = [int64]0
+        FreshCount        = 0
+        FreshBytes        = [int64]0
+        ProtectedOldCount = 0
+        ProtectedOldBytes = [int64]0
+        OutsideCount      = 0
+        OutsideBytes      = [int64]0
+        UnexplainedCount  = 0
+        UnexplainedBytes  = [int64]0
+        UnknownCount      = 0
+        UnknownBytes      = [int64]0
+    }
+    $serviceRoots = New-Object System.Collections.Generic.List[string]
+    foreach ($svc in $Report.InventoryServices) {
+        if ($svc.Exists -and -not [string]::IsNullOrEmpty([string]$svc.Path)) {
+            [void]$serviceRoots.Add([string]$svc.Path)
+        }
+    }
+    if ($serviceRoots.Count -eq 0) {
+        foreach ($summary in $Report.ServiceSummaries) {
+            if ($summary.IsTotal) {
+                continue
+            }
+            if ($summary.Note -match 'ディレクトリなし') {
+                continue
+            }
+            if (-not [string]::IsNullOrEmpty([string]$summary.Path)) {
+                [void]$serviceRoots.Add([string]$summary.Path)
+            }
+        }
+    }
+    $linkPaths = @{}
+    foreach ($link in $Report.CurrentLinks) {
+        $linkPaths[[string]$link.Link] = $true
+    }
+    foreach ($entry in $Report.InventoryEntries) {
+        if ($entry.Kind -ne 'F' -and $entry.Kind -ne 'L') {
+            continue
+        }
+        $path = [string]$entry.Path
+        $bytes = [int64]$entry.OwnBytes
+        $inDelete = $DeleteFileSet.ContainsKey($path)
+        $underService = $false
+        foreach ($root in $serviceRoots) {
+            if (Test-UnixPathWithin -Child $path -Parent $root) {
+                $underService = $true
+                break
+            }
+        }
+        $underProtected = $false
+        foreach ($target in $OuterTargets) {
+            if (Test-UnixPathWithin -Child $path -Parent $target) {
+                $underProtected = $true
+                break
+            }
+        }
+        if ($linkPaths.ContainsKey($path)) {
+            $underProtected = $true
+        }
+        if ($inDelete) {
+            $result.CandidateCount = [int]$result.CandidateCount + 1
+            $result.CandidateBytes = Add-Int64 ([int64]$result.CandidateBytes) $bytes
+            continue
+        }
+        $mtime = $null
+        if ($null -ne $Cutoff) {
+            $mtime = ConvertTo-DateOrNull ([string]$entry.Mtime)
+        }
+        $days = $null
+        if ($null -ne $Cutoff -and $null -ne $mtime) {
+            $days = $Cutoff.Date.Subtract($mtime.Date).Days
+        }
+        if ($underProtected) {
+            if ($null -eq $days) {
+                $result.UnknownCount = [int]$result.UnknownCount + 1
+                $result.UnknownBytes = Add-Int64 ([int64]$result.UnknownBytes) $bytes
+            }
+            elseif ([int]$days -le 0) {
+                $result.FreshCount = [int]$result.FreshCount + 1
+                $result.FreshBytes = Add-Int64 ([int64]$result.FreshBytes) $bytes
+            }
+            else {
+                $result.ProtectedOldCount = [int]$result.ProtectedOldCount + 1
+                $result.ProtectedOldBytes = Add-Int64 ([int64]$result.ProtectedOldBytes) $bytes
+            }
+            continue
+        }
+        if (-not $underService) {
+            $result.OutsideCount = [int]$result.OutsideCount + 1
+            $result.OutsideBytes = Add-Int64 ([int64]$result.OutsideBytes) $bytes
+            continue
+        }
+        if ($null -eq $days) {
+            $result.UnknownCount = [int]$result.UnknownCount + 1
+            $result.UnknownBytes = Add-Int64 ([int64]$result.UnknownBytes) $bytes
+        }
+        elseif ([int]$days -le 0) {
+            $result.FreshCount = [int]$result.FreshCount + 1
+            $result.FreshBytes = Add-Int64 ([int64]$result.FreshBytes) $bytes
+        }
+        else {
+            $result.UnexplainedCount = [int]$result.UnexplainedCount + 1
+            $result.UnexplainedBytes = Add-Int64 ([int64]$result.UnexplainedBytes) $bytes
+        }
+    }
+    return $result
+}
+
+function Get-TierRollup {
+    param($Report, $ByService)
+    $rows = New-Object System.Collections.Generic.List[object]
+    foreach ($tier in @('front', 'back')) {
+        $services = 0
+        $present = 0
+        $bytes = [int64]0
+        $reclaim = [int64]0
+        $hasRow = $false
+        foreach ($svc in $Report.InventoryServices) {
+            if ([string]$svc.Tier -ne $tier) {
+                continue
+            }
+            $hasRow = $true
+            $services++
+            if ($svc.Exists) {
+                $present++
+                $bytes = Add-Int64 $bytes ([int64]$svc.Bytes)
+            }
+        }
+        foreach ($key in @($ByService.Keys)) {
+            if ([string]$key -like ($tier + '/*')) {
+                $stat = $ByService[$key]
+                $reclaim = Add-Int64 $reclaim ([int64]$stat.FileBytes)
+            }
+        }
+        [void]$rows.Add([pscustomobject]@{
+                Tier     = $tier
+                HasRow   = $hasRow
+                Services = $services
+                Present  = $present
+                Bytes    = $bytes
+                Reclaim  = $reclaim
+            })
+    }
+    return $rows
+}
+
+function Get-QualityNotes {
+    param($Report, $Index, $OuterTargets)
+    $notes = New-Object System.Collections.Generic.List[string]
+    foreach ($pair in @(
+            @{ Name = '削除対象ファイル'; Items = $Report.DeleteFiles },
+            @{ Name = '削除対象ディレクトリ'; Items = $Report.DeleteDirs }
+        )) {
+        $seen = @{}
+        $dups = 0
+        foreach ($path in $pair.Items) {
+            $text = [string]$path
+            if ($seen.ContainsKey($text)) {
+                $dups++
+            }
+            else {
+                $seen[$text] = $true
+            }
+        }
+        if ($dups -gt 0) {
+            [void]$notes.Add("$($pair.Name)のパスが $dups 件重複しています。総数は重複を含んだ値です。")
+        }
+    }
+    foreach ($svc in $Report.InventoryServices) {
+        if (-not $svc.Exists) {
+            continue
+        }
+        $path = [string]$svc.Path
+        $label = "$($svc.Tier)/$($svc.Service)"
+        if (-not $Index.ContainsKey($path)) {
+            [void]$notes.Add("サービス $label のパスが構造一覧にありません。")
+            continue
+        }
+        $entry = $Index[$path]
+        if ([int64]$entry.AggBytes -ne [int64]$svc.Bytes) {
+            [void]$notes.Add("サービス $label のサイズは $($svc.Bytes) バイトですが、同じパスの構造行は $($entry.AggBytes) バイトです。")
+        }
+        $files = 0
+        $dirs = 0
+        $links = 0
+        $others = 0
+        foreach ($item in $Report.InventoryEntries) {
+            if (-not (Test-UnixPathWithin -Child ([string]$item.Path) -Parent $path)) {
+                continue
+            }
+            switch ([string]$item.Kind) {
+                'F' { $files++ }
+                'D' { $dirs++ }
+                'L' { $links++ }
+                default { $others++ }
+            }
+        }
+        if ($files -ne [int]$svc.Files -or $dirs -ne [int]$svc.Dirs -or $links -ne [int]$svc.Links -or $others -ne [int]$svc.Others) {
+            [void]$notes.Add("サービス $label の件数（ファイル $($svc.Files)、ディレクトリ $($svc.Dirs)、リンク $($svc.Links)、その他 $($svc.Others)）と、構造行（ファイル $files、ディレクトリ $dirs、リンク $links、その他 $others）が一致しません。")
+        }
+    }
+    foreach ($summary in $Report.ServiceSummaries) {
+        if ($summary.IsTotal) {
+            continue
+        }
+        $count = 0
+        foreach ($path in $Report.DeleteFiles) {
+            if (Test-UnixPathWithin -Child ([string]$path) -Parent ([string]$summary.Path)) {
+                $count++
+            }
+        }
+        if ($count -ne [int]$summary.TotalFiles) {
+            [void]$notes.Add("サービス $([string]$summary.Path) の削除対象ファイルは集計が $($summary.TotalFiles) 件、一覧が $count 件です。")
+        }
+    }
+    foreach ($list in @($Report.DeleteFiles, $Report.DeleteDirs)) {
+        foreach ($path in $list) {
+            foreach ($target in $OuterTargets) {
+                if (Test-UnixPathWithin -Child ([string]$path) -Parent ([string]$target)) {
+                    [void]$notes.Add("削除対象 $path は、current の保護先 $target の配下です。削除条件と矛盾します。")
+                    break
+                }
+            }
+        }
+    }
+    return $notes
 }
 
 function Get-CleanupAnalytics {
@@ -1436,23 +1772,45 @@ function Get-CleanupAnalytics {
         }
     }
 
+    $outerProtected = Get-OuterProtectedTargets -Report $Report -Index $index
     $protectedBytes = $null
     $protectedSum = [int64]0
-    $protectedSeen = @{}
-    $protectedHits = 0
-    foreach ($link in $Report.CurrentLinks) {
-        if ($link.Warning) { continue }
-        $target = [string]$link.Target
-        if ($target -match '^(.*)\s+\(') { $target = $Matches[1].Trim() }
-        $target = $target.Trim()
-        if ($protectedSeen.ContainsKey($target)) { continue }
-        $protectedSeen[$target] = $true
-        if ($index.ContainsKey($target)) {
-            $protectedSum = Add-Int64 $protectedSum ([int64]$index[$target].AggBytes)
-            $protectedHits++
+    foreach ($target in $outerProtected.Targets) {
+        if ($index.ContainsKey([string]$target)) {
+            $protectedSum = Add-Int64 $protectedSum ([int64]$index[[string]$target].AggBytes)
         }
     }
-    if ($protectedHits -gt 0) { $protectedBytes = $protectedSum }
+    if ($outerProtected.Targets.Count -gt 0) {
+        $protectedBytes = $protectedSum
+    }
+    $retention = Get-RetentionBreakdown -Report $Report -Cutoff $cutoff -DeleteFileSet $deleteFileSet -OuterTargets $outerProtected.Targets
+    $tierRows = Get-TierRollup -Report $Report -ByService $byService
+    $qualityNotes = Get-QualityNotes -Report $Report -Index $index -OuterTargets $outerProtected.Targets
+    $topReclaim = $null
+    foreach ($key in @($byService.Keys)) {
+        $stat = $byService[$key]
+        $reclaimBytes = [int64]$stat.FileBytes
+        $replaceTop = $false
+        if ($null -eq $topReclaim) {
+            $replaceTop = $true
+        }
+        elseif ($reclaimBytes -gt [int64]$topReclaim.Bytes) {
+            $replaceTop = $true
+        }
+        elseif ($reclaimBytes -eq [int64]$topReclaim.Bytes -and [string]$key -lt [string]$topReclaim.Key) {
+            $replaceTop = $true
+        }
+        if ($replaceTop) {
+            $topReclaim = [pscustomobject]@{
+                Key   = [string]$key
+                Bytes = $reclaimBytes
+                Count = [int]$stat.FileCount
+            }
+        }
+    }
+    if ($null -ne $topReclaim -and [int64]$topReclaim.Bytes -le 0) {
+        $topReclaim = $null
+    }
 
     $basePath = ''
     if ($Report.Headers.Contains('対象ベースディレクトリ')) {
@@ -1540,9 +1898,14 @@ function Get-CleanupAnalytics {
         DuBefore            = [string]$diskBefore.DuText
         DuAfter             = [string]$diskAfter.DuText
         DuAfterFailed       = [bool]$diskAfter.Failed
-        ProtectedBytes      = $protectedBytes
-        Consistency         = $consistency
-        Findings            = @()
+        ProtectedBytes         = $protectedBytes
+        ProtectedNestedSkipped = [int]$outerProtected.Skipped
+        Retention              = $retention
+        TierRows               = $tierRows
+        QualityNotes           = $qualityNotes
+        TopReclaim             = $topReclaim
+        Consistency            = $consistency
+        Findings               = @()
     }
 }
 
@@ -1651,7 +2014,11 @@ function New-CleanupFindings {
     }
     if ($null -ne $Analytics.LargestFile) {
         $leaf = Get-UnixLeaf ([string]$Analytics.LargestFile.Path)
-        [void]$lines.Add("一番大きいファイルは $leaf で、$(Format-ByteSizeJa $Analytics.LargestFile.Bytes)です。")
+        $fileSentence = "一番大きいファイルは $leaf で、$(Format-ByteSizeJa $Analytics.LargestFile.Bytes)です。"
+        if ($null -ne $Analytics.SnapshotBytes -and [int64]$Analytics.SnapshotBytes -gt 0) {
+            $fileSentence += "ベース全体の $(Format-PercentText $Analytics.LargestFile.Bytes $Analytics.SnapshotBytes) です。"
+        }
+        [void]$lines.Add($fileSentence)
     }
     if ($null -ne $Analytics.OldestFile) {
         $leaf = Get-UnixLeaf ([string]$Analytics.OldestFile.Path)
@@ -1668,13 +2035,18 @@ function New-CleanupFindings {
         [void]$lines.Add("current リンクは $($Report.CurrentLinks.Count) 件です。そのうち注意が必要なものは $warnLinks 件です。")
     }
     if ($null -ne $Analytics.ProtectedBytes) {
-        [void]$lines.Add("警告のない current リンク先で、サイズが分かるものは $(Format-ByteSizeJa $Analytics.ProtectedBytes)です。")
+        $protectedSentence = "警告のない current リンク先で、サイズが分かるものは $(Format-ByteSizeJa $Analytics.ProtectedBytes)です。入れ子のリンク先は、外側のディレクトリサイズだけを足しています。"
+        if ([int]$Analytics.ProtectedNestedSkipped -gt 0) {
+            $protectedSentence += "内側として除外したリンク先は $($Analytics.ProtectedNestedSkipped) 件です。"
+        }
+        [void]$lines.Add($protectedSentence)
     }
     if ($null -ne $Analytics.DfUsePercent) {
         $diskSentence = "削除前の使用率は $($Analytics.DfUsePercent)% で、空きは $($Analytics.DfAvail) です。"
         if (-not [string]::IsNullOrEmpty([string]$Analytics.DfMount)) {
             $diskSentence += "マウントは $($Analytics.DfMount) です。"
         }
+        $diskSentence += "この使用率はログディレクトリ単体ではなく、このマウントのファイルシステム全体の値です。"
         [void]$lines.Add($diskSentence)
     }
     if (-not [string]::IsNullOrEmpty([string]$Analytics.DuBefore)) {
@@ -1689,6 +2061,60 @@ function New-CleanupFindings {
     elseif ($Analytics.DeletionExecuted) {
         [void]$lines.Add('削除後の使用量は記録されていません。')
     }
+
+    $retention = $Analytics.Retention
+    if ($null -ne $retention) {
+        [void]$lines.Add("削除対象のファイルとシンボリックリンクは $($retention.CandidateCount) 件、$(Format-ByteSizeJa $retention.CandidateBytes)です。基準日以降のため残すものは $($retention.FreshCount) 件、$(Format-ByteSizeJa $retention.FreshBytes)です。")
+        if ([int]$retention.ProtectedOldCount -gt 0) {
+            $keep = "current の保護で残る、基準日より前のファイルとリンクは $($retention.ProtectedOldCount) 件、$(Format-ByteSizeJa $retention.ProtectedOldBytes)です。削除見込には含まれません。"
+            if ([int64]$retention.ProtectedOldBytes -gt [int64]$Analytics.ReclaimFileBytes) {
+                $keep += "保護で残る古いデータの方が削除見込より大きいので、残している世代が想定どおりか確認してください。"
+            }
+            [void]$lines.Add($keep)
+        }
+        else {
+            [void]$lines.Add('current の保護で残っている、基準日より前のファイルとリンクは 0 件です。')
+        }
+        if ([int]$retention.UnexplainedCount -gt 0) {
+            [void]$lines.Add("サービス配下で、基準日より前なのに削除対象でも current の保護先でもないものが $($retention.UnexplainedCount) 件、$(Format-ByteSizeJa $retention.UnexplainedBytes)です。スクリプト本体、出力ファイル、多段リンクの途中は、理由がこの一覧に出ないまま残ります。それ以外があればスキャン結果を確認してください。")
+        }
+        if ([int]$retention.OutsideCount -gt 0) {
+            [void]$lines.Add("8つの ECS サービスの外にあるファイルとリンクは $($retention.OutsideCount) 件、$(Format-ByteSizeJa $retention.OutsideBytes)です。削除対象にはなりません。")
+        }
+    }
+    if ($null -ne $Analytics.TierRows) {
+        foreach ($tierRow in $Analytics.TierRows) {
+            if (-not $tierRow.HasRow) {
+                [void]$lines.Add("$($tierRow.Tier) のサービス行はありません。比較できるのは、行がある側だけです。")
+                continue
+            }
+            $tierSentence = "$($tierRow.Tier) はサービス $($tierRow.Services) 件のうち $($tierRow.Present) 件が存在し、ディレクトリサイズの合計は $(Format-ByteSizeJa $tierRow.Bytes)、削除見込は $(Format-ByteSizeJa $tierRow.Reclaim)です。"
+            if ([int64]$tierRow.Bytes -gt 0) {
+                $tierSentence += "削除見込は、その合計の $(Format-PercentText $tierRow.Reclaim $tierRow.Bytes) です。"
+            }
+            [void]$lines.Add($tierSentence)
+        }
+    }
+    if ($null -ne $Analytics.TopReclaim -and [int64]$Analytics.ReclaimFileBytes -gt 0) {
+        $share = Format-PercentText $Analytics.TopReclaim.Bytes $Analytics.ReclaimFileBytes
+        [void]$lines.Add("削除見込のうち最も大きいサービスは $($Analytics.TopReclaim.Key) で、$(Format-ByteSizeJa $Analytics.TopReclaim.Bytes)、見込全体の $share です。")
+    }
+    if ($Report.ProtectionNotes.Count -gt 0) {
+        [void]$lines.Add("current が mid の外を守っている記録が $($Report.ProtectionNotes.Count) 件あります。そのリンク先の古いファイルは削除対象に入りません。スキャンエラーではありません。")
+    }
+    $qualityCount = 0
+    if ($null -ne $Analytics.QualityNotes) {
+        $qualityCount = [int]$Analytics.QualityNotes.Count
+    }
+    if ($qualityCount -gt 0) {
+        [void]$lines.Add("サービス行と構造行の不一致、または削除一覧の矛盾が $qualityCount 件あります。分析シートの「データ品質」に差分を書いてあります。")
+    }
+    else {
+        [void]$lines.Add('サービス行と構造行の件数およびサイズに不一致はありません。')
+    }
+    [void]$lines.Add('サイズは見かけのバイト数です。シンボリックリンクの先は辿っていません。削除見込には、削除対象のファイルとリンク自身のサイズだけを入れ、ディレクトリ配下の集計は入れていません。')
+    [void]$lines.Add('これは抽出した標本ではなく、レポートに含まれる範囲の全件です。信頼区間は付けていません。')
+    [void]$lines.Add('df の使用率と du の使用量は、集計の単位が違うため同じ量としては比較できません。')
 
     $mismatch = 0
     foreach ($row in $Analytics.Consistency) {
@@ -1724,7 +2150,7 @@ function Write-OverviewSheet {
 
     $subtitle = $Sheet.Range('A2:H2')
     $subtitle.Merge() | Out-Null
-    $subtitle.Value2 = '削除前のスナップショットです。ディレクトリ構造、ファイルサイズ、経過日数、削除見込、ECSサービスごとの情報を含みます。'
+    $subtitle.Value2 = '削除前のスナップショットです。件数の整合、データ品質、保持と削除の内訳、front と back の比較、経過日数、削除見込を含みます。'
     $subtitle.Interior.Color = $script:ColorBand
     Set-RangeFont -Range $subtitle -Size 10 -Color $script:ColorText -Bold $false
     $subtitle.VerticalAlignment = -4108
@@ -2202,7 +2628,11 @@ function Write-TargetSheet {
         [int]$TabColor,
         [string]$PrintTitle
     )
-    $headers = @('パス', 'Tier', 'ECSサービス', '削除前サイズ(バイト)', '表示サイズ', '更新日時', '備考')
+    $sizeHeader = '削除前サイズ(バイト)'
+    if ($DirectorySize) {
+        $sizeHeader = '配下を含む集計サイズ(バイト)'
+    }
+    $headers = @('パス', 'Tier', 'ECSサービス', $sizeHeader, '表示サイズ', '更新日時', '備考')
     $index = Get-InventoryIndex $Report
     $rows = New-Object System.Collections.Generic.List[object]
     $flags = New-Object System.Collections.Generic.List[bool]
@@ -2483,7 +2913,7 @@ function Write-AnalysisSheet {
 
     $note = $Sheet.Range($Sheet.Cells.Item(2, 1), $Sheet.Cells.Item(2, $width))
     $note.Merge() | Out-Null
-    $note.Value2 = '削除見込は、削除対象のファイルとシンボリックリンクの見かけサイズです。ディレクトリの配下を含む集計サイズは足していません。'
+    $note.Value2 = '削除見込は、削除対象のファイルとシンボリックリンクの見かけサイズです。ディレクトリの配下を含む集計サイズは足していません。経過日数は、削除基準日の日付と更新日の日付の差です。'
     Set-RangeFont -Range $note -Size 10 -Color $script:ColorText -Bold $false
     $note.WrapText = $true
     $note.VerticalAlignment = -4108
@@ -2509,6 +2939,55 @@ function Write-AnalysisSheet {
     }
     $row = Write-InlineTable -Sheet $Sheet -StartRow $row -Headers @('項目', 'レポートの件数', '一覧の件数', '判定') `
         -Rows $consistencyRows -NumericColumns @(3) -CautionColumn 4
+
+    $row = Write-AnalysisHeading -Sheet $Sheet -Row $row -Text 'データ品質' -Columns $width
+    $qualityRows = New-Object System.Collections.Generic.List[object]
+    foreach ($qualityNote in @($analytics.QualityNotes)) {
+        if ([string]::IsNullOrWhiteSpace([string]$qualityNote)) { continue }
+        [void]$qualityRows.Add(@([string]$qualityNote))
+    }
+    $row = Write-InlineTable -Sheet $Sheet -StartRow $row -Headers @('内容') -Rows $qualityRows -NumericColumns @() -CautionColumn 0
+
+    $row = Write-AnalysisHeading -Sheet $Sheet -Row $row -Text '保持と削除の内訳' -Columns $width
+    $retentionRows = New-Object System.Collections.Generic.List[object]
+    $retention = $analytics.Retention
+    if ($null -ne $retention) {
+        [void]$retentionRows.Add(@('削除対象', '削除一覧にあるファイルとシンボリックリンクです。', [double]$retention.CandidateCount, [double]$retention.CandidateBytes, (Format-ByteSize $retention.CandidateBytes)))
+        [void]$retentionRows.Add(@('基準日以降のため残す', '更新日が削除基準日以降です。current の有無にかかわらず残します。', [double]$retention.FreshCount, [double]$retention.FreshBytes, (Format-ByteSize $retention.FreshBytes)))
+        [void]$retentionRows.Add(@('current の保護で残す古いもの', '基準日より前で、警告のない current のリンク先か current 自身です。', [double]$retention.ProtectedOldCount, [double]$retention.ProtectedOldBytes, (Format-ByteSize $retention.ProtectedOldBytes)))
+        [void]$retentionRows.Add(@('スキャン対象外', '8つの ECS サービスの外です。削除対象にはなりません。', [double]$retention.OutsideCount, [double]$retention.OutsideBytes, (Format-ByteSize $retention.OutsideBytes)))
+        [void]$retentionRows.Add(@('理由がレポートに無い古いもの', 'サービス配下で古いのに、削除一覧にも保護先にもありません。', [double]$retention.UnexplainedCount, [double]$retention.UnexplainedBytes, (Format-ByteSize $retention.UnexplainedBytes)))
+        [void]$retentionRows.Add(@('更新日時不明', '削除基準日または更新日を日付として読めません。', [double]$retention.UnknownCount, [double]$retention.UnknownBytes, (Format-ByteSize $retention.UnknownBytes)))
+    }
+    $row = Write-InlineTable -Sheet $Sheet -StartRow $row `
+        -Headers @('区分', '意味', '件数', 'サイズ(バイト)', '表示') `
+        -Rows $retentionRows -NumericColumns @(3, 4) -CautionColumn 0
+
+    $row = Write-AnalysisHeading -Sheet $Sheet -Row $row -Text 'front と back の比較' -Columns $width
+    $tierRows = New-Object System.Collections.Generic.List[object]
+    foreach ($tierRow in @($analytics.TierRows)) {
+        if ($null -eq $tierRow) { continue }
+        if (-not $tierRow.HasRow) {
+            [void]$tierRows.Add(@([string]$tierRow.Tier, 'サービス行なし', '', '', '', '', ''))
+            continue
+        }
+        $tierPercent = ''
+        if ([int64]$tierRow.Bytes -gt 0) {
+            $tierPercent = Format-PercentText $tierRow.Reclaim $tierRow.Bytes
+        }
+        [void]$tierRows.Add(@(
+                [string]$tierRow.Tier,
+                '行あり',
+                [double]$tierRow.Services,
+                [double]$tierRow.Present,
+                [double]$tierRow.Bytes,
+                [double]$tierRow.Reclaim,
+                $tierPercent
+            ))
+    }
+    $row = Write-InlineTable -Sheet $Sheet -StartRow $row `
+        -Headers @('層', '状態', 'サービス行', '存在するサービス', 'サイズ(バイト)', '削除見込(バイト)', '見込の割合') `
+        -Rows $tierRows -NumericColumns @(3, 4, 5, 6) -CautionColumn 0
 
     $row = Write-AnalysisHeading -Sheet $Sheet -Row $row -Text '経過日数（ファイルとシンボリックリンク）' -Columns $width
     $ageRows = New-Object System.Collections.Generic.List[object]
@@ -2586,7 +3065,15 @@ function Write-AnalysisSheet {
     elseif (-not [string]::IsNullOrEmpty([string]$analytics.DuAfter)) {
         [void]$diskRows.Add(@('削除後の du', [string]$analytics.DuAfter))
     }
-    [void](Write-InlineTable -Sheet $Sheet -StartRow $row -Headers @('項目', '値') -Rows $diskRows -NumericColumns @() -CautionColumn 0)
+    $row = Write-InlineTable -Sheet $Sheet -StartRow $row -Headers @('項目', '値') -Rows $diskRows -NumericColumns @() -CautionColumn 0
+
+    $row = Write-AnalysisHeading -Sheet $Sheet -Row $row -Text '分析の限界' -Columns $width
+    $limitRows = New-Object System.Collections.Generic.List[object]
+    [void]$limitRows.Add(@('サイズ', '見かけのバイト数です。シンボリックリンクの先は辿りません。ハードリンクが複数あると、同じ実体を二重に数えることがあります。'))
+    [void]$limitRows.Add(@('削除見込', '削除対象のファイルとリンク自身のサイズだけです。ディレクトリは配下の集計を足しません。削除後に空くブロック数とは一致しないことがあります。'))
+    [void]$limitRows.Add(@('対象範囲', 'レポートに含まれる全件です。標本ではないため、信頼区間は付けていません。df はファイルシステム全体、du はディレクトリ使用量で、単位の出どころが違います。'))
+    [void]$limitRows.Add(@('保護', '多段リンクの途中は、current 自身と最終リンク先だけでは理由を特定できないことがあります。'))
+    [void](Write-InlineTable -Sheet $Sheet -StartRow $row -Headers @('項目', '内容') -Rows $limitRows -NumericColumns @() -CautionColumn 0)
 
     Set-PreferredWidths -Sheet $Sheet -ColumnCount $width -Preferred @{
         1 = 28; 2 = 56; 3 = 20; 4 = 16; 5 = 22; 6 = 20; 7 = 16
@@ -2692,8 +3179,9 @@ function Export-CleanupReportToExcel {
 
     $text = Read-Utf8TextFile -Path $inputFull
     $report = ConvertFrom-CleanupReportText -Text $text
-    if ($report.InventoryEntries.Count -gt 1048000) {
-        throw "ディレクトリ構造の行数が Excel の上限を超えています: $($report.InventoryEntries.Count)"
+    $excelMaxRows = 1048000
+    if ($report.InventoryEntries.Count -gt $excelMaxRows -or $report.DeleteFiles.Count -gt $excelMaxRows -or $report.DeleteDirs.Count -gt $excelMaxRows) {
+        throw "Excel の行数上限を超えています。構造 $($report.InventoryEntries.Count) 行、削除ファイル $($report.DeleteFiles.Count) 行、削除ディレクトリ $($report.DeleteDirs.Count) 行です。"
     }
 
     $before = Get-ExcelProcessIds

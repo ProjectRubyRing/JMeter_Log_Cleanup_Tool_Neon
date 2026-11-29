@@ -42,6 +42,7 @@ SCRIPT_DIR="$(dirname -- "$SCRIPT_REAL_PATH")"
 # グローバル状態変数
 # ------------------------------------------------------------------------------
 BASE_DIR="$DEFAULT_BASE_DIR"
+BASE_DIR_REAL=""
 OUTPUT_DIR="$SCRIPT_DIR"
 OUTPUT_FILE_NAME="$DEFAULT_OUTPUT_FILE_NAME"
 OUTPUT_FILE=""
@@ -74,6 +75,8 @@ declare -a ALL_DEL_DIRS=() # find -depth の順 (深い階層から親の順) �
 SCAN_WARNINGS=0
 # スキャン中の警告本文。レポートの [スキャン警告詳細] へ書き出す
 declare -a WARN_MESSAGES=()
+# current が mid の外を守っている記録。スキャンエラーとは分けて書く
+declare -a PROTECTION_NOTES=()
 # 削除時の失敗・スキップ。KIND, 状態, パスをタブ区切りで保持する
 declare -a DELETE_ISSUE_ROWS=()
 
@@ -110,6 +113,8 @@ usage() {
   ファイルサイズ、ディレクトリサイズ、ECSサービス別情報を同一テキストへ書き出します。
   サイズは削除実行前のスナップショットです。
   スキャン警告、削除の失敗、スキップがあった場合は、そのパスも同じテキストへ書き出します。
+  current が mid の外を守る場合は [保護範囲の注意] を書きます。
+  ベースディレクトリ、サービスディレクトリ、mid 全体を守る場合はスキャン警告にします。
 EOF
 }
 
@@ -123,6 +128,12 @@ err() {
 warn() {
   printf '[WARN] %s\n' "$*" >&2
   WARN_MESSAGES+=("$*")
+  SCAN_WARNINGS=$(( SCAN_WARNINGS + 1 ))
+}
+
+# 削除中のスキップ。スキャン警告件数には含めない
+note_skip() {
+  printf '[WARN] %s\n' "$*" >&2
 }
 
 # ------------------------------------------------------------------------------
@@ -226,6 +237,7 @@ validate_and_normalize_paths() {
 
   # ベースディレクトリを論理フルパスへ正規化 (末尾スラッシュ除去)
   BASE_DIR="$(cd -- "$BASE_DIR" && pwd -L)"
+  BASE_DIR_REAL="$(readlink -f -- "$BASE_DIR")"
 
   # 出力ファイル名の妥当性チェック
   if [[ "$OUTPUT_FILE_NAME" == *"/"* || "$OUTPUT_FILE_NAME" == "." || "$OUTPUT_FILE_NAME" == ".." ]]; then
@@ -325,11 +337,62 @@ resolve_entry_real_path() {
 }
 
 # ------------------------------------------------------------------------------
+# child が parent 自身、または parent の配下なら 0
+# ------------------------------------------------------------------------------
+path_is_within() {
+  local child="${1%/}"
+  local parent="${2%/}"
+  if [[ -z "$child" ]]; then
+    child="/"
+  fi
+  if [[ -z "$parent" ]]; then
+    parent="/"
+  fi
+  if [[ "$parent" == "/" ]]; then
+    return 0
+  fi
+  [[ "$child" == "$parent" || "$child" == "$parent"/* ]]
+}
+
+# ------------------------------------------------------------------------------
+# current の保護範囲が mid の外まで広がるとき、理由を分けて記録する
+# ベース、サービス、mid 全体を含む場合は削除がほぼ無効になるためスキャン警告にする。
+# mid の外の一部だけを守る場合は、対応自体は仕様どおりなので警告件数には含めない。
+# ------------------------------------------------------------------------------
+note_protection_scope() {
+  local target_real="${1%/}"
+  local mid_dir_real="${2%/}"
+  local service_dir_real="${3%/}"
+  local link_path="$4"
+  local base_real="${BASE_DIR_REAL%/}"
+
+  if [[ -z "$target_real" ]]; then
+    return 0
+  fi
+  if [[ "$target_real" == "/" ]] || { [[ -n "$base_real" ]] && path_is_within "$base_real" "$target_real"; }; then
+    warn "current のリンク先がベースディレクトリ以上を含むため、スキャン対象の古いファイルは削除しません: ${link_path} -> ${target_real}"
+    return 0
+  fi
+  if [[ -n "$service_dir_real" ]] && path_is_within "$service_dir_real" "$target_real"; then
+    warn "current のリンク先がサービスディレクトリ全体を含むため、その配下の古いファイルは削除しません: ${link_path} -> ${target_real}"
+    return 0
+  fi
+  if [[ -n "$mid_dir_real" && "$target_real" == "$mid_dir_real" ]]; then
+    warn "current のリンク先が mid ディレクトリ全体です。mid 配下の古いファイルは削除しません: ${link_path} -> ${target_real}"
+    return 0
+  fi
+  if [[ -n "$mid_dir_real" ]] && ! path_is_within "$target_real" "$mid_dir_real"; then
+    PROTECTION_NOTES+=("current のリンク先が mid の外です。リンク先とその配下は削除しません: ${link_path} -> ${target_real}")
+  fi
+}
+
+# ------------------------------------------------------------------------------
 # mid 配下の current シンボリックリンクおよびリンク先ディレクトリを保護登録
 # ------------------------------------------------------------------------------
 collect_protected_paths_in_mid() {
   local mid_dir="$1"
   local mid_dir_real="$2"
+  local service_dir_real="$3"
   local link_path find_pid find_rc
 
   while IFS= read -r -d '' link_path; do
@@ -368,11 +431,11 @@ collect_protected_paths_in_mid() {
     if (( is_loop == 1 )); then
       warn "循環シンボリックリンクを検出しました (削除対象から除外します): ${link_path}"
       CURRENT_LINK_RECORDS+=("${link_path} -> (循環シンボリックリンク: リンク自体を除外)")
-      SCAN_WARNINGS=$(( SCAN_WARNINGS + 1 ))
     else
       local target_real=""
       if target_real="$(readlink -m -- "$link_path")"; then
         PROTECTED_TREES+=("$target_real")
+        note_protection_scope "$target_real" "$mid_dir_real" "$service_dir_real" "$link_path"
         if [[ -e "$link_path" ]]; then
           CURRENT_LINK_RECORDS+=("${link_path} -> ${target_real}")
         else
@@ -381,7 +444,6 @@ collect_protected_paths_in_mid() {
       else
         warn "シンボリックリンク先の解決に失敗しました (リンク自体を除外します): ${link_path}"
         CURRENT_LINK_RECORDS+=("${link_path} -> (解決不可: リンク自体を除外)")
-        SCAN_WARNINGS=$(( SCAN_WARNINGS + 1 ))
       fi
     fi
   done < <(find -H "$mid_dir" -type l -name 'current' -print0)
@@ -390,7 +452,6 @@ collect_protected_paths_in_mid() {
   wait "$find_pid" || find_rc=$?
   if (( find_rc != 0 )); then
     warn "current シンボリックリンクの検索中にエラーが発生しました (exit=${find_rc}): ${mid_dir}"
-    SCAN_WARNINGS=$(( SCAN_WARNINGS + 1 ))
   fi
 }
 
@@ -399,7 +460,7 @@ collect_protected_paths_in_mid() {
 # ------------------------------------------------------------------------------
 collect_all_current_protections() {
   local base_prefix="${BASE_DIR%/}"
-  local tier service service_dir mid_dir mid_dir_real
+  local tier service service_dir mid_dir mid_dir_real service_dir_real
 
   for tier in "${TIERS[@]}"; do
     for service in "${ECS_SERVICES[@]}"; do
@@ -407,7 +468,8 @@ collect_all_current_protections() {
       mid_dir="${service_dir}/mid"
       if [[ -d "$mid_dir" ]]; then
         mid_dir_real="$(readlink -f -- "$mid_dir")"
-        collect_protected_paths_in_mid "$mid_dir" "$mid_dir_real"
+        service_dir_real="$(readlink -f -- "$service_dir")"
+        collect_protected_paths_in_mid "$mid_dir" "$mid_dir_real" "$service_dir_real"
       fi
     done
   done
@@ -481,7 +543,6 @@ scan_service() {
   wait "$find_pid" || find_rc=$?
   if (( find_rc != 0 )); then
     warn "ログ検索中にエラーが発生しました (exit=${find_rc}): ${service_dir}"
-    SCAN_WARNINGS=$(( SCAN_WARNINGS + 1 ))
   fi
 
   # --------------------------------------------------------------------------
@@ -563,7 +624,6 @@ scan_service() {
     wait "$find_pid" || find_rc=$?
     if (( find_rc != 0 )); then
       warn "mid 配下のログ検索中にエラーが発生しました (exit=${find_rc}): ${mid_dir}"
-      SCAN_WARNINGS=$(( SCAN_WARNINGS + 1 ))
     fi
 
     unset dir_kept_count dir_del_count
@@ -856,7 +916,6 @@ collect_size_inventory() {
     fi
     if [[ ! "$size_raw" =~ ^[0-9]+$ ]]; then
       warn "サイズ値が不正なためインベントリからスキップしました: ${fpath}"
-      SCAN_WARNINGS=$(( SCAN_WARNINGS + 1 ))
       continue
     fi
 
@@ -900,7 +959,6 @@ collect_size_inventory() {
   wait "$find_pid" || find_rc=$?
   if (( find_rc != 0 )); then
     warn "ディレクトリ構造の取得中にエラーが発生しました (exit=${find_rc}): ${BASE_DIR}"
-    SCAN_WARNINGS=$(( SCAN_WARNINGS + 1 ))
   fi
 
   # 深い順に子の合算サイズを親へ加算する。
@@ -987,7 +1045,6 @@ collect_size_inventory() {
     wait "$sort_pid" || sort_rc=$?
     if (( sort_rc != 0 )); then
       warn "ディレクトリ構造の並べ替えに失敗しました (exit=${sort_rc})"
-      SCAN_WARNINGS=$(( SCAN_WARNINGS + 1 ))
     fi
   fi
 }
@@ -1039,6 +1096,15 @@ write_initial_report_file() {
       printf '%s\n' "  (検出されませんでした)"
     fi
     printf '\n'
+
+    if (( ${#PROTECTION_NOTES[@]} > 0 )); then
+      printf '%s\n' "[保護範囲の注意]"
+      local pnote
+      for pnote in "${PROTECTION_NOTES[@]}"; do
+        printf '  %s\n' "$pnote"
+      done
+      printf '\n'
+    fi
 
     printf '%s\n' "[サービス別 削除対象件数]"
     format_service_summary
@@ -1126,6 +1192,16 @@ display_summary_before_prompt() {
   fi
   printf '\n'
 
+  if (( ${#PROTECTION_NOTES[@]} > 0 )); then
+    printf '%s\n' "[保護範囲の注意]"
+    local pnote
+    for pnote in "${PROTECTION_NOTES[@]}"; do
+      printf '  %s\n' "$pnote"
+    done
+    printf '%s\n' "  ※ これはスキャンエラーではありません。current が mid の外を守っている記録です。"
+    printf '\n'
+  fi
+
   printf '%s\n' "$disk_before"
   printf '\n'
 
@@ -1160,7 +1236,7 @@ execute_deletion() {
   if (( ${#ALL_DEL_FILES[@]} > 0 )); then
     for f in "${ALL_DEL_FILES[@]}"; do
       if [[ ! -e "$f" && ! -L "$f" ]]; then
-        warn "既に存在しないためスキップしました: ${f}"
+        note_skip "既に存在しないためスキップしました: ${f}"
         DELETE_ISSUE_ROWS+=("$(printf 'F\tスキップ\t%s' "$(tsv_escape "$f")")")
         skipped_files=$(( skipped_files + 1 ))
         continue
@@ -1179,7 +1255,7 @@ execute_deletion() {
   if (( ${#ALL_DEL_DIRS[@]} > 0 )); then
     for d in "${ALL_DEL_DIRS[@]}"; do
       if [[ ! -d "$d" ]]; then
-        warn "ディレクトリが既に存在しないためスキップしました: ${d}"
+        note_skip "ディレクトリが既に存在しないためスキップしました: ${d}"
         DELETE_ISSUE_ROWS+=("$(printf 'D\tスキップ\t%s' "$(tsv_escape "$d")")")
         skipped_dirs=$(( skipped_dirs + 1 ))
         continue
