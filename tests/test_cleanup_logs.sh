@@ -690,6 +690,111 @@ run_test_8_inventory_sizes() {
 }
 
 # ==============================================================================
+# Test 9: --report-only / -n は削除せず、同一テキストへ一覧と容量・構造・サイズを書く
+# ==============================================================================
+run_test_9_report_only() {
+  printf '\n=== Test 9: レポート出力のみ (--report-only / -n) ===\n'
+  local base="${TEST_ROOT}/t9/logs"
+  local out_dir="${TEST_ROOT}/t9/out"
+  local svc="${base}/front/logs/intra-web"
+  local report="${out_dir}/delete_target_list.txt"
+
+  make_old_file "${svc}/old.log" "${TWO_DAYS_AGO} 08:00:00"
+  make_old_file "${svc}/mid/gone/old_mid.log" "${TWO_DAYS_AGO} 08:00:00"
+  make_old_file "${svc}/mid/active/keep.log" "${TWO_DAYS_AGO} 08:00:00"
+  make_old_symlink "active" "${svc}/mid/current"
+  make_today_file "${svc}/keep_today.log" "${TODAY} 00:00:01"
+  mkdir -p -- "${svc}/mid/empty_old"
+  touch -d "${TWO_DAYS_AGO} 05:00:00" -- "${svc}/mid/empty_old"
+
+  local help_out
+  help_out="$(bash "$TARGET_SCRIPT" --help)"
+  assert_contains "$help_out" "--report-only" "ヘルプ: --report-only を表示"
+  assert_contains "$help_out" "-n, --report-only" "ヘルプ: -n を表示"
+  assert_contains "$help_out" "削除は行いません" "ヘルプ: 削除しない旨"
+
+  local rc=0
+  local out
+  out="$(bash "$TARGET_SCRIPT" --report-only -d "$base" -o "$out_dir" -f "delete_target_list.txt" < /dev/null)" || rc=$?
+  assert_eq "$rc" "0" "--report-only は exit 0"
+  assert_not_contains "$out" "を削除しますか？" "--report-only: 削除確認プロンプトを出さない"
+  assert_not_contains "$out" "削除処理を開始します" "--report-only: 削除を開始しない"
+  assert_not_contains "$out" "削除をキャンセルしました" "--report-only: キャンセル経路に入らない"
+  assert_contains "$out" "レポート出力のみのため、削除は実行しませんでした" "--report-only: 未削除メッセージ"
+  assert_contains "$out" "指定されたディレクトリに削除対象一覧ファイルを出力しました" "--report-only: 出力通知"
+  assert_contains "$out" "$report" "--report-only: 出力先フルパス"
+  assert_contains "$out" "[削除前のディスク容量]" "--report-only: 画面にディスク容量"
+  assert_contains "$out" "${svc}" "--report-only: 画面にサービス別件数"
+
+  assert_exists "$report" "--report-only: レポートファイル生成"
+  assert_exists "${svc}/old.log" "--report-only: non-mid 旧ファイルは残る"
+  assert_exists "${svc}/mid/gone/old_mid.log" "--report-only: mid 旧ファイルは残る"
+  assert_exists "${svc}/mid/gone" "--report-only: 空になる予定のディレクトリも残る"
+  assert_exists "${svc}/mid/empty_old" "--report-only: 空の旧ディレクトリは残る"
+  assert_exists "${svc}/mid/active/keep.log" "--report-only: current 配下は残る"
+  assert_exists "${svc}/mid/current" "--report-only: current リンクは残る"
+  assert_exists "${svc}/keep_today.log" "--report-only: 本日ファイルは残る"
+
+  assert_file_contains "$report" "実行モード              : レポート出力のみ (削除しない)" "レポート: 実行モード"
+  assert_file_contains "$report" "ステータス: レポート出力のみ (削除未実行)" "レポート: 削除未実行ステータス"
+  assert_file_not_contains "$report" "削除済みファイル数" "レポート: 削除結果の件数は書かない"
+  assert_file_not_contains "$report" "[削除後のディスク容量]" "レポート: 削除後ディスク容量は書かない"
+  assert_file_not_contains "$report" "ユーザー確認によりキャンセル" "レポート: キャンセル記録ではない"
+  assert_file_contains "$report" "[削除前のディスク容量]" "レポート: ディスク容量節"
+  assert_file_contains "$report" "--- ファイルシステム容量 (df -hP) ---" "レポート: df -hP"
+  assert_file_contains "$report" "--- 対象ディレクトリ使用量 (du -sh) ---" "レポート: du -sh"
+  assert_file_contains "$report" "[ディレクトリ構造・ファイルサイズ・ディレクトリサイズ]" "レポート: 構造とサイズの見出し"
+  assert_file_contains "$report" "[ECSサービス別 ディレクトリサイズ]" "レポート: ECSサービス別の見出し"
+  assert_file_contains "$report" "INVENTORY_TSV_BEGIN" "レポート: インベントリ開始"
+  assert_file_contains "$report" "INVENTORY_TSV_END" "レポート: インベントリ終了"
+  assert_file_contains "$report" $'S\tfront\tintra-web\t' "レポート: ECSサービス行"
+  assert_file_contains "$report" "${svc}/old.log" "レポート: 削除対象ファイル"
+  assert_file_contains "$report" "${svc}/mid/gone/old_mid.log" "レポート: mid 削除対象ファイル"
+  assert_file_contains "$report" "${svc}/mid/gone" "レポート: 削除対象ディレクトリ"
+  assert_file_contains "$report" "${svc}/mid/empty_old" "レポート: 空ディレクトリも削除対象一覧へ"
+  assert_delete_section_not_contains "$report" "${svc}/keep_today.log" "レポート: 本日ファイルは削除対象外"
+  assert_delete_section_not_contains "$report" "${svc}/mid/active/keep.log" "レポート: current 配下は削除対象外"
+  assert_delete_section_not_contains "$report" "${svc}/mid/current" "レポート: current 自体は削除対象外"
+  assert_file_contains "$report" "${svc}/keep_today.log" "レポート: 保持ファイルも構造一覧に含む"
+
+  local own_size
+  own_size="$(stat -c '%s' -- "${svc}/old.log")"
+  assert_file_contains "$report" $'F\t'"$(printf '%s' "${svc}/old.log")"$'\t\t'"${own_size}"$'\t'"${own_size}" \
+    "レポート: old.log のファイルサイズ"
+
+  # 短い -n でも同じ契約。標準入力に y を流しても削除しない。
+  local rc_short=0
+  local out_short
+  out_short="$(printf 'y\n' | bash "$TARGET_SCRIPT" -n -d "$base" -o "$out_dir")" || rc_short=$?
+  assert_eq "$rc_short" "0" "-n は exit 0"
+  assert_not_contains "$out_short" "削除処理を開始します" "-n: 確認応答 y でも削除しない"
+  assert_contains "$out_short" "レポート出力のみのため、削除は実行しませんでした" "-n: 未削除メッセージ"
+  assert_exists "${svc}/old.log" "-n: 旧ファイルは残る"
+  assert_exists "${svc}/mid/gone" "-n: 削除対象ディレクトリは残る"
+  assert_file_contains "$report" "ステータス: レポート出力のみ (削除未実行)" "-n: 同一ファイルを上書きして未実行を記録"
+
+  # 削除対象 0 件でもプロンプトせず、構造と容量は書く
+  local base0="${TEST_ROOT}/t9/logs0"
+  local out0="${TEST_ROOT}/t9/out0"
+  local svc0="${base0}/front/logs/sf-api"
+  make_today_file "${svc0}/today_only.log" "${TODAY} 12:00:00"
+  local rc0=0
+  local out0_text
+  out0_text="$(bash "$TARGET_SCRIPT" --report-only -d "$base0" -o "$out0" < /dev/null)" || rc0=$?
+  assert_eq "$rc0" "0" "0件の --report-only は exit 0"
+  assert_contains "$out0_text" "削除対象のファイルおよびディレクトリはありません。" "0件: 対象なしを表示"
+  assert_contains "$out0_text" "レポート出力のみのため、削除は実行しませんでした" "0件: 未削除メッセージ"
+  assert_not_contains "$out0_text" "を削除しますか？" "0件: プロンプトを出さない"
+  assert_exists "${svc0}/today_only.log" "0件: 本日ファイルは残る"
+  assert_file_contains "${out0}/delete_target_list.txt" "削除対象ファイル総数    : 0 件" "0件レポート: ファイル 0 件"
+  assert_file_contains "${out0}/delete_target_list.txt" "INVENTORY_TSV_BEGIN" "0件レポート: 構造を書く"
+  assert_file_contains "${out0}/delete_target_list.txt" "[削除前のディスク容量]" "0件レポート: ディスク容量を書く"
+  assert_file_contains "${out0}/delete_target_list.txt" "[ECSサービス別 ディレクトリサイズ]" "0件レポート: ECSサービス別を書く"
+  assert_file_contains "${out0}/delete_target_list.txt" "ステータス: レポート出力のみ (削除未実行)" "0件レポート: 未実行ステータス"
+  assert_file_not_contains "${out0}/delete_target_list.txt" "削除対象なしのため削除処理スキップ" "0件レポート: 通常モードのスキップ記録ではない"
+}
+
+# ==============================================================================
 # テスト実行
 # ==============================================================================
 run_test_1_full_e2e
@@ -700,6 +805,7 @@ run_test_5_symlink_edge_cases
 run_test_6_zero_targets_and_self_protection
 run_test_7_errors_and_permissions
 run_test_8_inventory_sizes
+run_test_9_report_only
 
 printf '\n================================================================================\n'
 printf 'テスト結果サマリ: PASS=%d, FAIL=%d\n' "$PASS_COUNT" "$FAIL_COUNT"

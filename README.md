@@ -29,6 +29,9 @@ chmod +x ./cleanup_logs.sh
 # 対象ディレクトリ・出力先ディレクトリ・出力ファイル名を指定して実行
 ./cleanup_logs.sh -d /mnt/logs -o /var/tmp/cleanup_reports -f delete_target_list.txt
 
+# 削除せず、削除対象一覧・ディスク容量・ディレクトリ構造・サイズ・ECSサービス別情報だけを書き出す
+./cleanup_logs.sh --report-only -d /mnt/logs -o /var/tmp/cleanup_reports -f delete_target_list.txt
+
 # ヘルプ表示
 ./cleanup_logs.sh --help
 ```
@@ -40,6 +43,7 @@ chmod +x ./cleanup_logs.sh
 | `-d, --target-dir DIR` | ログ出力ベースディレクトリ | `/mnt/logs` |
 | `-o, --output-dir DIR` | 削除対象一覧・ディスク容量ファイルの出力先ディレクトリ | 本スクリプト配置ディレクトリ |
 | `-f, --output-file NAME` | 出力ファイル名（同名ファイルが存在する場合は上書き） | `delete_target_list.txt` |
+| `-n, --report-only` | 削除確認と削除は行わない。削除対象一覧、ディスク容量、ベースディレクトリ配下のディレクトリ構造、ファイルサイズ、ディレクトリサイズ、ECSサービス別情報を同一テキストへ書き出して終了する | 無効（確認後に削除） |
 | `-h, --help` | ヘルプ表示 | - |
 
 ## 実行フロー
@@ -56,6 +60,8 @@ chmod +x ./cleanup_logs.sh
    - ディレクトリ構造、ファイルサイズ、ディレクトリサイズ、ECSサービス別情報を含む旨
 6. 削除実行確認（`y` / `yes` で実行、それ以外はキャンセル）
 7. 削除実行後、削除結果および削除後ディスク容量を画面表示・出力ファイルへ追記
+
+`-n` / `--report-only` を指定した場合は、手順 5 の書き出しまでで終了します。削除確認は出さず、ファイルもディレクトリも削除しません。テキストの末尾には「レポート出力のみ (削除未実行)」と記録します。ディスク容量は、その時点の `df -hP` と `du -sh` です。
 
 テキストファイルには、削除対象一覧に加えて次を書き出します。サイズは削除実行前のスナップショットです。
 
