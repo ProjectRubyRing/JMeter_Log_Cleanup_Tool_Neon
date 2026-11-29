@@ -6,7 +6,7 @@
 .DESCRIPTION
   Tera Term の SSH SCP などで Windows へコピーしたテキストを読み、
   ディレクトリ構造、ファイルサイズ、ディレクトリサイズ、ECSサービス別情報、
-  削除対象、ディスク容量を Excel に出力します。
+  削除対象、削除見込、経過日数、ディスク容量を Excel に出力します。
 
   本文フォントは Meiryo UI、文字色は #333333、見出しのアクセントは #1A2B4C、
   警告・注意は #800020 です。配色は白とグレーのモノトーンを基調にします。
@@ -222,6 +222,8 @@ function Get-ReportSectionName {
     if ($Title -like '削除対象ファイル一覧*') { return 'files' }
     if ($Title -like '削除対象ディレクトリ一覧*') { return 'dirs' }
     if ($Title -eq '削除実行結果') { return 'result' }
+    if ($Title -eq 'スキャン警告詳細') { return 'scandetails' }
+    if ($Title -eq '削除失敗・スキップ詳細') { return 'deleteissues' }
     return 'ignore'
 }
 
@@ -323,9 +325,12 @@ function New-CleanupReport {
         InventoryHeaders   = @{}
         InventoryServices  = New-Object System.Collections.Generic.List[object]
         InventoryEntries   = New-Object System.Collections.Generic.List[object]
+        ScanWarningDetails = New-Object System.Collections.Generic.List[string]
+        DeleteIssues       = New-Object System.Collections.Generic.List[object]
         Deletion           = $deletion
         ParseNotes         = New-Object System.Collections.Generic.List[string]
         Warnings           = @()
+        Analytics          = $null
     }
 }
 
@@ -413,14 +418,49 @@ function Add-ServiceSummaryLine {
 
 function Add-PathListLine {
     param($List, [string]$Line)
+    if ($null -eq $Line) {
+        return
+    }
+    # パス末尾の空白はファイル名の一部になり得る。CR だけ外す。
+    $trim = $Line.TrimEnd([char]13)
+    if ($trim.Length -eq 0 -or $trim -eq '(なし)' -or $trim -match '^=+$') {
+        return
+    }
+    [void]$List.Add($trim)
+}
+
+function Add-ScanDetailLine {
+    param($Report, [string]$Line)
     if ([string]::IsNullOrWhiteSpace($Line)) {
         return
     }
     $trim = $Line.Trim()
-    if ($trim -eq '(なし)' -or $trim -match '^=+$') {
+    if ($trim -eq '(なし)') {
         return
     }
-    [void]$List.Add($trim)
+    [void]$Report.ScanWarningDetails.Add($trim)
+}
+
+function Add-DeleteIssueLine {
+    param($Report, [string]$Line)
+    if ([string]::IsNullOrWhiteSpace($Line)) {
+        return
+    }
+    # パス末尾の空白は名前の一部になり得る。CR だけ外す。
+    $trim = $Line.TrimEnd([char]13)
+    if ([string]::IsNullOrWhiteSpace($trim)) {
+        return
+    }
+    $fields = Split-TsvFields $trim
+    if ($fields.Count -lt 3) {
+        [void]$Report.ParseNotes.Add('削除失敗・スキップ詳細の列数が不足しているため読み飛ばしました。')
+        return
+    }
+    [void]$Report.DeleteIssues.Add([pscustomobject]@{
+            Kind   = [string]$fields[0]
+            Status = [string]$fields[1]
+            Path   = [string]$fields[2]
+        })
 }
 
 function Add-DeletionResultLine {
@@ -456,9 +496,16 @@ function Add-DeletionResultLine {
 function Add-CleanupWarnings {
     param($Report)
     $list = New-Object System.Collections.Generic.List[string]
-    $scan = Get-HeaderInt $Report.Headers 'スキャン警告件数'
-    if ($null -ne $scan -and $scan -gt 0) {
-        [void]$list.Add("スキャン警告が $scan 件あります。")
+    if ($Report.ScanWarningDetails.Count -gt 0) {
+        foreach ($detail in $Report.ScanWarningDetails) {
+            [void]$list.Add("スキャン警告: $detail")
+        }
+    }
+    else {
+        $scan = Get-HeaderInt $Report.Headers 'スキャン警告件数'
+        if ($null -ne $scan -and $scan -gt 0) {
+            [void]$list.Add("スキャン警告が $scan 件あります。詳細はレポートに残っていません。")
+        }
     }
     foreach ($link in $Report.CurrentLinks) {
         if ($link.Warning) {
@@ -547,10 +594,28 @@ function ConvertFrom-CleanupReportText {
             'files' { Add-PathListLine -List $report.DeleteFiles -Line $line }
             'dirs' { Add-PathListLine -List $report.DeleteDirs -Line $line }
             'result' { Add-DeletionResultLine -Report $report -Line $line }
+            'scandetails' { Add-ScanDetailLine -Report $report -Line $line }
+            'deleteissues' { Add-DeleteIssueLine -Report $report -Line $line }
             default { }
         }
     }
     Add-CleanupWarnings -Report $report
+    $report.Analytics = Get-CleanupAnalytics -Report $report
+    $warningList = New-Object System.Collections.Generic.List[string]
+    foreach ($warning in @($report.Warnings)) {
+        [void]$warningList.Add([string]$warning)
+    }
+    foreach ($row in $report.Analytics.Consistency) {
+        if (-not $row.Ok) {
+            $reportedText = '記載なし'
+            if ($null -ne $row.Reported) {
+                $reportedText = [string]$row.Reported
+            }
+            [void]$warningList.Add("件数の不一致: $($row.Name) はレポートが $reportedText 、一覧が $($row.Actual) です。")
+        }
+    }
+    $report.Warnings = @($warningList)
+    $report.Analytics.Findings = @(New-CleanupFindings -Report $report -Analytics $report.Analytics)
     return $report
 }
 
@@ -917,6 +982,730 @@ function Write-DataTable {
     return $lastDataRow
 }
 
+function Format-ByteSizeJa {
+    param($Bytes)
+    if ($null -eq $Bytes -or "$Bytes" -eq '') {
+        return ''
+    }
+    $text = Format-ByteSize $Bytes
+    if ($text -match '^(\d+) B$') {
+        return ($Matches[1] + ' バイト')
+    }
+    return $text
+}
+
+function Format-PercentText {
+    param($Numerator, $Denominator)
+    if ($null -eq $Numerator -or $null -eq $Denominator) {
+        return ''
+    }
+    $den = [decimal]$Denominator
+    if ($den -eq 0) {
+        return ''
+    }
+    $pct = ([decimal]$Numerator) * 100 / $den
+    $culture = [System.Globalization.CultureInfo]::InvariantCulture
+    return [string]::Format($culture, '{0:0.0}%', [double]$pct)
+}
+
+function Add-Int64 {
+    param([int64]$Left, [int64]$Right)
+    return [int64]([decimal]$Left + [decimal]$Right)
+}
+
+function Get-AnalyticsServiceKey {
+    param(
+        $Tier,
+        $Service,
+        [string]$Path
+    )
+    $tierText = [string]$Tier
+    $serviceText = [string]$Service
+    if (-not [string]::IsNullOrEmpty($tierText) -and -not [string]::IsNullOrEmpty($serviceText) -and $tierText -ne '-' -and $serviceText -ne '-') {
+        return ($tierText + '/' + $serviceText)
+    }
+    if ($Path -match '/(front|back)/logs/([^/]+)') {
+        return ($Matches[1] + '/' + $Matches[2])
+    }
+    return '-'
+}
+
+function ConvertTo-DateOrNull {
+    param([string]$Text)
+    if ([string]::IsNullOrEmpty($Text)) {
+        return $null
+    }
+    $matched = [regex]::Match($Text, '(\d{4})-(\d{2})-(\d{2})')
+    if (-not $matched.Success) {
+        return $null
+    }
+    try {
+        return New-Object datetime ([int]$matched.Groups[1].Value), ([int]$matched.Groups[2].Value), ([int]$matched.Groups[3].Value)
+    }
+    catch {
+        return $null
+    }
+}
+
+function Get-AgeBucketName {
+    param($Days)
+    if ($null -eq $Days) {
+        return '更新日時不明'
+    }
+    $n = [int]$Days
+    if ($n -le 0) { return '基準日以降' }
+    if ($n -le 7) { return '1〜7日前' }
+    if ($n -le 30) { return '8〜30日前' }
+    if ($n -le 90) { return '31〜90日前' }
+    return '91日以上前'
+}
+
+function Test-MountCoversPath {
+    param([string]$Mount, [string]$Path)
+    $mount = [string]$Mount
+    $path = [string]$Path
+    if ([string]::IsNullOrEmpty($mount)) {
+        return $false
+    }
+    $mount = $mount.TrimEnd('/')
+    $path = $path.TrimEnd('/')
+    if ([string]::IsNullOrEmpty($mount)) { $mount = '/' }
+    if ([string]::IsNullOrEmpty($path)) { $path = '/' }
+    if ($mount -eq '/') { return $true }
+    if ($path -eq $mount) { return $true }
+    return $path.StartsWith($mount + '/')
+}
+
+function ConvertTo-DfRow {
+    param([string]$Text)
+    if ($Text -match '^(Filesystem|ファイルシステム)\b') {
+        return $null
+    }
+    $parts = [regex]::Split($Text.Trim(), '\s+')
+    if ($parts.Count -lt 6) {
+        return $null
+    }
+    if ($parts[4] -notmatch '^(\d+)%$') {
+        return $null
+    }
+    $percent = [int]$Matches[1]
+    $mount = [string]($parts[5..($parts.Count - 1)] -join ' ')
+    return [pscustomobject]@{
+        UsePercent = $percent
+        Avail      = [string]$parts[3]
+        Mount      = $mount.Trim()
+        Size       = [string]$parts[1]
+        Used       = [string]$parts[2]
+        Filesystem = [string]$parts[0]
+    }
+}
+
+function Select-CoveringItem {
+    param(
+        $Rows,
+        [string]$BasePath,
+        [string]$Property
+    )
+    if ($null -eq $Rows -or $Rows.Count -eq 0) {
+        return $null
+    }
+    $best = $null
+    $bestLen = -1
+    foreach ($row in $Rows) {
+        if ($null -eq $row) { continue }
+        $mount = [string]$row.$Property
+        if (Test-MountCoversPath -Mount $mount -Path $BasePath) {
+            $len = $mount.TrimEnd('/').Length
+            if ([string]::IsNullOrEmpty($mount.TrimEnd('/'))) { $len = 1 }
+            if ($null -eq $best -or $len -gt $bestLen) {
+                $best = $row
+                $bestLen = $len
+            }
+        }
+    }
+    if ($null -ne $best) { return $best }
+    return $Rows[$Rows.Count - 1]
+}
+
+function Get-DiskSnapshot {
+    param($Lines, [string]$BasePath)
+    $dfRows = New-Object System.Collections.Generic.List[object]
+    $duRows = New-Object System.Collections.Generic.List[object]
+    $failed = $false
+    foreach ($line in $Lines) {
+        $text = [string]$line
+        if ([string]::IsNullOrWhiteSpace($text)) { continue }
+        if ($text -match '取得失敗') { $failed = $true }
+        $trim = $text.Trim()
+        if ($trim.StartsWith('---')) { continue }
+        if ($trim -match '^(\d+(?:\.\d+)?)([KMGTP])?[ \t]+(\S.*)$') {
+            $sizeText = [string]$Matches[1]
+            if (-not [string]::IsNullOrEmpty([string]$Matches[2])) {
+                $sizeText += [string]$Matches[2]
+            }
+            $duPath = [string]$Matches[3]
+            [void]$duRows.Add([pscustomobject]@{
+                    SizeText = $sizeText
+                    Path     = $duPath.Trim()
+                })
+            continue
+        }
+        $df = ConvertTo-DfRow $trim
+        if ($null -ne $df) {
+            [void]$dfRows.Add($df)
+        }
+    }
+    $duText = ''
+    $chosenDu = Select-CoveringItem -Rows $duRows -BasePath $BasePath -Property 'Path'
+    if ($null -ne $chosenDu) {
+        $duText = ('{0}（{1}）' -f $chosenDu.SizeText, $chosenDu.Path)
+        $failed = $false
+    }
+    $chosenDf = Select-CoveringItem -Rows $dfRows -BasePath $BasePath -Property 'Mount'
+    return [pscustomobject]@{
+        Df     = $chosenDf
+        DuText = $duText
+        Failed = $failed
+    }
+}
+
+function New-ServiceStat {
+    return [pscustomobject]@{
+        FileBytes   = [int64]0
+        FileCount   = 0
+        FileMissing = 0
+        DirBytes    = [int64]0
+        DirCount    = 0
+        DirMissing  = 0
+    }
+}
+
+function Get-CleanupAnalytics {
+    param($Report)
+    $index = Get-InventoryIndex $Report
+    $byService = @{}
+    $deleteFileSet = @{}
+    foreach ($path in $Report.DeleteFiles) {
+        $deleteFileSet[[string]$path] = $true
+    }
+    $deleteDirSet = @{}
+    foreach ($path in $Report.DeleteDirs) {
+        $deleteDirSet[[string]$path] = $true
+    }
+
+    $reclaimFileBytes = [int64]0
+    $reclaimFileKnown = 0
+    $reclaimFileMissing = 0
+    foreach ($path in $Report.DeleteFiles) {
+        $pathText = [string]$path
+        $entry = $null
+        if ($index.ContainsKey($pathText)) { $entry = $index[$pathText] }
+        $tier = '-'
+        $service = '-'
+        if ($null -ne $entry) {
+            $tier = [string]$entry.Tier
+            $service = [string]$entry.Service
+        }
+        $key = Get-AnalyticsServiceKey -Tier $tier -Service $service -Path $pathText
+        if (-not $byService.ContainsKey($key)) {
+            $byService[$key] = New-ServiceStat
+        }
+        $stat = $byService[$key]
+        $stat.FileCount = [int]$stat.FileCount + 1
+        if ($null -ne $entry) {
+            $own = [int64]$entry.OwnBytes
+            $reclaimFileBytes = Add-Int64 $reclaimFileBytes $own
+            $reclaimFileKnown++
+            $stat.FileBytes = Add-Int64 ([int64]$stat.FileBytes) $own
+        }
+        else {
+            $reclaimFileMissing++
+            $stat.FileMissing = [int]$stat.FileMissing + 1
+        }
+    }
+
+    $reclaimDirBytes = [int64]0
+    $reclaimDirMissing = 0
+    foreach ($path in $Report.DeleteDirs) {
+        $pathText = [string]$path
+        $entry = $null
+        if ($index.ContainsKey($pathText)) { $entry = $index[$pathText] }
+        $tier = '-'
+        $service = '-'
+        if ($null -ne $entry) {
+            $tier = [string]$entry.Tier
+            $service = [string]$entry.Service
+        }
+        $key = Get-AnalyticsServiceKey -Tier $tier -Service $service -Path $pathText
+        if (-not $byService.ContainsKey($key)) {
+            $byService[$key] = New-ServiceStat
+        }
+        $stat = $byService[$key]
+        $stat.DirCount = [int]$stat.DirCount + 1
+        if ($null -ne $entry) {
+            # 配下の集計サイズはファイルと二重になる。ディレクトリ自身だけを足す。
+            $own = [int64]$entry.OwnBytes
+            $reclaimDirBytes = Add-Int64 $reclaimDirBytes $own
+            $stat.DirBytes = Add-Int64 ([int64]$stat.DirBytes) $own
+        }
+        else {
+            $reclaimDirMissing++
+            $stat.DirMissing = [int]$stat.DirMissing + 1
+        }
+    }
+
+    $snapshot = Get-SnapshotBytes $Report
+    $serviceSum = $null
+    $largestService = $null
+    $runningSum = [int64]0
+    $anyService = $false
+    foreach ($svc in $Report.InventoryServices) {
+        if (-not $svc.Exists) { continue }
+        $anyService = $true
+        $runningSum = Add-Int64 $runningSum ([int64]$svc.Bytes)
+        $replace = $false
+        if ($null -eq $largestService) {
+            $replace = $true
+        }
+        elseif ([int64]$svc.Bytes -gt [int64]$largestService.Bytes) {
+            $replace = $true
+        }
+        elseif ([int64]$svc.Bytes -eq [int64]$largestService.Bytes -and [string]$svc.Path -lt [string]$largestService.Path) {
+            $replace = $true
+        }
+        if ($replace) { $largestService = $svc }
+    }
+    if ($anyService) { $serviceSum = $runningSum }
+    $serviceDiffer = $false
+    if ($null -ne $snapshot -and $null -ne $serviceSum -and [int64]$serviceSum -ne [int64]$snapshot) {
+        $serviceDiffer = $true
+    }
+    $largestServiceOut = $null
+    if ($null -ne $largestService) {
+        $largestServiceOut = [pscustomobject]@{
+            Key   = (Get-AnalyticsServiceKey -Tier $largestService.Tier -Service $largestService.Service -Path $largestService.Path)
+            Bytes = [int64]$largestService.Bytes
+            Path  = [string]$largestService.Path
+        }
+    }
+
+    $fileItems = New-Object System.Collections.Generic.List[object]
+    $dirItems = New-Object System.Collections.Generic.List[object]
+    foreach ($entry in $Report.InventoryEntries) {
+        if ($entry.Kind -eq 'F') { [void]$fileItems.Add($entry) }
+        elseif ($entry.Kind -eq 'D' -and [int]$entry.Depth -gt 0) { [void]$dirItems.Add($entry) }
+    }
+    $sortedFiles = @($fileItems | Sort-Object -Property @{ Expression = { [int64]$_.OwnBytes }; Descending = $true }, @{ Expression = { [string]$_.Path }; Descending = $false })
+    $sortedDirs = @($dirItems | Sort-Object -Property @{ Expression = { [int64]$_.AggBytes }; Descending = $true }, @{ Expression = { [string]$_.Path }; Descending = $false })
+    $topFiles = New-Object System.Collections.Generic.List[object]
+    $takenFiles = 0
+    foreach ($entry in $sortedFiles) {
+        if ($null -eq $entry) { continue }
+        if ($takenFiles -ge 20) { break }
+        [void]$topFiles.Add([pscustomobject]@{
+                Path     = [string]$entry.Path
+                Bytes    = [int64]$entry.OwnBytes
+                Mtime    = [string]$entry.Mtime
+                IsDelete = [bool]$deleteFileSet.ContainsKey([string]$entry.Path)
+            })
+        $takenFiles++
+    }
+    $topDirs = New-Object System.Collections.Generic.List[object]
+    $takenDirs = 0
+    foreach ($entry in $sortedDirs) {
+        if ($null -eq $entry) { continue }
+        if ($takenDirs -ge 20) { break }
+        [void]$topDirs.Add([pscustomobject]@{
+                Path     = [string]$entry.Path
+                Bytes    = [int64]$entry.AggBytes
+                Depth    = [int]$entry.Depth
+                IsDelete = [bool]$deleteDirSet.ContainsKey([string]$entry.Path)
+            })
+        $takenDirs++
+    }
+    $largestFile = $null
+    if ($topFiles.Count -gt 0) { $largestFile = $topFiles[0] }
+    $oldestFile = $null
+    foreach ($entry in $Report.InventoryEntries) {
+        if ($entry.Kind -ne 'F') { continue }
+        $when = ConvertTo-DateOrNull ([string]$entry.Mtime)
+        if ($null -eq $when) { continue }
+        $candidate = [pscustomobject]@{
+            Path  = [string]$entry.Path
+            Mtime = [string]$entry.Mtime
+            When  = $when
+            Bytes = [int64]$entry.OwnBytes
+        }
+        if ($null -eq $oldestFile -or $candidate.When -lt $oldestFile.When -or ($candidate.When -eq $oldestFile.When -and $candidate.Path -lt $oldestFile.Path)) {
+            $oldestFile = $candidate
+        }
+    }
+
+    $cutoff = $null
+    if ($Report.Headers.Contains('削除基準')) {
+        $cutoff = ConvertTo-DateOrNull ([string]$Report.Headers['削除基準'])
+    }
+    $ageOrder = @('基準日以降', '1〜7日前', '8〜30日前', '31〜90日前', '91日以上前', '更新日時不明')
+    $ageMap = @{}
+    $ageRows = New-Object System.Collections.Generic.List[object]
+    foreach ($name in $ageOrder) {
+        $row = [pscustomobject]@{
+            Name        = $name
+            FileCount   = 0
+            Bytes       = [int64]0
+            DeleteCount = 0
+            DeleteBytes = [int64]0
+        }
+        $ageMap[$name] = $row
+        [void]$ageRows.Add($row)
+    }
+    foreach ($entry in $Report.InventoryEntries) {
+        if ($entry.Kind -ne 'F' -and $entry.Kind -ne 'L') { continue }
+        $bucket = '更新日時不明'
+        if ($null -ne $cutoff) {
+            $mtime = ConvertTo-DateOrNull ([string]$entry.Mtime)
+            if ($null -ne $mtime) {
+                $days = $cutoff.Date.Subtract($mtime.Date).Days
+                $bucket = Get-AgeBucketName -Days $days
+            }
+        }
+        $row = $ageMap[$bucket]
+        $row.FileCount = [int]$row.FileCount + 1
+        $row.Bytes = Add-Int64 ([int64]$row.Bytes) ([int64]$entry.OwnBytes)
+        if ($deleteFileSet.ContainsKey([string]$entry.Path)) {
+            $row.DeleteCount = [int]$row.DeleteCount + 1
+            $row.DeleteBytes = Add-Int64 ([int64]$row.DeleteBytes) ([int64]$entry.OwnBytes)
+        }
+    }
+    $heaviest = $null
+    foreach ($row in $ageRows) {
+        if ([int64]$row.DeleteBytes -gt 0 -and ($null -eq $heaviest -or [int64]$row.DeleteBytes -gt [int64]$heaviest.DeleteBytes)) {
+            $heaviest = $row
+        }
+    }
+
+    $blocked = @{}
+    $failedFileBytes = [int64]0
+    $failedFileKnown = 0
+    $failedFileMissing = 0
+    foreach ($issue in $Report.DeleteIssues) {
+        $issuePath = [string]$issue.Path
+        if ([string]$issue.Status -eq '失敗' -or [string]$issue.Status -eq 'スキップ') {
+            $blocked[$issuePath] = $true
+        }
+        if ([string]$issue.Kind -eq 'F' -and [string]$issue.Status -eq '失敗') {
+            if ($index.ContainsKey($issuePath)) {
+                $failedFileBytes = Add-Int64 $failedFileBytes ([int64]$index[$issuePath].OwnBytes)
+                $failedFileKnown++
+            }
+            else {
+                $failedFileMissing++
+            }
+        }
+    }
+
+    $deletionExecuted = [bool]($Report.Deletion.Present -and $null -ne $Report.Deletion.FilesDeleted)
+    $failOrSkip = 0
+    foreach ($number in @($Report.Deletion.FilesFailed, $Report.Deletion.FilesSkipped, $Report.Deletion.DirsFailed, $Report.Deletion.DirsSkipped)) {
+        if ($null -ne $number) { $failOrSkip += [int]$number }
+    }
+    $canAttribute = [bool]($deletionExecuted -and ($failOrSkip -eq 0 -or $Report.DeleteIssues.Count -gt 0))
+    $freedBytes = [int64]0
+    $freedComplete = $false
+    if ($canAttribute) {
+        $freedComplete = $true
+        foreach ($path in $Report.DeleteFiles) {
+            $pathText = [string]$path
+            if ($blocked.ContainsKey($pathText)) { continue }
+            if ($index.ContainsKey($pathText)) {
+                $freedBytes = Add-Int64 $freedBytes ([int64]$index[$pathText].OwnBytes)
+            }
+            else {
+                $freedComplete = $false
+            }
+        }
+        foreach ($path in $Report.DeleteDirs) {
+            $pathText = [string]$path
+            if ($blocked.ContainsKey($pathText)) { continue }
+            if ($index.ContainsKey($pathText)) {
+                $freedBytes = Add-Int64 $freedBytes ([int64]$index[$pathText].OwnBytes)
+            }
+            else {
+                $freedComplete = $false
+            }
+        }
+    }
+
+    $protectedBytes = $null
+    $protectedSum = [int64]0
+    $protectedSeen = @{}
+    $protectedHits = 0
+    foreach ($link in $Report.CurrentLinks) {
+        if ($link.Warning) { continue }
+        $target = [string]$link.Target
+        if ($target -match '^(.*)\s+\(') { $target = $Matches[1].Trim() }
+        $target = $target.Trim()
+        if ($protectedSeen.ContainsKey($target)) { continue }
+        $protectedSeen[$target] = $true
+        if ($index.ContainsKey($target)) {
+            $protectedSum = Add-Int64 $protectedSum ([int64]$index[$target].AggBytes)
+            $protectedHits++
+        }
+    }
+    if ($protectedHits -gt 0) { $protectedBytes = $protectedSum }
+
+    $basePath = ''
+    if ($Report.Headers.Contains('対象ベースディレクトリ')) {
+        $basePath = ([string]$Report.Headers['対象ベースディレクトリ']).Trim()
+    }
+    $diskBefore = Get-DiskSnapshot -Lines $Report.DiskBefore -BasePath $basePath
+    $diskAfter = Get-DiskSnapshot -Lines $Report.DiskAfter -BasePath $basePath
+    $dfPercent = $null
+    $dfAvail = ''
+    $dfMount = ''
+    if ($null -ne $diskBefore.Df) {
+        $dfPercent = [int]$diskBefore.Df.UsePercent
+        $dfAvail = [string]$diskBefore.Df.Avail
+        $dfMount = [string]$diskBefore.Df.Mount
+    }
+
+    $consistency = New-Object System.Collections.Generic.List[object]
+    $reportedFiles = Get-HeaderInt $Report.Headers '削除対象ファイル総数'
+    if ($null -ne $reportedFiles) {
+        $fileOk = ([int64]$reportedFiles -eq [int64]$Report.DeleteFiles.Count)
+        [void]$consistency.Add([pscustomobject]@{ Name = '削除対象ファイル'; Reported = $reportedFiles; Actual = [int]$Report.DeleteFiles.Count; Ok = $fileOk })
+    }
+    $reportedDirs = Get-HeaderInt $Report.Headers '削除対象ディレクトリ総数'
+    if ($null -ne $reportedDirs) {
+        $dirOk = ([int64]$reportedDirs -eq [int64]$Report.DeleteDirs.Count)
+        [void]$consistency.Add([pscustomobject]@{ Name = '削除対象ディレクトリ'; Reported = $reportedDirs; Actual = [int]$Report.DeleteDirs.Count; Ok = $dirOk })
+    }
+    $summaryFiles = 0
+    $summaryDirs = 0
+    $sawSummary = $false
+    foreach ($summary in $Report.ServiceSummaries) {
+        if ($summary.IsTotal) { continue }
+        $sawSummary = $true
+        $summaryFiles += [int]$summary.TotalFiles
+        $summaryDirs += [int]$summary.EmptyDirs
+    }
+    if ($sawSummary -and $null -ne $reportedFiles) {
+        $sumOk = ([int64]$reportedFiles -eq [int64]$summaryFiles)
+        [void]$consistency.Add([pscustomobject]@{ Name = 'サービス別のファイル合計'; Reported = $reportedFiles; Actual = $summaryFiles; Ok = $sumOk })
+    }
+    if ($sawSummary -and $null -ne $reportedDirs) {
+        $sumDirOk = ([int64]$reportedDirs -eq [int64]$summaryDirs)
+        [void]$consistency.Add([pscustomobject]@{ Name = 'サービス別の空ディレクトリ合計'; Reported = $reportedDirs; Actual = $summaryDirs; Ok = $sumDirOk })
+    }
+    if ($Report.ScanWarningDetails.Count -gt 0) {
+        $reportedScan = Get-HeaderInt $Report.Headers 'スキャン警告件数'
+        if ($null -ne $reportedScan) {
+            $scanOk = ([int64]$reportedScan -eq [int64]$Report.ScanWarningDetails.Count)
+            [void]$consistency.Add([pscustomobject]@{ Name = 'スキャン警告詳細'; Reported = $reportedScan; Actual = $Report.ScanWarningDetails.Count; Ok = $scanOk })
+        }
+    }
+    if ($Report.DeleteIssues.Count -gt 0 -and $deletionExecuted) {
+        $issueOk = ([int64]$failOrSkip -eq [int64]$Report.DeleteIssues.Count)
+        [void]$consistency.Add([pscustomobject]@{ Name = '削除失敗・スキップ'; Reported = $failOrSkip; Actual = $Report.DeleteIssues.Count; Ok = $issueOk })
+    }
+
+    return [pscustomobject]@{
+        ByService           = $byService
+        ReclaimFileBytes    = $reclaimFileBytes
+        ReclaimFileKnown    = $reclaimFileKnown
+        ReclaimFileMissing  = $reclaimFileMissing
+        ReclaimDirBytes     = $reclaimDirBytes
+        ReclaimDirCount     = [int]$Report.DeleteDirs.Count
+        ReclaimDirMissing   = $reclaimDirMissing
+        SnapshotBytes       = $snapshot
+        DeletionExecuted    = $deletionExecuted
+        CanAttributeFreed   = $canAttribute
+        FreedBytes          = $freedBytes
+        FreedComplete       = $freedComplete
+        FailedFileBytes     = $failedFileBytes
+        FailedFileKnown     = $failedFileKnown
+        FailedFileMissing   = $failedFileMissing
+        LargestService      = $largestServiceOut
+        ServiceSumBytes     = $serviceSum
+        ServiceBytesDiffer  = $serviceDiffer
+        LargestFile         = $largestFile
+        OldestFile          = $oldestFile
+        HeaviestAge         = $heaviest
+        AgeRows             = $ageRows
+        TopFiles            = $topFiles
+        TopDirs             = $topDirs
+        DfUsePercent        = $dfPercent
+        DfAvail             = $dfAvail
+        DfMount             = $dfMount
+        DuBefore            = [string]$diskBefore.DuText
+        DuAfter             = [string]$diskAfter.DuText
+        DuAfterFailed       = [bool]$diskAfter.Failed
+        ProtectedBytes      = $protectedBytes
+        Consistency         = $consistency
+        Findings            = @()
+    }
+}
+
+function New-CleanupFindings {
+    param($Report, $Analytics)
+    $lines = New-Object System.Collections.Generic.List[string]
+    $mode = ''
+    if ($Report.Headers.Contains('実行モード')) {
+        $mode = [string]$Report.Headers['実行モード']
+    }
+    $status = ''
+    if ($Report.Deletion.Present) {
+        $status = [string]$Report.Deletion.Status
+    }
+    if ($status -match 'キャンセル') {
+        [void]$lines.Add('削除はキャンセルされ、ファイルは消していません。')
+    }
+    elseif ($mode -match 'レポート出力のみ' -or $status -match 'レポート出力のみ') {
+        [void]$lines.Add('このレポートは一覧の出力だけです。削除は実行していません。')
+    }
+    elseif ($status -match '削除対象なし') {
+        [void]$lines.Add('削除対象はなく、削除は実行していません。')
+    }
+    elseif ($Analytics.DeletionExecuted) {
+        [void]$lines.Add('削除は実行されています。')
+    }
+    elseif ($mode -match '確認後に削除') {
+        [void]$lines.Add('確認のあと削除するモードです。この一覧は削除前のものです。')
+    }
+    elseif ($Report.DeleteFiles.Count -eq 0 -and $Report.DeleteDirs.Count -eq 0) {
+        [void]$lines.Add('削除対象はありません。')
+    }
+    else {
+        [void]$lines.Add('実行モードの記載がありません。')
+    }
+
+    if ($null -eq $Analytics.SnapshotBytes) {
+        [void]$lines.Add('ベース全体のサイズは記録されていません。')
+    }
+    else {
+        [void]$lines.Add("ベース全体のサイズは $(Format-ByteSizeJa $Analytics.SnapshotBytes)です。")
+    }
+
+    if ($Report.DeleteFiles.Count -eq 0 -and [int]$Analytics.ReclaimFileMissing -eq 0) {
+        [void]$lines.Add('削除見込のファイルはありません。')
+    }
+    elseif ([int]$Analytics.ReclaimFileMissing -gt 0) {
+        [void]$lines.Add("削除見込のファイルは $($Report.DeleteFiles.Count) 件です。サイズが分かるものは $(Format-ByteSizeJa $Analytics.ReclaimFileBytes)、サイズが不明なものは $($Analytics.ReclaimFileMissing) 件です。割合は出していません。")
+    }
+    else {
+        $sentence = "削除見込のファイルは $($Report.DeleteFiles.Count) 件、$(Format-ByteSizeJa $Analytics.ReclaimFileBytes)です。"
+        if ($null -ne $Analytics.SnapshotBytes -and [int64]$Analytics.SnapshotBytes -gt 0) {
+            $sentence += "ベース全体の $(Format-PercentText $Analytics.ReclaimFileBytes $Analytics.SnapshotBytes) です。"
+        }
+        [void]$lines.Add($sentence)
+    }
+
+    if ([int]$Analytics.ReclaimDirCount -eq 0) {
+        [void]$lines.Add('削除対象のディレクトリはありません。')
+    }
+    else {
+        $knownDirs = [int]$Analytics.ReclaimDirCount - [int]$Analytics.ReclaimDirMissing
+        [void]$lines.Add("削除対象のディレクトリは $($Analytics.ReclaimDirCount) 件です。見込にはディレクトリ自身のサイズだけを使い、配下の集計サイズは足しません。サイズが分かるものは $knownDirs 件、サイズが不明なものは $($Analytics.ReclaimDirMissing) 件です。")
+    }
+
+    if ($null -ne $Report.Deletion.FilesDeleted) {
+        $skipped = 0
+        $failed = 0
+        if ($null -ne $Report.Deletion.FilesSkipped) { $skipped = [int]$Report.Deletion.FilesSkipped }
+        if ($null -ne $Report.Deletion.FilesFailed) { $failed = [int]$Report.Deletion.FilesFailed }
+        [void]$lines.Add("ファイルの結果は、削除 $([int]$Report.Deletion.FilesDeleted) 件、スキップ $skipped 件、失敗 $failed 件です。")
+    }
+    if ($null -ne $Report.Deletion.DirsDeleted) {
+        $skippedDirs = 0
+        $failedDirs = 0
+        if ($null -ne $Report.Deletion.DirsSkipped) { $skippedDirs = [int]$Report.Deletion.DirsSkipped }
+        if ($null -ne $Report.Deletion.DirsFailed) { $failedDirs = [int]$Report.Deletion.DirsFailed }
+        [void]$lines.Add("ディレクトリの結果は、削除 $([int]$Report.Deletion.DirsDeleted) 件、スキップ $skippedDirs 件、失敗 $failedDirs 件です。")
+    }
+    if ([int]$Analytics.FailedFileKnown -gt 0) {
+        [void]$lines.Add("失敗したファイルのうち、サイズが分かるものは $(Format-ByteSizeJa $Analytics.FailedFileBytes)です。")
+    }
+    if ($Analytics.CanAttributeFreed) {
+        $knownText = Format-ByteSizeJa $Analytics.FreedBytes
+        if ($Analytics.FreedComplete) {
+            [void]$lines.Add("削除に成功し、サイズも分かる対象は ${knownText}です。")
+        }
+        else {
+            [void]$lines.Add("成功してサイズも分かる対象は ${knownText}です。サイズ不明の成功分があるため、空いた合計は確定できません。")
+        }
+    }
+    elseif ($Analytics.DeletionExecuted) {
+        [void]$lines.Add('失敗またはスキップのパス一覧が無いため、実際に空いた容量は切り分けできません。')
+    }
+
+    if ($null -ne $Analytics.LargestService) {
+        [void]$lines.Add("一番大きいサービスは $($Analytics.LargestService.Key) で、$(Format-ByteSizeJa $Analytics.LargestService.Bytes)です。")
+    }
+    if ($null -ne $Analytics.SnapshotBytes -and $null -ne $Analytics.ServiceSumBytes) {
+        if ($Analytics.ServiceBytesDiffer) {
+            [void]$lines.Add("サービス別の合計は $(Format-ByteSizeJa $Analytics.ServiceSumBytes)で、ベース全体は $(Format-ByteSizeJa $Analytics.SnapshotBytes)です。サービス以外のパスがベースに含まれていると、この差が出ます。")
+        }
+        else {
+            [void]$lines.Add("サービス別の合計は $(Format-ByteSizeJa $Analytics.ServiceSumBytes)で、ベース全体と同じです。")
+        }
+    }
+    if ($null -ne $Analytics.LargestFile) {
+        $leaf = Get-UnixLeaf ([string]$Analytics.LargestFile.Path)
+        [void]$lines.Add("一番大きいファイルは $leaf で、$(Format-ByteSizeJa $Analytics.LargestFile.Bytes)です。")
+    }
+    if ($null -ne $Analytics.OldestFile) {
+        $leaf = Get-UnixLeaf ([string]$Analytics.OldestFile.Path)
+        [void]$lines.Add("更新日時が一番古いファイルは $leaf で、$($Analytics.OldestFile.Mtime) です。")
+    }
+    if ($null -ne $Analytics.HeaviestAge) {
+        [void]$lines.Add("削除見込が最も多い経過は $($Analytics.HeaviestAge.Name) で、$(Format-ByteSizeJa $Analytics.HeaviestAge.DeleteBytes)です。")
+    }
+    if ($Report.CurrentLinks.Count -gt 0) {
+        $warnLinks = 0
+        foreach ($link in $Report.CurrentLinks) {
+            if ($link.Warning) { $warnLinks++ }
+        }
+        [void]$lines.Add("current リンクは $($Report.CurrentLinks.Count) 件です。そのうち注意が必要なものは $warnLinks 件です。")
+    }
+    if ($null -ne $Analytics.ProtectedBytes) {
+        [void]$lines.Add("警告のない current リンク先で、サイズが分かるものは $(Format-ByteSizeJa $Analytics.ProtectedBytes)です。")
+    }
+    if ($null -ne $Analytics.DfUsePercent) {
+        $diskSentence = "削除前の使用率は $($Analytics.DfUsePercent)% で、空きは $($Analytics.DfAvail) です。"
+        if (-not [string]::IsNullOrEmpty([string]$Analytics.DfMount)) {
+            $diskSentence += "マウントは $($Analytics.DfMount) です。"
+        }
+        [void]$lines.Add($diskSentence)
+    }
+    if (-not [string]::IsNullOrEmpty([string]$Analytics.DuBefore)) {
+        [void]$lines.Add("削除前の使用量は $($Analytics.DuBefore)です。")
+    }
+    if ($Analytics.DuAfterFailed) {
+        [void]$lines.Add('削除後の使用量は取得できていません。')
+    }
+    elseif (-not [string]::IsNullOrEmpty([string]$Analytics.DuAfter)) {
+        [void]$lines.Add("削除後の使用量は $($Analytics.DuAfter)です。")
+    }
+    elseif ($Analytics.DeletionExecuted) {
+        [void]$lines.Add('削除後の使用量は記録されていません。')
+    }
+
+    $mismatch = 0
+    foreach ($row in $Analytics.Consistency) {
+        if (-not $row.Ok) { $mismatch++ }
+    }
+    if ($mismatch -gt 0) {
+        [void]$lines.Add("件数の不一致が $mismatch 件あります。概要の注意に内容を書いてあります。")
+    }
+    else {
+        [void]$lines.Add('件数の不一致はありません。')
+    }
+    [void]$lines.Add("注意・警告は $(@($Report.Warnings).Count) 件です。")
+    foreach ($line in $lines) {
+        Write-Output $line
+    }
+}
+
 function Write-OverviewSheet {
     param($Excel, $Sheet, $Report)
     $Sheet.Cells.Font.Name = $script:FontName
@@ -935,7 +1724,7 @@ function Write-OverviewSheet {
 
     $subtitle = $Sheet.Range('A2:H2')
     $subtitle.Merge() | Out-Null
-    $subtitle.Value2 = '削除前のスナップショットです。ディレクトリ構造、ファイルサイズ、ディレクトリサイズ、ECSサービスごとの情報を含みます。'
+    $subtitle.Value2 = '削除前のスナップショットです。ディレクトリ構造、ファイルサイズ、経過日数、削除見込、ECSサービスごとの情報を含みます。'
     $subtitle.Interior.Color = $script:ColorBand
     Set-RangeFont -Range $subtitle -Size 10 -Color $script:ColorText -Bold $false
     $subtitle.VerticalAlignment = -4108
@@ -993,14 +1782,33 @@ function Write-OverviewSheet {
         }
     }
 
-    $kpiTitle = $Sheet.Range('A13:D13')
+    $modeLabel = $Sheet.Cells.Item(12, 1)
+    $modeLabel.Value2 = '実行モード'
+    $modeLabel.Interior.Color = $script:ColorLabel
+    Set-RangeFont -Range $modeLabel -Size 10 -Color $script:ColorText -Bold $true
+    $modeRange = $Sheet.Range('B12:E12')
+    $modeRange.Merge() | Out-Null
+    $modeText = '（記載なし）'
+    if ($Report.Headers.Contains('実行モード')) {
+        $rawMode = [string]$Report.Headers['実行モード']
+        if (-not [string]::IsNullOrWhiteSpace($rawMode)) {
+            $modeText = $rawMode
+        }
+    }
+    $modeRange.Value2 = ConvertTo-ExcelText $modeText
+    Set-RangeFont -Range $modeRange -Size 10 -Color $script:ColorText -Bold $false
+    $modeRange.VerticalAlignment = -4108
+    Set-ThinBorder -Range $Sheet.Range('A12:E12') -Color $script:ColorLine
+    $Sheet.Rows.Item(12).RowHeight = 20
+
+    $kpiTitle = $Sheet.Range('A13:F13')
     $kpiTitle.Merge() | Out-Null
     $kpiTitle.Value2 = '集計'
     Set-RangeFont -Range $kpiTitle -Size 12 -Color $script:ColorAccent -Bold $true
     $kpiTitle.Borders.Item(9).Color = $script:ColorAccent
     $kpiTitle.Borders.Item(9).Weight = 3
 
-    $kpiHeaders = @('削除対象ファイル', '削除対象ディレクトリ', '削除前合計サイズ(バイト)', '注意・警告')
+    $kpiHeaders = @('削除対象ファイル', '削除対象ディレクトリ', 'ベース全体のサイズ(バイト)', '注意・警告', '削除見込サイズ(バイト)', '削除見込の割合')
     for ($column = 0; $column -lt $kpiHeaders.Count; $column++) {
         $cell = $Sheet.Cells.Item(14, 1 + $column)
         $cell.Value2 = $kpiHeaders[$column]
@@ -1010,7 +1818,7 @@ function Write-OverviewSheet {
         $cell.VerticalAlignment = -4108
         $cell.WrapText = $true
     }
-    $Sheet.Rows.Item(14).RowHeight = 30
+    $Sheet.Rows.Item(14).RowHeight = 36
 
     $fileCount = Get-HeaderInt $Report.Headers '削除対象ファイル総数'
     if ($null -eq $fileCount) {
@@ -1043,17 +1851,52 @@ function Write-OverviewSheet {
     else {
         Set-RangeFont -Range $Sheet.Cells.Item(15, 4) -Size 16 -Color $script:ColorText -Bold $true
     }
+    $reclaimBytes = $null
+    $reclaimMissing = 0
+    $reclaimPercent = ''
+    if ($null -ne $Report.Analytics) {
+        $reclaimBytes = [int64]$Report.Analytics.ReclaimFileBytes
+        $reclaimMissing = [int]$Report.Analytics.ReclaimFileMissing
+        if ($reclaimMissing -eq 0 -and $null -ne $snapshotBytes -and [int64]$snapshotBytes -gt 0) {
+            $reclaimPercent = Format-PercentText $reclaimBytes $snapshotBytes
+        }
+    }
+    if ($null -eq $reclaimBytes) {
+        $Sheet.Cells.Item(15, 5).Value2 = '（サイズ情報なし）'
+        Set-RangeFont -Range $Sheet.Cells.Item(15, 5) -Size 14 -Color $script:ColorWarn -Bold $true
+    }
+    else {
+        $Sheet.Cells.Item(15, 5).Value2 = [double]$reclaimBytes
+        $Sheet.Cells.Item(15, 5).NumberFormat = '#,##0'
+        Set-RangeFont -Range $Sheet.Cells.Item(15, 5) -Size 16 -Color $script:ColorText -Bold $true
+    }
+    $Sheet.Cells.Item(15, 6).NumberFormat = '@'
+    if ($reclaimMissing -gt 0) {
+        $Sheet.Cells.Item(15, 6).Value2 = 'サイズ不明あり'
+        Set-RangeFont -Range $Sheet.Cells.Item(15, 6) -Size 12 -Color $script:ColorWarn -Bold $true
+    }
+    else {
+        $Sheet.Cells.Item(15, 6).Value2 = $reclaimPercent
+        Set-RangeFont -Range $Sheet.Cells.Item(15, 6) -Size 16 -Color $script:ColorText -Bold $true
+    }
     foreach ($column in 1, 2, 4) {
         $Sheet.Cells.Item(15, $column).NumberFormat = '#,##0'
     }
-    $kpiValues = $Sheet.Range('A15:D15')
+    $kpiValues = $Sheet.Range('A15:F15')
     $kpiValues.HorizontalAlignment = -4108
     $kpiValues.VerticalAlignment = -4108
     $kpiValues.Interior.Color = $script:ColorAlt
-    Set-ThinBorder -Range $Sheet.Range('A14:D15') -Color $script:ColorLine
+    Set-ThinBorder -Range $Sheet.Range('A14:F15') -Color $script:ColorLine
     $Sheet.Rows.Item(15).RowHeight = 28
 
-    $units = @('件', '件', (Format-ByteSize $snapshotBytes), '件')
+    $percentCaption = ''
+    if ($reclaimMissing -gt 0) {
+        $percentCaption = 'サイズ不明'
+    }
+    elseif (-not [string]::IsNullOrEmpty($reclaimPercent)) {
+        $percentCaption = 'ベース全体との比'
+    }
+    $units = @('件', '件', (Format-ByteSize $snapshotBytes), '件', (Format-ByteSize $reclaimBytes), $percentCaption)
     for ($column = 0; $column -lt $units.Count; $column++) {
         $unitCell = $Sheet.Cells.Item(16, 1 + $column)
         $unitCell.Value2 = $units[$column]
@@ -1097,8 +1940,39 @@ function Write-OverviewSheet {
     $legend.WrapText = $true
     $Sheet.Rows.Item($legendRow).RowHeight = 32
 
+    $findingStart = $legendRow + 2
+    $findingTitle = $Sheet.Range($Sheet.Cells.Item($findingStart, 1), $Sheet.Cells.Item($findingStart, 8))
+    $findingTitle.Merge() | Out-Null
+    $findingTitle.Value2 = '所見'
+    Set-RangeFont -Range $findingTitle -Size 12 -Color $script:ColorAccent -Bold $true
+    $findingTitle.Borders.Item(9).Color = $script:ColorAccent
+    $findingTitle.Borders.Item(9).Weight = 3
+    $Sheet.Rows.Item($findingStart).RowHeight = 22
+    $findings = $null
+    if ($null -ne $Report.Analytics) {
+        $findings = $Report.Analytics.Findings
+    }
+    if ($null -eq $findings -or $findings.Count -eq 0) {
+        $noneFinding = $Sheet.Range($Sheet.Cells.Item($findingStart + 1, 1), $Sheet.Cells.Item($findingStart + 1, 8))
+        $noneFinding.Merge() | Out-Null
+        $noneFinding.Value2 = '（なし）'
+        Set-RangeFont -Range $noneFinding -Size 10 -Color $script:ColorText -Bold $false -Italic $true
+    }
+    else {
+        for ($index = 0; $index -lt $findings.Count; $index++) {
+            $row = $findingStart + 1 + $index
+            $range = $Sheet.Range($Sheet.Cells.Item($row, 1), $Sheet.Cells.Item($row, 8))
+            $range.Merge() | Out-Null
+            $range.Value2 = ConvertTo-ExcelText $findings[$index]
+            Set-RangeFont -Range $range -Size 10 -Color $script:ColorText -Bold $false
+            $range.WrapText = $true
+            $range.VerticalAlignment = -4108
+            $Sheet.Rows.Item($row).RowHeight = 36
+        }
+    }
+
     Set-PreferredWidths -Sheet $Sheet -ColumnCount 8 -Preferred @{
-        1 = 28; 2 = 24; 3 = 28; 4 = 16; 5 = 18; 6 = 14; 7 = 14; 8 = 18
+        1 = 28; 2 = 24; 3 = 28; 4 = 18; 5 = 24; 6 = 18; 7 = 14; 8 = 18
     }
     Set-SheetChrome -Excel $Excel -Sheet $Sheet -HeaderTitle '概要' -HeaderRows 2 -TabColor $script:ColorAccent
 }
@@ -1109,13 +1983,14 @@ function Write-ServiceSheet {
         'Tier', 'ECSサービス', '対象パス', '状態',
         '削除前ディレクトリサイズ(バイト)', '表示サイズ',
         'ファイル数', 'ディレクトリ数', 'シンボリックリンク数', 'その他',
-        '削除対象ファイル合計', 'mid以外', 'mid配下', '空ディレクトリ'
+        '削除対象ファイル合計', 'mid以外', 'mid配下', '空ディレクトリ',
+        '削除見込サイズ(バイト)', '表示', '割合'
     )
     $rows = New-Object System.Collections.Generic.List[object]
     $flags = New-Object System.Collections.Generic.List[bool]
     $merged = Get-MergedServiceRows $Report
-    # 0=バイト, 1..8=ファイル数から空ディレクトリまで
-    $totals = @(0L, 0L, 0L, 0L, 0L, 0L, 0L, 0L, 0L)
+    # 0=バイト, 1..8=ファイル数から空ディレクトリまで, 9=削除見込ファイル
+    $totals = @(0L, 0L, 0L, 0L, 0L, 0L, 0L, 0L, 0L, 0L)
     $hasSize = $false
     $hasSummary = $false
     foreach ($item in $merged) {
@@ -1188,16 +2063,35 @@ function Write-ServiceSheet {
             }
             else {
                 $cells += [double]$countValues[$index]
-                $totals[$index + 1] += [int64]$countValues[$index]
+                $totals[$index + 1] = Add-Int64 ([int64]$totals[$index + 1]) ([int64]$countValues[$index])
             }
         }
+        $reclaim = [int64]0
+        $fileMissing = 0
+        $serviceKey = Get-AnalyticsServiceKey -Tier $tier -Service $service -Path $path
+        if ($null -ne $Report.Analytics -and $Report.Analytics.ByService.ContainsKey($serviceKey)) {
+            $stat = $Report.Analytics.ByService[$serviceKey]
+            $reclaim = [int64]$stat.FileBytes
+            $fileMissing = [int]$stat.FileMissing
+        }
+        $totals[9] = Add-Int64 ([int64]$totals[9]) $reclaim
+        $cells += [double]$reclaim
+        $cells += (ConvertTo-ExcelText (Format-ByteSize $reclaim))
+        $pctText = ''
+        if ($null -ne $bytes -and [int64]$bytes -gt 0) {
+            $pctText = Format-PercentText $reclaim $bytes
+            if ($fileMissing -gt 0) {
+                $pctText += '（一部不明）'
+            }
+        }
+        $cells += (ConvertTo-ExcelText $pctText)
         [void]$rows.Add($cells)
         [void]$flags.Add((Test-CautionText $status))
     }
     $last = Write-DataTable -Excel $Excel -Sheet $Sheet -Headers $headers -Rows $rows `
-        -NumericColumns @(5, 7, 8, 9, 10, 11, 12, 13, 14) -CautionColumn 4 -CautionFlags $flags.ToArray() `
+        -NumericColumns @(5, 7, 8, 9, 10, 11, 12, 13, 14, 15) -CautionColumn 4 -CautionFlags $flags.ToArray() `
         -KindColumn 0 -EmptyText 'ECSサービスの情報はありません。' `
-        -Widths @{ 1 = 12; 2 = 16; 3 = 72; 4 = 18; 5 = 24; 6 = 16; 7 = 12; 8 = 16; 9 = 20; 10 = 12; 11 = 20; 12 = 12; 13 = 12; 14 = 16 } `
+        -Widths @{ 1 = 12; 2 = 16; 3 = 72; 4 = 18; 5 = 24; 6 = 16; 7 = 12; 8 = 16; 9 = 20; 10 = 12; 11 = 20; 12 = 12; 13 = 12; 14 = 16; 15 = 22; 16 = 14; 17 = 16 } `
         -TabColor $script:ColorAccent -PrintTitle 'ECSサービス'
     if ($rows.Count -gt 0) {
         $totalRow = $last + 1
@@ -1211,13 +2105,21 @@ function Write-ServiceSheet {
                 $Sheet.Cells.Item($totalRow, (6 + $index)).Value2 = [double]$totals[$index]
             }
         }
-        $totalRange = $Sheet.Range($Sheet.Cells.Item($totalRow, 1), $Sheet.Cells.Item($totalRow, 14))
+        $Sheet.Cells.Item($totalRow, 16).Value2 = Format-ByteSize $totals[9]
+        if ($hasSize -and [int64]$totals[0] -gt 0) {
+            $totalPercent = Format-PercentText $totals[9] $totals[0]
+            if ($null -ne $Report.Analytics -and [int]$Report.Analytics.ReclaimFileMissing -gt 0) {
+                $totalPercent += '（一部不明）'
+            }
+            $Sheet.Cells.Item($totalRow, 17).Value2 = $totalPercent
+        }
+        $totalRange = $Sheet.Range($Sheet.Cells.Item($totalRow, 1), $Sheet.Cells.Item($totalRow, $headers.Count))
         $totalRange.Interior.Color = $script:ColorBand
         Set-RangeFont -Range $totalRange -Size 10 -Color $script:ColorText -Bold $true
         $totalRange.Borders.Item(8).Color = $script:ColorAccent
         $totalRange.Borders.Item(8).Weight = 3
         Set-ThinBorder -Range $totalRange -Color $script:ColorLine
-        foreach ($column in 5, 7, 8, 9, 10, 11, 12, 13, 14) {
+        foreach ($column in 5, 7, 8, 9, 10, 11, 12, 13, 14, 15) {
             $Sheet.Cells.Item($totalRow, $column).NumberFormat = '#,##0'
             $Sheet.Cells.Item($totalRow, $column).HorizontalAlignment = -4152
         }
@@ -1304,10 +2206,14 @@ function Write-TargetSheet {
     $index = Get-InventoryIndex $Report
     $rows = New-Object System.Collections.Generic.List[object]
     $flags = New-Object System.Collections.Generic.List[bool]
+    $ownSum = [int64]0
+    $knownCount = 0
+    $missingCount = 0
     foreach ($path in $Paths) {
         $tier = '-'
         $service = '対象外'
         $bytes = $null
+        $ownBytes = $null
         $mtime = ''
         $note = ''
         if ($index.ContainsKey($path)) {
@@ -1318,11 +2224,12 @@ function Write-TargetSheet {
                 $service = '対象外'
             }
             $mtime = [string]$entry.Mtime
+            $ownBytes = [int64]$entry.OwnBytes
             if ($DirectorySize -or $entry.Kind -eq 'D') {
                 $bytes = [int64]$entry.AggBytes
             }
             else {
-                $bytes = [int64]$entry.OwnBytes
+                $bytes = $ownBytes
             }
         }
         else {
@@ -1334,6 +2241,13 @@ function Write-TargetSheet {
             if ($Report.InventoryEntries.Count -gt 0) {
                 $note = 'サイズ情報なし'
             }
+        }
+        if ($null -ne $ownBytes) {
+            $ownSum = Add-Int64 $ownSum $ownBytes
+            $knownCount++
+        }
+        else {
+            $missingCount++
         }
         $sizeCell = ''
         $sizeText = ''
@@ -1352,11 +2266,36 @@ function Write-TargetSheet {
             ))
         [void]$flags.Add((Test-CautionText $note))
     }
-    [void](Write-DataTable -Excel $Excel -Sheet $Sheet -Headers $headers -Rows $rows `
+    $last = Write-DataTable -Excel $Excel -Sheet $Sheet -Headers $headers -Rows $rows `
             -NumericColumns @(4) -CautionColumn 7 -CautionFlags $flags.ToArray() `
             -KindColumn 0 -EmptyText $EmptyText `
-            -Widths @{ 1 = 72; 2 = 12; 3 = 16; 4 = 24; 5 = 16; 6 = 20; 7 = 18 } `
-            -TabColor $TabColor -PrintTitle $PrintTitle)
+            -Widths @{ 1 = 72; 2 = 12; 3 = 16; 4 = 24; 5 = 16; 6 = 20; 7 = 36 } `
+            -TabColor $TabColor -PrintTitle $PrintTitle
+    if ($Paths.Count -gt 0) {
+        $totalRow = $last + 1
+        $Sheet.Cells.Item($totalRow, 1).Value2 = '合計'
+        if ($knownCount -gt 0) {
+            $Sheet.Cells.Item($totalRow, 4).Value2 = [double]$ownSum
+            $Sheet.Cells.Item($totalRow, 4).NumberFormat = '#,##0'
+            $Sheet.Cells.Item($totalRow, 4).HorizontalAlignment = -4152
+            $Sheet.Cells.Item($totalRow, 5).Value2 = Format-ByteSize $ownSum
+        }
+        $totalNote = "自身のサイズが分かるもの $knownCount 件"
+        if ($missingCount -gt 0) {
+            $totalNote += " / サイズ不明 $missingCount 件"
+        }
+        if ($DirectorySize) {
+            $totalNote += '。合計はディレクトリ自身のサイズです。各行は配下を含む集計です。'
+        }
+        $Sheet.Cells.Item($totalRow, 7).Value2 = $totalNote
+        $totalRange = $Sheet.Range($Sheet.Cells.Item($totalRow, 1), $Sheet.Cells.Item($totalRow, 7))
+        $totalRange.Interior.Color = $script:ColorBand
+        Set-RangeFont -Range $totalRange -Size 10 -Color $script:ColorText -Bold $true
+        $totalRange.Borders.Item(8).Color = $script:ColorAccent
+        $totalRange.Borders.Item(8).Weight = 3
+        Set-ThinBorder -Range $totalRange -Color $script:ColorLine
+        $Sheet.Rows.Item($totalRow).RowHeight = 32
+    }
 }
 
 function Write-LinkSheet {
@@ -1426,6 +2365,15 @@ function Write-ResultSheet {
             }
             [void]$flags.Add($caution)
         }
+        foreach ($issue in $Report.DeleteIssues) {
+            $label = [string]$issue.Status + [string]$issue.Kind
+            if ([string]$issue.Kind -eq 'F' -and [string]$issue.Status -eq '失敗') { $label = '失敗ファイル' }
+            elseif ([string]$issue.Kind -eq 'F' -and [string]$issue.Status -eq 'スキップ') { $label = 'スキップファイル' }
+            elseif ([string]$issue.Kind -eq 'D' -and [string]$issue.Status -eq '失敗') { $label = '失敗ディレクトリ' }
+            elseif ([string]$issue.Kind -eq 'D' -and [string]$issue.Status -eq 'スキップ') { $label = 'スキップディレクトリ' }
+            [void]$rows.Add(@((ConvertTo-ExcelText $label), (ConvertTo-ExcelText $issue.Path)))
+            [void]$flags.Add($true)
+        }
     }
     $tab = $script:ColorTabMuted
     if (@($Report.Warnings).Count -gt 0) {
@@ -1436,6 +2384,214 @@ function Write-ResultSheet {
             -KindColumn 0 -EmptyText '削除結果はありません。' `
             -Widths @{ 1 = 28; 2 = 72 } `
             -TabColor $tab -PrintTitle '削除結果')
+}
+
+function Write-AnalysisHeading {
+    param($Sheet, [int]$Row, [string]$Text, [int]$Columns)
+    $range = $Sheet.Range($Sheet.Cells.Item($Row, 1), $Sheet.Cells.Item($Row, $Columns))
+    $range.Merge() | Out-Null
+    $range.Value2 = $Text
+    Set-RangeFont -Range $range -Size 12 -Color $script:ColorAccent -Bold $true
+    $range.Borders.Item(9).Color = $script:ColorAccent
+    $range.Borders.Item(9).Weight = 3
+    $Sheet.Rows.Item($Row).RowHeight = 22
+    return ($Row + 1)
+}
+
+function Write-InlineTable {
+    param(
+        $Sheet,
+        [int]$StartRow,
+        [string[]]$Headers,
+        [System.Collections.Generic.List[object]]$Rows,
+        [int[]]$NumericColumns,
+        [int]$CautionColumn
+    )
+    $columnCount = $Headers.Count
+    $headerMatrix = New-Object 'object[,]' 1, $columnCount
+    for ($column = 0; $column -lt $columnCount; $column++) {
+        $headerMatrix[0, $column] = $Headers[$column]
+    }
+    Write-CellMatrix -Sheet $Sheet -StartRow $StartRow -StartColumn 1 -Matrix $headerMatrix
+    $headerRange = $Sheet.Range($Sheet.Cells.Item($StartRow, 1), $Sheet.Cells.Item($StartRow, $columnCount))
+    $headerRange.Interior.Color = $script:ColorAccent
+    Set-RangeFont -Range $headerRange -Size 10 -Color $script:ColorWhite -Bold $true
+    $headerRange.HorizontalAlignment = -4108
+    $headerRange.VerticalAlignment = -4108
+    $headerRange.WrapText = $true
+    Set-ThinBorder -Range $headerRange -Color $script:ColorAccent
+    $Sheet.Rows.Item($StartRow).RowHeight = 22
+
+    $last = $StartRow
+    if ($Rows.Count -eq 0) {
+        $last = $StartRow + 1
+        $empty = $Sheet.Range($Sheet.Cells.Item($last, 1), $Sheet.Cells.Item($last, $columnCount))
+        $empty.Merge() | Out-Null
+        $empty.Value2 = '（なし）'
+        Set-RangeFont -Range $empty -Size 10 -Color $script:ColorText -Bold $false -Italic $true
+        $empty.Interior.Color = $script:ColorAlt
+        Set-ThinBorder -Range $empty -Color $script:ColorLine
+        $Sheet.Rows.Item($last).RowHeight = 18
+    }
+    else {
+        $matrix = New-CellMatrix -Rows $Rows -Columns $columnCount
+        Write-CellMatrix -Sheet $Sheet -StartRow ($StartRow + 1) -StartColumn 1 -Matrix $matrix
+        $last = $StartRow + $Rows.Count
+        $dataRange = $Sheet.Range($Sheet.Cells.Item($StartRow + 1, 1), $Sheet.Cells.Item($last, $columnCount))
+        Set-RangeFont -Range $dataRange -Size 10 -Color $script:ColorText -Bold $false
+        $dataRange.VerticalAlignment = -4108
+        Set-ThinBorder -Range $dataRange -Color $script:ColorLine
+        $Sheet.Rows.Item((($StartRow + 1).ToString() + ':' + $last)).RowHeight = 18
+        foreach ($numericColumn in $NumericColumns) {
+            $numberRange = $Sheet.Range($Sheet.Cells.Item($StartRow + 1, $numericColumn), $Sheet.Cells.Item($last, $numericColumn))
+            $numberRange.NumberFormat = '#,##0'
+            $numberRange.HorizontalAlignment = -4152
+        }
+        if ($CautionColumn -gt 0) {
+            for ($offset = 0; $offset -lt $Rows.Count; $offset++) {
+                $source = @($Rows[$offset])
+                $flag = $false
+                if ($CautionColumn -le $source.Count -and [string]$source[$CautionColumn - 1] -eq '不一致') {
+                    $flag = $true
+                }
+                if ($flag) {
+                    $cell = $Sheet.Cells.Item($StartRow + 1 + $offset, $CautionColumn)
+                    $cell.Font.Name = $script:FontName
+                    $cell.Font.Color = $script:ColorWarn
+                    $cell.Font.Bold = $true
+                }
+            }
+        }
+    }
+    return ($last + 2)
+}
+
+function Write-AnalysisSheet {
+    param($Excel, $Sheet, $Report)
+    $Sheet.Cells.Font.Name = $script:FontName
+    $Sheet.Cells.Font.Size = 10
+    $Sheet.Cells.Font.Color = $script:ColorText
+    $width = 7
+    $title = $Sheet.Range($Sheet.Cells.Item(1, 1), $Sheet.Cells.Item(1, $width))
+    $title.Merge() | Out-Null
+    $title.Value2 = '分析'
+    $title.Interior.Color = $script:ColorAccent
+    Set-RangeFont -Range $title -Size 16 -Color $script:ColorWhite -Bold $true
+    $title.VerticalAlignment = -4108
+    $title.IndentLevel = 1
+    $Sheet.Rows.Item(1).RowHeight = 30
+
+    $note = $Sheet.Range($Sheet.Cells.Item(2, 1), $Sheet.Cells.Item(2, $width))
+    $note.Merge() | Out-Null
+    $note.Value2 = '削除見込は、削除対象のファイルとシンボリックリンクの見かけサイズです。ディレクトリの配下を含む集計サイズは足していません。'
+    Set-RangeFont -Range $note -Size 10 -Color $script:ColorText -Bold $false
+    $note.WrapText = $true
+    $note.VerticalAlignment = -4108
+    $Sheet.Rows.Item(2).RowHeight = 32
+
+    $analytics = $Report.Analytics
+    $row = 4
+    if ($null -eq $analytics) {
+        $Sheet.Cells.Item($row, 1).Value2 = '分析データはありません。'
+        Set-SheetChrome -Excel $Excel -Sheet $Sheet -HeaderTitle '分析' -HeaderRows 1 -TabColor $script:ColorAccent
+        return
+    }
+
+    $row = Write-AnalysisHeading -Sheet $Sheet -Row $row -Text '件数の整合' -Columns $width
+    $consistencyRows = New-Object System.Collections.Generic.List[object]
+    foreach ($item in $analytics.Consistency) {
+        if ($null -eq $item) { continue }
+        $reported = '記載なし'
+        if ($null -ne $item.Reported) { $reported = [string]$item.Reported }
+        $judge = '一致'
+        if (-not $item.Ok) { $judge = '不一致' }
+        [void]$consistencyRows.Add(@($item.Name, $reported, [double]$item.Actual, $judge))
+    }
+    $row = Write-InlineTable -Sheet $Sheet -StartRow $row -Headers @('項目', 'レポートの件数', '一覧の件数', '判定') `
+        -Rows $consistencyRows -NumericColumns @(3) -CautionColumn 4
+
+    $row = Write-AnalysisHeading -Sheet $Sheet -Row $row -Text '経過日数（ファイルとシンボリックリンク）' -Columns $width
+    $ageRows = New-Object System.Collections.Generic.List[object]
+    foreach ($item in $analytics.AgeRows) {
+        if ($null -eq $item) { continue }
+        [void]$ageRows.Add(@(
+                [string]$item.Name,
+                [double]$item.FileCount,
+                [double]$item.Bytes,
+                (Format-ByteSize $item.Bytes),
+                [double]$item.DeleteCount,
+                [double]$item.DeleteBytes,
+                (Format-ByteSize $item.DeleteBytes)
+            ))
+    }
+    $row = Write-InlineTable -Sheet $Sheet -StartRow $row `
+        -Headers @('区分', '件数', 'サイズ(バイト)', '表示', '削除対象数', '削除見込(バイト)', '表示') `
+        -Rows $ageRows -NumericColumns @(2, 3, 5, 6) -CautionColumn 0
+
+    $row = Write-AnalysisHeading -Sheet $Sheet -Row $row -Text 'サイズの大きいファイル（上位20件）' -Columns $width
+    $fileRows = New-Object System.Collections.Generic.List[object]
+    $rank = 1
+    foreach ($item in $analytics.TopFiles) {
+        if ($null -eq $item) { continue }
+        $mark = '対象外'
+        if ($item.IsDelete) { $mark = '削除対象' }
+        [void]$fileRows.Add(@(
+                [double]$rank,
+                (ConvertTo-ExcelText $item.Path),
+                [double]$item.Bytes,
+                (Format-ByteSize $item.Bytes),
+                (ConvertTo-ExcelText $item.Mtime),
+                $mark
+            ))
+        $rank++
+    }
+    $row = Write-InlineTable -Sheet $Sheet -StartRow $row `
+        -Headers @('順位', 'パス', 'サイズ(バイト)', '表示', '更新日時', '削除対象') `
+        -Rows $fileRows -NumericColumns @(1, 3) -CautionColumn 0
+
+    $row = Write-AnalysisHeading -Sheet $Sheet -Row $row -Text 'サイズの大きいディレクトリ（上位20件、配下を含む集計）' -Columns $width
+    $dirRows = New-Object System.Collections.Generic.List[object]
+    $rank = 1
+    foreach ($item in $analytics.TopDirs) {
+        if ($null -eq $item) { continue }
+        $mark = '対象外'
+        if ($item.IsDelete) { $mark = '削除対象' }
+        [void]$dirRows.Add(@(
+                [double]$rank,
+                (ConvertTo-ExcelText $item.Path),
+                [double]$item.Bytes,
+                (Format-ByteSize $item.Bytes),
+                [double]$item.Depth,
+                $mark
+            ))
+        $rank++
+    }
+    $row = Write-InlineTable -Sheet $Sheet -StartRow $row `
+        -Headers @('順位', 'パス', '集計サイズ(バイト)', '表示', '深さ', '削除対象') `
+        -Rows $dirRows -NumericColumns @(1, 3, 5) -CautionColumn 0
+
+    $row = Write-AnalysisHeading -Sheet $Sheet -Row $row -Text 'ディスク' -Columns $width
+    $diskRows = New-Object System.Collections.Generic.List[object]
+    if ($null -ne $analytics.DfUsePercent) {
+        [void]$diskRows.Add(@('削除前の使用率', ([string]$analytics.DfUsePercent + '%')))
+        [void]$diskRows.Add(@('削除前の空き', [string]$analytics.DfAvail))
+        [void]$diskRows.Add(@('マウント', [string]$analytics.DfMount))
+    }
+    if (-not [string]::IsNullOrEmpty([string]$analytics.DuBefore)) {
+        [void]$diskRows.Add(@('削除前の du', [string]$analytics.DuBefore))
+    }
+    if ($analytics.DuAfterFailed) {
+        [void]$diskRows.Add(@('削除後の du', '取得失敗'))
+    }
+    elseif (-not [string]::IsNullOrEmpty([string]$analytics.DuAfter)) {
+        [void]$diskRows.Add(@('削除後の du', [string]$analytics.DuAfter))
+    }
+    [void](Write-InlineTable -Sheet $Sheet -StartRow $row -Headers @('項目', '値') -Rows $diskRows -NumericColumns @() -CautionColumn 0)
+
+    Set-PreferredWidths -Sheet $Sheet -ColumnCount $width -Preferred @{
+        1 = 28; 2 = 56; 3 = 20; 4 = 16; 5 = 22; 6 = 20; 7 = 16
+    }
+    Set-SheetChrome -Excel $Excel -Sheet $Sheet -HeaderTitle '分析' -HeaderRows 1 -TabColor $script:ColorAccent
 }
 
 function New-ReportWorkbook {
@@ -1567,9 +2723,10 @@ function Export-CleanupReportToExcel {
             try { $excel.EnableEvents = $false } catch {}
         }
 
-        $names = @('概要', 'ECSサービス', 'ディレクトリ構造', 'ディスク容量', '削除対象ファイル', '削除対象ディレクトリ', 'currentリンク', '削除結果')
+        $names = @('概要', '分析', 'ECSサービス', 'ディレクトリ構造', 'ディスク容量', '削除対象ファイル', '削除対象ディレクトリ', 'currentリンク', '削除結果')
         $workbook = New-ReportWorkbook -Excel $excel -Names $names
         Write-OverviewSheet -Excel $excel -Sheet $workbook.Worksheets.Item('概要') -Report $report
+        Write-AnalysisSheet -Excel $excel -Sheet $workbook.Worksheets.Item('分析') -Report $report
         Write-ServiceSheet -Excel $excel -Sheet $workbook.Worksheets.Item('ECSサービス') -Report $report
         Write-TreeSheet -Excel $excel -Sheet $workbook.Worksheets.Item('ディレクトリ構造') -Report $report
         Write-DiskSheet -Excel $excel -Sheet $workbook.Worksheets.Item('ディスク容量') -Report $report

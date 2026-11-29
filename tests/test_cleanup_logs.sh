@@ -459,6 +459,8 @@ run_test_5_symlink_edge_cases() {
   assert_exists "${real_base}/front/logs/inter-api/outside_active/keep_outside.log" "mid外を指すcurrentリンク先ファイル保護"
   assert_not_exists "${real_base}/front/logs/inter-api/outside_old.log" "mid外非保護旧ファイル削除"
   assert_contains "$out" "循環シンボリックリンク" "循環シンボリックリンク警告出力"
+  assert_file_contains "${out_dir}/delete_target_list.txt" "[スキャン警告詳細]" "レポート: スキャン警告詳細"
+  assert_file_contains "${out_dir}/delete_target_list.txt" "循環シンボリックリンク" "レポート: 循環リンクの警告本文"
 }
 
 # ==============================================================================
@@ -537,6 +539,9 @@ run_test_7_errors_and_permissions() {
     assert_exists "${base}/front/logs/intra-web/ro_dir/locked.log" "権限なしファイルは残存"
     assert_contains "$out" "削除後のディスク容量" "部分失敗時でも削除後ディスク容量を出力"
     assert_file_contains "${out_dir}/delete_target_list.txt" "[削除後のディスク容量]" "部分失敗時でもレポートに削除後ディスク容量を追記"
+    assert_file_contains "${out_dir}/delete_target_list.txt" "[削除失敗・スキップ詳細]" "部分失敗のパスをレポートへ書く"
+    assert_file_contains "${out_dir}/delete_target_list.txt" "locked.log" "部分失敗のファイル名をレポートへ書く"
+    assert_file_contains "${out_dir}/delete_target_list.txt" $'F\t失敗\t' "部分失敗は失敗として書く"
   fi
 }
 
@@ -795,6 +800,39 @@ run_test_9_report_only() {
 }
 
 # ==============================================================================
+# Test 10: mid 配下の古い出力先は、レポート作成後に消さず残す
+# ==============================================================================
+run_test_10_keep_report_directory() {
+  printf '\n=== Test 10: mid 配下の出力先ディレクトリは残す ===\n'
+  local base="${TEST_ROOT}/t10/logs"
+  local svc="${base}/front/logs/intra-web"
+  local out_dir="${svc}/mid/keepchain/reportdir [keep]"
+  mkdir -p -- "$out_dir"
+  touch -d "2020-01-01 00:00:00" -- "${svc}/mid/keepchain" "$out_dir"
+  make_old_file "${svc}/old.log" "${TWO_DAYS_AGO} 08:00:00"
+  make_old_file "${svc}/mid/gone/old.log" "${TWO_DAYS_AGO} 08:00:00"
+  mkdir -p -- "${svc}/mid/empty_old"
+  touch -d "${TWO_DAYS_AGO} 05:00:00" -- "${svc}/mid/empty_old" "${svc}/mid/gone"
+
+  local report="${out_dir}/delete_target_list.txt"
+  local rc=0
+  local out
+  out="$(printf 'y\n' | bash "$TARGET_SCRIPT" -d "$base" -o "$out_dir" 2>&1)" || rc=$?
+  assert_eq "$rc" "0" "出力先が mid 配下でも exit 0"
+  assert_exists "$report" "レポートファイルが残る"
+  assert_exists "$out_dir" "出力先ディレクトリが残る"
+  assert_exists "${svc}/mid/keepchain" "出力先の親ディレクトリが残る"
+  assert_not_exists "${svc}/old.log" "無関係な旧ファイルは削除する"
+  assert_not_exists "${svc}/mid/gone/old.log" "無関係な mid 旧ファイルは削除する"
+  assert_not_exists "${svc}/mid/gone" "無関係な空ディレクトリは削除する"
+  assert_not_exists "${svc}/mid/empty_old" "兄弟の空ディレクトリは削除する"
+  assert_file_contains "$report" "実行モード              : 確認後に削除" "レポート: 確認後に削除"
+  assert_delete_section_not_contains "$report" "$out_dir" "削除対象に出力先ディレクトリは無い"
+  assert_delete_section_not_contains "$report" "${svc}/mid/keepchain" "削除対象に出力先の親は無い"
+  assert_not_contains "$out" "ディレクトリの削除に失敗しました" "出力先の削除失敗を出さない"
+}
+
+# ==============================================================================
 # テスト実行
 # ==============================================================================
 run_test_1_full_e2e
@@ -806,6 +844,7 @@ run_test_6_zero_targets_and_self_protection
 run_test_7_errors_and_permissions
 run_test_8_inventory_sizes
 run_test_9_report_only
+run_test_10_keep_report_directory
 
 printf '\n================================================================================\n'
 printf 'テスト結果サマリ: PASS=%d, FAIL=%d\n' "$PASS_COUNT" "$FAIL_COUNT"

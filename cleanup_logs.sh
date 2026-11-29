@@ -72,6 +72,10 @@ declare -a ALL_DEL_FILES=()
 declare -a ALL_DEL_DIRS=() # find -depth の順 (深い階層から親の順) で格納
 
 SCAN_WARNINGS=0
+# スキャン中の警告本文。レポートの [スキャン警告詳細] へ書き出す
+declare -a WARN_MESSAGES=()
+# 削除時の失敗・スキップ。KIND, 状態, パスをタブ区切りで保持する
+declare -a DELETE_ISSUE_ROWS=()
 
 # ディレクトリ構造・サイズ一覧 (レポート内 TSV。削除実行前のスナップショット)
 declare -a INV_SERVICE_ROWS=()
@@ -105,6 +109,7 @@ usage() {
   削除対象一覧、ディスク容量に加え、ベースディレクトリ配下のディレクトリ構造、
   ファイルサイズ、ディレクトリサイズ、ECSサービス別情報を同一テキストへ書き出します。
   サイズは削除実行前のスナップショットです。
+  スキャン警告、削除の失敗、スキップがあった場合は、そのパスも同じテキストへ書き出します。
 EOF
 }
 
@@ -117,6 +122,7 @@ err() {
 
 warn() {
   printf '[WARN] %s\n' "$*" >&2
+  WARN_MESSAGES+=("$*")
 }
 
 # ------------------------------------------------------------------------------
@@ -279,6 +285,30 @@ is_protected_real_path() {
     fi
   done
 
+  return 1
+}
+
+# ------------------------------------------------------------------------------
+# ディレクトリが、スキャン後に作られるレポートまたはスクリプト本体の親か
+# レポートファイルはスキャンより後に作られる。空に見えても、そのディレクトリと
+# 祖先は削除しない。右辺のパターンは引用部をリテラルとして比較する。
+# ------------------------------------------------------------------------------
+directory_holds_saved_file() {
+  local dir candidate
+  for dir in "$1" "$2"; do
+    dir="${dir%/}"
+    if [[ -z "$dir" || "$dir" == "/" ]]; then
+      continue
+    fi
+    for candidate in "$OUTPUT_FILE" "$OUTPUT_FILE_REAL_PATH" "$SCRIPT_REAL_PATH"; do
+      if [[ -z "$candidate" ]]; then
+        continue
+      fi
+      case "$candidate" in
+        "$dir"/*) return 0 ;;
+      esac
+    done
+  done
   return 1
 }
 
@@ -474,6 +504,9 @@ scan_service() {
       fpath="${rest#*$'\t'}"
 
       parent="${fpath%/*}"
+      if [[ -z "$parent" ]]; then
+        parent="/"
+      fi
       p_real="${mid_dir_real%/}${fpath#"$mid_dir"}"
 
       # 保護対象 (current リンク自体、中間リンク、リンク先ディレクトリとその配下すべて)
@@ -501,12 +534,18 @@ scan_service() {
           kept_cnt="${dir_kept_count["$fpath"]:-0}"
           del_cnt="${dir_del_count["$fpath"]:-0}"
           # 残存する子要素が 0 であり、かつ「削除対象を含んでいたため空になる」
-          # または「もともと空で本日更新されていない」ディレクトリを削除対象とする
+          # または「もともと空で本日更新されていない」ディレクトリを削除対象とする。
+          # レポート出力先とその祖先は、この後ファイルが作られるため残す。
           if (( kept_cnt == 0 )) && { (( del_cnt > 0 )) || (( mtime_sec < TODAY_EPOCH )); }; then
-            ALL_DEL_DIRS+=("$fpath")
-            mid_dirs=$(( mid_dirs + 1 ))
-            cur_val="${dir_del_count["$parent"]:-0}"
-            dir_del_count["$parent"]=$(( cur_val + 1 ))
+            if directory_holds_saved_file "$fpath" "$p_real"; then
+              cur_val="${dir_kept_count["$parent"]:-0}"
+              dir_kept_count["$parent"]=$(( cur_val + 1 ))
+            else
+              ALL_DEL_DIRS+=("$fpath")
+              mid_dirs=$(( mid_dirs + 1 ))
+              cur_val="${dir_del_count["$parent"]:-0}"
+              dir_del_count["$parent"]=$(( cur_val + 1 ))
+            fi
           else
             cur_val="${dir_kept_count["$parent"]:-0}"
             dir_kept_count["$parent"]=$(( cur_val + 1 ))
@@ -654,19 +693,30 @@ human_bytes() {
     return 0
   fi
   local -a units=('B' 'KB' 'MB' 'GB' 'TB' 'PB')
+  if (( n < 1024 )); then
+    printf '%d B' "$n"
+    return 0
+  fi
+  # 表示する単位で小数1桁に四捨五入する。1024.0 ちょうどになったら繰り上げる。
   local i=0
   local whole="$n"
+  local rem=0
   local frac=0
-  while (( whole >= 1024 && i < 5 )); do
-    frac=$(( (whole % 1024) * 10 / 1024 ))
+  while (( i < 5 )); do
+    rem=$(( whole % 1024 ))
     whole=$(( whole / 1024 ))
     i=$(( i + 1 ))
-  done
-  if (( i == 0 )); then
-    printf '%d B' "$n"
-  else
+    frac=$(( (rem * 10 + 512) / 1024 ))
+    if (( frac >= 10 )); then
+      whole=$(( whole + 1 ))
+      frac=0
+    fi
+    if (( whole >= 1024 && i < 5 )); then
+      continue
+    fi
     printf '%d.%d %s' "$whole" "$frac" "${units[$i]}"
-  fi
+    return 0
+  done
 }
 
 # ------------------------------------------------------------------------------
@@ -861,6 +911,9 @@ collect_size_inventory() {
       child_depth="${DEPTH["$p"]}"
       if (( child_depth == depth_cursor )); then
         parent="${p%/*}"
+        if [[ -z "$parent" ]]; then
+          parent="/"
+        fi
         if [[ -n "${AGG_SIZE["$parent"]+x}" ]]; then
           child_agg="${AGG_SIZE["$p"]}"
           parent_agg="${AGG_SIZE["$parent"]}"
@@ -955,6 +1008,8 @@ write_initial_report_file() {
     printf '実行日時                : %s\n' "$EXEC_TIMESTAMP"
     if (( REPORT_ONLY == 1 )); then
       printf '実行モード              : レポート出力のみ (削除しない)\n'
+    else
+      printf '実行モード              : 確認後に削除\n'
     fi
     printf '対象ベースディレクトリ  : %s\n' "$BASE_DIR"
     printf '削除基準                : %s 00:00:00 より前に更新されたファイル\n' "$TODAY_STR"
@@ -964,6 +1019,15 @@ write_initial_report_file() {
     printf '削除対象ディレクトリ総数: %d 件\n' "${#ALL_DEL_DIRS[@]}"
     printf 'スキャン警告件数        : %d\n' "$SCAN_WARNINGS"
     printf '\n'
+
+    if (( ${#WARN_MESSAGES[@]} > 0 )); then
+      printf '%s\n' "[スキャン警告詳細]"
+      local wmsg
+      for wmsg in "${WARN_MESSAGES[@]}"; do
+        printf '  %s\n' "$wmsg"
+      done
+      printf '\n'
+    fi
 
     printf '%s\n' "[検出された current シンボリックリンク (除外対象)]"
     if (( ${#CURRENT_LINK_RECORDS[@]} > 0 )); then
@@ -1066,7 +1130,9 @@ display_summary_before_prompt() {
   printf '\n'
 
   if (( SCAN_WARNINGS > 0 )); then
-    warn "スキャン中に ${SCAN_WARNINGS} 件の警告が発生しました。標準エラー出力を確認してください。"
+    # 本文はすでにレポートへ書いた。ここは画面向けの要約なので WARN_MESSAGES には足さない。
+    printf '[WARN] スキャン中に %d 件の警告が発生しました。詳細はレポートの [スキャン警告詳細] にあります。\n' \
+      "$SCAN_WARNINGS" >&2
     printf '\n'
   fi
 
@@ -1095,6 +1161,7 @@ execute_deletion() {
     for f in "${ALL_DEL_FILES[@]}"; do
       if [[ ! -e "$f" && ! -L "$f" ]]; then
         warn "既に存在しないためスキップしました: ${f}"
+        DELETE_ISSUE_ROWS+=("$(printf 'F\tスキップ\t%s' "$(tsv_escape "$f")")")
         skipped_files=$(( skipped_files + 1 ))
         continue
       fi
@@ -1102,6 +1169,7 @@ execute_deletion() {
         deleted_files=$(( deleted_files + 1 ))
       else
         err "ファイルの削除に失敗しました: ${f}"
+        DELETE_ISSUE_ROWS+=("$(printf 'F\t失敗\t%s' "$(tsv_escape "$f")")")
         failed_files=$(( failed_files + 1 ))
       fi
     done
@@ -1112,6 +1180,7 @@ execute_deletion() {
     for d in "${ALL_DEL_DIRS[@]}"; do
       if [[ ! -d "$d" ]]; then
         warn "ディレクトリが既に存在しないためスキップしました: ${d}"
+        DELETE_ISSUE_ROWS+=("$(printf 'D\tスキップ\t%s' "$(tsv_escape "$d")")")
         skipped_dirs=$(( skipped_dirs + 1 ))
         continue
       fi
@@ -1119,6 +1188,7 @@ execute_deletion() {
         deleted_dirs=$(( deleted_dirs + 1 ))
       else
         err "ディレクトリの削除に失敗しました (空でない可能性があります): ${d}"
+        DELETE_ISSUE_ROWS+=("$(printf 'D\t失敗\t%s' "$(tsv_escape "$d")")")
         failed_dirs=$(( failed_dirs + 1 ))
       fi
     done
@@ -1139,6 +1209,11 @@ execute_deletion() {
     printf '削除済みディレクトリ数  : %d 件 (スキップ: %d 件, 失敗: %d 件)\n' \
       "$deleted_dirs" "$skipped_dirs" "$failed_dirs"
     printf '\n'
+    if (( ${#DELETE_ISSUE_ROWS[@]} > 0 )); then
+      printf '%s\n' "[削除失敗・スキップ詳細]"
+      printf '%s\n' "${DELETE_ISSUE_ROWS[@]}"
+      printf '\n'
+    fi
     printf '%s\n' "$disk_after"
   } >> "$OUTPUT_FILE"
 

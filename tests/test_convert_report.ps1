@@ -58,6 +58,10 @@ $fixture = @'
 削除対象ディレクトリ総数: 1 件
 スキャン警告件数        : 2
 
+[スキャン警告詳細]
+  循環シンボリックリンクを検出しました (削除対象から除外します): /mnt/logs/front/logs/sf-api/mid/current
+  ログ検索中にエラーが発生しました (exit=1): /mnt/logs/front/logs/intra-api
+
 [検出された current シンボリックリンク (除外対象)]
   /mnt/logs/front/logs/intra-web/mid/current -> /mnt/logs/front/logs/intra-web/mid/active
   /mnt/logs/front/logs/sf-api/mid/current -> (循環シンボリックリンク: リンク自体を除外)
@@ -105,6 +109,10 @@ INVENTORY_TSV_END
 削除済みファイル数      : 0 件 (スキップ: 1 件, 失敗: 1 件)
 削除済みディレクトリ数  : 1 件 (スキップ: 0 件, 失敗: 0 件)
 
+[削除失敗・スキップ詳細]
+F	失敗	/mnt/logs/front/logs/intra-web/mid/old.log
+F	スキップ	/mnt/logs/front/logs/intra-web/mid/missing.log
+
 [削除後のディスク容量]
 --- 対象ディレクトリ使用量 (du -sh) ---
 (取得失敗)
@@ -130,6 +138,21 @@ Assert-Equal $report.Deletion.FilesFailed 1 '削除失敗件数'
 Assert-Equal $report.Deletion.FilesSkipped 1 '削除スキップ件数'
 Assert-True (@($report.DiskAfter) -contains '(取得失敗)') '削除後ディスクの失敗行'
 Assert-True (@($report.Warnings).Count -ge 4) '警告一覧に注意が集まる'
+Assert-Equal $report.ScanWarningDetails.Count 2 'スキャン警告詳細'
+Assert-Equal $report.DeleteIssues.Count 2 '削除失敗・スキップ詳細'
+Assert-Equal $report.DeleteIssues[0].Status '失敗' '失敗の状態'
+Assert-Equal $report.DeleteIssues[0].Path '/mnt/logs/front/logs/intra-web/mid/old.log' '失敗パス'
+Assert-Equal ([int64]$report.Analytics.ReclaimFileBytes) ([int64]6) '削除見込バイト'
+Assert-Equal ([int]$report.Analytics.ReclaimFileMissing) 0 '見込のサイズ不明件数'
+Assert-Equal ([int]$report.Analytics.DfUsePercent) 42 'df 使用率'
+Assert-Equal $report.Analytics.DuBefore '12K（/mnt/logs）' '削除前 du'
+Assert-True ([bool]$report.Analytics.DuAfterFailed) '削除後 du は取得失敗'
+Assert-Equal $report.Analytics.HeaviestAge.Name '1〜7日前' '削除見込が最も多い経過'
+$findingText = [string]($report.Analytics.Findings -join "`n")
+Assert-True ($findingText.Contains('6 バイト')) '所見に削除見込'
+Assert-True ($findingText.Contains('20.0%')) '所見に割合'
+Assert-True ($findingText.Contains('1〜7日前')) '所見に経過'
+Assert-True ($findingText.Contains('成功してサイズも分かる対象は 0 バイトです。サイズ不明の成功分があるため、空いた合計は確定できません。')) '実回収は未確定'
 
 $old = @'
 実行日時                : 2026-11-28 11:00:00 JST
@@ -255,6 +278,23 @@ try {
     Assert-Equal ([int]$overview.Range('B11').Font.Color) $warnColor 'スキャン警告の文字色'
     Assert-Equal ([int]$overview.Range('D15').Font.Color) $warnColor '注意件数の文字色'
     Assert-True ([int]$overview.Range('D15').Value2 -gt 0) '注意件数は1以上'
+    Assert-Equal $overview.Range('A12').Value2 '実行モード' '実行モードのラベル'
+    Assert-Equal $overview.Range('B12').Value2 '（記載なし）' '実行モードが無いとき'
+    Assert-Equal $overview.Range('C14').Value2 'ベース全体のサイズ(バイト)' 'ベースサイズの見出し'
+    Assert-Equal ([double]$overview.Range('C15').Value2) 30 'ベースサイズ'
+    Assert-Equal $overview.Range('E14').Value2 '削除見込サイズ(バイト)' '見込の見出し'
+    Assert-Equal ([double]$overview.Range('E15').Value2) 6 '見込バイト'
+    Assert-Equal $overview.Range('F15').Value2 '20.0%' '見込の割合'
+    $foundFinding = $false
+    $overviewText = ''
+    for ($row = 1; $row -le 80; $row++) {
+        $cell = [string]$overview.Cells.Item($row, 1).Value2
+        if ($cell -eq '所見') { $foundFinding = $true }
+        $overviewText += $cell
+    }
+    Assert-True $foundFinding '所見の見出し'
+    Assert-True ($overviewText.Contains('6 バイト')) '概要の所見に見込サイズ'
+    Assert-True ($overviewText.Contains('20.0%')) '概要の所見に割合'
 
     $services = $workbook.Worksheets.Item('ECSサービス')
     Assert-Equal $services.Cells.Item(1, 1).Font.Name 'Meiryo UI' 'サービス見出しフォント'
@@ -278,6 +318,16 @@ try {
     Assert-True ([bool]$services.AutoFilterMode) 'オートフィルタ'
     Assert-True (-not [bool]$excel.ActiveWindow.DisplayGridlines) '枠線を消す'
     Assert-Equal $services.Cells.Item(2, 5).NumberFormat '#,##0' 'サイズの数値書式'
+    Assert-Equal $services.Cells.Item(1, 15).Value2 '削除見込サイズ(バイト)' '見込列'
+    $foundReclaim = $false
+    for ($row = 2; $row -le 12; $row++) {
+        if ([string]$services.Cells.Item($row, 2).Value2 -eq 'intra-web') {
+            $foundReclaim = $true
+            Assert-Equal ([double]$services.Cells.Item($row, 15).Value2) 6 'intra-web の削除見込'
+            break
+        }
+    }
+    Assert-True $foundReclaim 'intra-web の見込行'
 
     $tree = $workbook.Worksheets.Item('ディレクトリ構造')
     Assert-Equal $tree.Cells.Item(1, 2).Value2 '種別' '構造シートの見出し'
@@ -296,7 +346,16 @@ try {
     foreach ($sheet in $workbook.Worksheets) {
         $names += $sheet.Name
     }
-    Assert-Equal ($names -join ',') '概要,ECSサービス,ディレクトリ構造,ディスク容量,削除対象ファイル,削除対象ディレクトリ,currentリンク,削除結果' 'シート構成'
+    Assert-Equal ($names -join ',') '概要,分析,ECSサービス,ディレクトリ構造,ディスク容量,削除対象ファイル,削除対象ディレクトリ,currentリンク,削除結果' 'シート構成'
+    $analysis = $workbook.Worksheets.Item('分析')
+    $foundAge = $false
+    for ($row = 1; $row -le 40; $row++) {
+        if ([string]$analysis.Cells.Item($row, 1).Value2 -eq '1〜7日前') {
+            $foundAge = $true
+            break
+        }
+    }
+    Assert-True $foundAge '分析シートに経過日数'
 
     $resultSheet = $workbook.Worksheets.Item('削除結果')
     $foundFailure = $false

@@ -111,10 +111,12 @@ filestat localnorm cursize mtime drive
 if result = -1 goto waitnext
 if cursize <= 0 goto waitnext
 if cursize <> prevsize goto sizenext
-stable = 1
+stable = stable + 1
+if stable < 3 goto waitnext
 goto received
 :sizenext
 prevsize = cursize
+stable = 0
 :waitnext
 if retry < 90 goto waitloop
 messagebox 'SCP受信の完了を確認できませんでした。保存先のファイルを確認してください。' 'SCP'
