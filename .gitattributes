@@ -1,0 +1,6 @@
+# Tera Term マクロは CP932 + LF のバイト列が意味を持つ。改行変換で壊さない。
+Fetch-CleanupReport.ttl binary
+# Base64 は ASCII。コピー時に CRLF へ変わっても復元側で空白を除く。
+Fetch-CleanupReport.ttl.b64 text eol=lf
+# ダブルクリック用。cmd は CRLF のバッチを読む。
+*.bat text eol=crlf

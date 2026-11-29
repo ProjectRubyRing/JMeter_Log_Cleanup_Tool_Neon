@@ -75,15 +75,19 @@ Linux 側で出力したテキストを、Tera Term の SSH SCP で Windows へ�
 powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\Convert-CleanupReportToExcel.ps1 -InputFile C:\Temp\delete_target_list.txt
 ```
 
+エクスプローラーで `Convert-CleanupReportToExcel.bat` をダブルクリックすると、レポートのテキストファイルを選んで Excel ブックを作ります。テキストファイルをこの bat にドロップしても変換できます。ウィンドウは結果を確認できるまで開いたままです。
+
 省略時の出力先は、入力と同じフォルダの同名 `.xlsx` です。`-OutputFile` で変更できます。
 
-Tera Term マクロ `Fetch-CleanupReport.ttl` は、SSH SCP でテキストを受信したあと、同じフォルダの変換スクリプトを 64bit の PowerShell 5.1 で起動します。パスワードはマクロに書かず、Tera Term の入力ダイアログを使います。
+Tera Term マクロ `Fetch-CleanupReport.ttl` は、SSH SCP でテキストを受信したあと、同じフォルダの変換スクリプトを 64bit の PowerShell 5.1 で起動します。パスワードはマクロに書かず、Tera Term の入力ダイアログを使います。マクロファイルは CP932 (Shift_JIS) で、改行は LF です。
 
 ```text
 ttpmacro.exe Fetch-CleanupReport.ttl 10.0.0.5 ec2-user /var/tmp/cleanup_reports/delete_target_list.txt C:\Temp\delete_target_list.txt 22
 ```
 
 秘密鍵を使う場合は、最後にポートと鍵ファイルを追加します。引数を省略するとダイアログで聞きます。
+
+GitHub の Web 画面で `Fetch-CleanupReport.ttl` 自体をコピーすると、CP932 が UTF-8 として読まれて日本語が崩れます。`Fetch-CleanupReport.ttl.b64` を開き、画面のコピーボタンでファイル全体をクリップボードへコピーしてから、`Restore-FetchCleanupReport.bat` をダブルクリックします。クリップボードのテキストをそのまま Base64 デコードし、SHA-256 が一致するときだけ、同じフォルダにバイト列が一致する `Fetch-CleanupReport.ttl` を書き出します。コピー時に付く末尾の改行、CRLF、BOM、ゼロ幅文字は取り除きます。SHA-256 が一致しない場合はファイルを書き換えません。
 
 ## テスト実行
 
@@ -93,4 +97,5 @@ bash tests/test_cleanup_logs.sh
 
 ```powershell
 powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\tests\test_convert_report.ps1
+powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\tests\test_restore_ttl.ps1
 ```

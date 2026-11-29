@@ -21,6 +21,13 @@
 .PARAMETER ParseOnly
   Excel を起動せず、読み取り結果の件数だけを表示します。
 
+.PARAMETER PickFile
+  入力ファイルが省略されたとき、ファイル選択ダイアログを開きます。
+  Convert-CleanupReportToExcel.bat のダブルクリックで使います。
+
+.EXAMPLE
+  .\Convert-CleanupReportToExcel.bat
+
 .EXAMPLE
   powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\Convert-CleanupReportToExcel.ps1 -InputFile .\delete_target_list.txt
 #>
@@ -33,8 +40,13 @@ param(
     [string]$OutputFile,
 
     [Parameter(Mandatory = $false)]
-    [switch]$ParseOnly
+    [switch]$ParseOnly,
+
+    [Parameter(Mandatory = $false)]
+    [switch]$PickFile
 )
+
+$script:ConverterRoot = $PSScriptRoot
 
 function Get-OleColor {
     param(
@@ -1593,12 +1605,45 @@ function Export-CleanupReportToExcel {
     return $outputFull
 }
 
+function Read-CleanupReportInputFile {
+    Add-Type -AssemblyName System.Windows.Forms
+    $apartment = [System.Threading.Thread]::CurrentThread.GetApartmentState()
+    if ($apartment -ne [System.Threading.ApartmentState]::STA) {
+        throw 'ファイル選択ダイアログを開けません。Convert-CleanupReportToExcel.bat をダブルクリックして起動してください。'
+    }
+    $dialog = New-Object System.Windows.Forms.OpenFileDialog
+    $dialog.Title = 'ログクリーンアップのレポートを選択'
+    $dialog.Filter = 'テキスト (*.txt)|*.txt|すべてのファイル (*.*)|*.*'
+    $dialog.FilterIndex = 1
+    $dialog.CheckFileExists = $true
+    $dialog.Multiselect = $false
+    if (-not [string]::IsNullOrWhiteSpace($script:ConverterRoot) -and (Test-Path -LiteralPath $script:ConverterRoot)) {
+        $dialog.InitialDirectory = $script:ConverterRoot
+    }
+    $owner = New-Object System.Windows.Forms.Form
+    $owner.TopMost = $true
+    $owner.ShowInTaskbar = $false
+    try {
+        $status = $dialog.ShowDialog($owner)
+        if ($status -ne [System.Windows.Forms.DialogResult]::OK) {
+            return $null
+        }
+        return [string]$dialog.FileName
+    }
+    finally {
+        $owner.Dispose()
+        $dialog.Dispose()
+    }
+}
+
 function Show-CleanupExcelUsage {
     Write-Host @'
 使用方法:
+  Convert-CleanupReportToExcel.bat
   powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\Convert-CleanupReportToExcel.ps1 -InputFile <レポート.txt> [-OutputFile <出力.xlsx>]
 
-cleanup_logs.sh が出力したテキストを読み、Meiryo UI のモノトーン Excel ブックを作ります。
+bat をダブルクリックすると、レポートのテキストを選択して Excel ブックを作ります。
+テキストファイルを bat にドロップしても変換できます。
 Tera Term からの受信は、同じフォルダの Fetch-CleanupReport.ttl を使います。
 '@
 }
@@ -1608,8 +1653,17 @@ if ($MyInvocation.InvocationName -ne '.') {
     $ErrorActionPreference = 'Stop'
     try {
         if ([string]::IsNullOrWhiteSpace($InputFile)) {
-            Show-CleanupExcelUsage
-            exit 2
+            if ($PickFile) {
+                $InputFile = Read-CleanupReportInputFile
+                if ([string]::IsNullOrWhiteSpace($InputFile)) {
+                    Write-Host 'ファイル選択をキャンセルしました。'
+                    exit 2
+                }
+            }
+            else {
+                Show-CleanupExcelUsage
+                exit 2
+            }
         }
         if ($ParseOnly) {
             $parsed = ConvertFrom-CleanupReportText -Text (Read-Utf8TextFile -Path $InputFile)
