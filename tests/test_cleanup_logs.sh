@@ -122,6 +122,17 @@ assert_eq() {
   fi
 }
 
+# ディレクトリサイズの期待値。ファイルとシンボリックリンクの見かけサイズだけを合計する。
+# ディレクトリ自身のメタデータサイズは含めない (cleanup_logs.sh と同じ定義。du -sb は coreutils の版で変わる)。
+sum_file_link_bytes() {
+  local dir="$1"
+  if [[ ! -e "$dir" && ! -L "$dir" ]]; then
+    printf '0'
+    return 0
+  fi
+  find -H "$dir" \( -type f -o -type l \) -printf '%s\n' 2>/dev/null | awk '{ s += $1 } END { print s + 0 }'
+}
+
 make_old_file() {
   local p="$1" ts="${2:-${YESTERDAY} 23:59:59.999999999}"
   mkdir -p -- "$(dirname -- "$p")"
@@ -693,12 +704,12 @@ run_test_8_inventory_sizes() {
   assert_eq "${ENTRY_KIND["${svc}"]:-}" "D" "Test8: サービスディレクトリ"
   assert_eq "${ENTRY_DEPTH["${svc}"]:-}" "3" "Test8: サービスディレクトリの深さ"
 
-  local du_svc du_base
-  du_svc="$(du -sb -- "$svc" | awk 'NR==1 { print $1; exit }')"
-  du_base="$(du -sb -- "$base" | awk 'NR==1 { print $1; exit }')"
-  assert_eq "${ENTRY_AGG["${svc}"]:-}" "$du_svc" "Test8: サービスディレクトリサイズが du -sb と一致"
-  assert_eq "${SERVICE_BYTES["front/intra-web"]:-}" "$du_svc" "Test8: ECSサービス行のサイズが du -sb と一致"
-  assert_eq "${ENTRY_AGG["${base}"]:-}" "$du_base" "Test8: ベースディレクトリサイズが du -sb と一致"
+  local exp_svc exp_base
+  exp_svc="$(sum_file_link_bytes "$svc")"
+  exp_base="$(sum_file_link_bytes "$base")"
+  assert_eq "${ENTRY_AGG["${svc}"]:-}" "$exp_svc" "Test8: サービスディレクトリサイズがファイルとリンクの合計と一致"
+  assert_eq "${SERVICE_BYTES["front/intra-web"]:-}" "$exp_svc" "Test8: ECSサービス行のサイズがファイルとリンクの合計と一致"
+  assert_eq "${ENTRY_AGG["${base}"]:-}" "$exp_base" "Test8: ベースディレクトリサイズがファイルとリンクの合計と一致"
   assert_eq "${SERVICE_EXISTS["front/intra-web"]:-}" "1" "Test8: intra-web は存在する"
   assert_eq "${SERVICE_EXISTS["front/intra-api"]:-}" "0" "Test8: 未作成の intra-api はなし"
   assert_eq "${SERVICE_BYTES["front/intra-api"]:-}" "0" "Test8: 未作成サービスのサイズは 0"
@@ -714,7 +725,7 @@ run_test_8_inventory_sizes() {
   mtime_stat="$(stat -c '%y' -- "${svc}/hello.log")"
   assert_eq "${ENTRY_MTIME["${svc}/hello.log"]:-}" "${mtime_stat:0:19}" "Test8: 更新日時が秒まで一致"
 
-  # リンク先の実体はサービス配下のサイズに混ざらない（du 一致で担保）。実体自体はベース直下に残る。
+  # リンク先の実体はサービス配下のサイズに混ざらない（ファイルとリンクの見かけサイズ合計で担保）。実体自体はベース直下に残る。
   assert_eq "${ENTRY_KIND["${base}/outside.dat"]:-}" "F" "Test8: リンク先ファイルは辿らず別エントリ"
   assert_eq "${ENTRY_OWN["${base}/outside.dat"]:-}" "$(stat -c '%s' -- "${base}/outside.dat")" "Test8: リンク先ファイル自身のサイズ"
 }
@@ -1015,7 +1026,7 @@ run_test_12_inventory_depth() {
     assert_file_contains "$report" "部分集計" "深さ ${depth}: 部分集計を明示"
     assert_contains "$(delete_target_section "$report")" "${svc}/mid/deep/old.log" "深さ ${depth}: 削除対象は全深度"
     assert_contains "$text" "ディレクトリ構造の取得を開始" "深さ ${depth}: 取得開始を表示"
-    assert_contains "$text" "ディレクトリ容量を du で集計" "深さ ${depth}: du 集計の開始を表示"
+    assert_contains "$text" "ファイルとシンボリックリンクのサイズを集計" "深さ ${depth}: サイズ集計の開始を表示"
     assert_contains "$text" "ディレクトリ構造の並べ替えが完了" "深さ ${depth}: 完了を表示"
     if awk -F '\t' -v max="$depth" '$1 == "E" && $10 > max { bad=1 } END { exit bad }' "$report"; then
       pass "深さ ${depth}: 構造行は上限以内"
@@ -1028,18 +1039,18 @@ run_test_12_inventory_depth() {
 
   local svc_own svc_total root_own root_total
   svc_own="$(stat -c '%s' "$svc")"
-  svc_total="$(du -sb -l -- "$svc" | cut -f1)"
+  svc_total="$(sum_file_link_bytes "$svc")"
   root_own="$(stat -c '%s' "$base")"
-  root_total="$(du -sb -l -- "$base" | cut -f1)"
-  if (( svc_total > svc_own && root_total > root_own )); then
+  root_total="$(sum_file_link_bytes "$base")"
+  if (( svc_total > 0 && root_total > 0 )); then
     pass "深さ制限の検証データは配下にサイズを持つ"
   else
-    fail "深さ制限の検証データは配下にサイズを持つ (svc=${svc_own}/${svc_total} root=${root_own}/${root_total})"
+    fail "深さ制限の検証データは配下にサイズを持つ (svc_own=${svc_own} svc_total=${svc_total} root_own=${root_own} root_total=${root_total})"
   fi
 
   bash "$TARGET_SCRIPT" -n -d "$base" -o "$out_dir" --max-depth 3 >/dev/null 2>&1
   assert_file_contains "$report" $'S\tfront\tintra-web\t'"${svc}"$'\t1\t'"${svc_total}"$'\t0\t1\t0\t0' "深さ 3: サービスのサイズは配下すべての合計、件数は部分集計"
-  assert_file_contains "$report" $'E\tfront\tintra-web\tD\t'"${svc}"$'\t\t'"${svc_own}"$'\t'"${svc_total}"$'\t' "深さ 3: ディレクトリの集計サイズは du と一致"
+  assert_file_contains "$report" $'E\tfront\tintra-web\tD\t'"${svc}"$'\t\t'"${svc_own}"$'\t'"${svc_total}"$'\t' "深さ 3: ディレクトリの集計サイズはファイルとリンクの合計と一致"
 
   bash "$TARGET_SCRIPT" -n -d "$base" -o "$out_dir" --max-depth 2 >/dev/null 2>&1
   assert_file_contains "$report" $'S\tfront\tintra-web\t'"${svc}"$'\t1\t'"${svc_total}"$'\t0\t0\t0\t0' "深さ 2: 構造に出ないサービスもサイズは合計値"
@@ -1076,6 +1087,51 @@ EOF
   assert_contains "$text" "ディレクトリ構造を取得中: 0 件" "取得待ちの間も進捗を表示"
 }
 
+
+# ==============================================================================
+# Test 14: 同じベースディレクトリへの同時実行をロックする
+# ==============================================================================
+run_test_14_concurrent_lock() {
+  printf '\n=== Test 14: 同時実行ロック ===\n'
+  local base="${TEST_ROOT}/t14/logs" out_dir="${TEST_ROOT}/t14/out"
+  mkdir -p -- "$base" "$out_dir"
+  if ! command -v flock >/dev/null 2>&1; then
+    # flock が無い環境では、スクリプト側の mkdir フォールバックを直接は検証せずスキップ扱いにしない。
+    # ここでは flock なしでも単体実行できることだけ確認する。
+    local rc=0
+    bash "$TARGET_SCRIPT" -n -d "$base" -o "$out_dir" >/dev/null 2>&1 || rc=$?
+    assert_eq "$rc" 0 "flock が無くても単体実行できる"
+    return 0
+  fi
+
+  local base_real hash lock
+  base_real="$(readlink -f -- "$base")"
+  hash="$(printf '%s' "$base_real" | sha256sum | awk '{print $1}')"
+  if [[ -d /var/lock && -w /var/lock ]]; then
+    lock="/var/lock/cleanup_logs.${hash}.lock"
+  else
+    lock="${out_dir}/.cleanup_logs.${hash}.lock"
+  fi
+  : >> "$lock"
+  local fd
+  exec {fd}>"$lock"
+  if ! flock -n "$fd"; then
+    fail "テスト用にロックを取得できません: ${lock}"
+    exec {fd}>&-
+    return 0
+  fi
+
+  local rc=0 text
+  text="$(bash "$TARGET_SCRIPT" -n -d "$base" -o "$out_dir" 2>&1)" || rc=$?
+  assert_eq "$rc" 1 "ロック中の実行は exit 1"
+  assert_contains "$text" "別の実行が進行中です" "ロック中は同時実行を拒否する"
+
+  exec {fd}>&-
+  rc=0
+  bash "$TARGET_SCRIPT" -n -d "$base" -o "$out_dir" >/dev/null 2>&1 || rc=$?
+  assert_eq "$rc" 0 "ロック解放後は実行できる"
+}
+
 # ==============================================================================
 # テスト実行
 # ==============================================================================
@@ -1092,6 +1148,7 @@ run_test_10_keep_report_directory
 run_test_11_protection_scope
 run_test_12_inventory_depth
 run_test_13_refuse_script_output
+run_test_14_concurrent_lock
 
 printf '\n================================================================================\n'
 printf 'テスト結果サマリ: PASS=%d, FAIL=%d\n' "$PASS_COUNT" "$FAIL_COUNT"

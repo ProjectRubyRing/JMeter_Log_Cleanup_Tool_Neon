@@ -671,7 +671,7 @@ function ConvertFrom-CleanupReportText {
     if ($ShowProgress) { Write-ConvertProgress '解析完了。集計・分析を行っています...' }
     $depthLimit = Get-InventoryDepthLimit $report
     if ($null -ne $depthLimit) {
-        [void]$report.ParseNotes.Add("構造一覧の行は深さ $depthLimit までです。ディレクトリサイズは配下すべての合計ですが、構造に基づく件数、削除見込のサイズ、保持の内訳、ファイルの上位・年齢の分析は、深さ $depthLimit までの行だけが対象です。削除対象一覧は深さ制限されていません。")
+        [void]$report.ParseNotes.Add("構造一覧の行は深さ $depthLimit までです。ディレクトリサイズは配下のファイルとシンボリックリンクの見かけサイズの合計ですが、構造に基づく件数、削除見込のサイズ、保持の内訳、ファイルの上位・年齢の分析は、深さ $depthLimit までの行だけが対象です。削除対象一覧は深さ制限されていません。")
     }
     Add-CleanupWarnings -Report $report
     $report.Analytics = Get-CleanupAnalytics -Report $report
@@ -2006,7 +2006,7 @@ function New-CleanupFindings {
     $lines = New-Object System.Collections.Generic.List[string]
     $depthLimit = Get-InventoryDepthLimit $Report
     if ($null -ne $depthLimit) {
-        [void]$lines.Add("注意: 構造一覧は深さ $depthLimit までです。ディレクトリサイズは配下すべての合計ですが、件数、削除見込のサイズ、ファイルの上位と経過日数は、深さ $depthLimit までの行だけが対象です。保持と削除の内訳は出していません。")
+        [void]$lines.Add("注意: 構造一覧は深さ $depthLimit までです。ディレクトリサイズは配下のファイルとシンボリックリンクの見かけサイズの合計ですが、件数、削除見込のサイズ、ファイルの上位と経過日数は、深さ $depthLimit までの行だけが対象です。保持と削除の内訳は出していません。")
     }
     $mode = ''
     if ($Report.Headers.Contains('実行モード')) {
@@ -2212,7 +2212,7 @@ function New-CleanupFindings {
     else {
         [void]$lines.Add('サービス行と構造行の件数およびサイズに不一致はありません。')
     }
-    [void]$lines.Add('サイズは見かけのバイト数です。シンボリックリンクの先は辿っていません。削除見込には、削除対象のファイルとリンク自身のサイズだけを入れ、ディレクトリ配下の集計は入れていません。')
+    [void]$lines.Add('サイズはファイルとシンボリックリンクの見かけバイト数です。リンク先は辿っていません。ディレクトリ自身のメタデータサイズはディレクトリサイズの合計に含めていません。削除見込には、削除対象のファイルとリンク自身のサイズだけを入れ、ディレクトリ配下の集計は入れていません。')
     [void]$lines.Add('これは抽出した標本ではなく、レポートに含まれる範囲の全件です。信頼区間は付けていません。')
     [void]$lines.Add('df の使用率と du の使用量は、集計の単位が違うため同じ量としては比較できません。')
 
@@ -3172,9 +3172,9 @@ function Write-AnalysisSheet {
     $limitRows = New-Object System.Collections.Generic.List[object]
     $limitDepth = Get-InventoryDepthLimit $Report
     if ($null -ne $limitDepth) {
-        [void]$limitRows.Add(@('深さ制限', "構造一覧は深さ $limitDepth までです。ディレクトリサイズは配下すべての合計です。件数、削除見込のサイズ、ファイルの上位・経過日数は深さ $limitDepth までの行が対象で、保持と削除の内訳、削除見込の割合は出していません。削除対象一覧は全深度です。"))
+        [void]$limitRows.Add(@('深さ制限', "構造一覧は深さ $limitDepth までです。ディレクトリサイズは配下のファイルとシンボリックリンクの見かけサイズの合計です。件数、削除見込のサイズ、ファイルの上位・経過日数は深さ $limitDepth までの行が対象で、保持と削除の内訳、削除見込の割合は出していません。削除対象一覧は全深度です。"))
     }
-    [void]$limitRows.Add(@('サイズ', '見かけのバイト数です。シンボリックリンクの先は辿りません。ハードリンクが複数あると、同じ実体を二重に数えることがあります。'))
+    [void]$limitRows.Add(@('サイズ', 'ファイルとシンボリックリンクの見かけバイト数です。リンク先は辿りません。ディレクトリ自身のメタデータサイズは合計に含めません。ハードリンクが複数あると、同じ実体を二重に数えることがあります。'))
     [void]$limitRows.Add(@('削除見込', '削除対象のファイルとリンク自身のサイズだけです。ディレクトリは配下の集計を足しません。削除後に空くブロック数とは一致しないことがあります。'))
     [void]$limitRows.Add(@('対象範囲', 'レポートに含まれる全件です。標本ではないため、信頼区間は付けていません。df はファイルシステム全体、du はディレクトリ使用量で、単位の出どころが違います。'))
     [void]$limitRows.Add(@('保護', '多段リンクの途中は、current 自身と最終リンク先だけでは理由を特定できないことがあります。'))

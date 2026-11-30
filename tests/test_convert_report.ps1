@@ -131,7 +131,7 @@ F	スキップ	/mnt/logs/front/logs/intra-web/mid/missing.log
 $report = ConvertFrom-CleanupReportText -Text $fixture
 $limitedFixture = $fixture.Replace("H`tversion`t1", "H`tversion`t1`nH`tmax_depth`t3")
 $limitedReport = ConvertFrom-CleanupReportText -Text $limitedFixture
-Assert-True (($limitedReport.Warnings -join "`n") -match '深さ 3 までです。ディレクトリサイズは配下すべての合計') '深さ制限を警告に表示'
+Assert-True (($limitedReport.Warnings -join "`n") -match '深さ 3 までです。ディレクトリサイズは配下のファイルとシンボリックリンクの見かけサイズの合計') '深さ制限を警告に表示'
 Assert-True (($limitedReport.Analytics.Findings -join "`n") -match '深さ 3 まで') '深さ制限を所見に表示'
 Assert-True ($null -ne $report.Analytics.Retention) '深さ無制限では保持の内訳を出す'
 Assert-True ($null -eq $limitedReport.Analytics.Retention) '深さ制限では保持の内訳を出さない'
