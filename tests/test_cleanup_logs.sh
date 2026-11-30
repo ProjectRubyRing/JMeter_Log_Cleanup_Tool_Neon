@@ -930,6 +930,79 @@ run_test_11_protection_scope() {
   assert_file_contains "${out5}/delete_target_list.txt" "mid ディレクトリ全体です" "レポート: mid 全体の警告"
 }
 
+run_test_12_inventory_depth() {
+  printf '\n=== Test 12: 構造一覧の深さ制限と進捗 ===\n'
+  local base="${TEST_ROOT}/t12/logs" out_dir="${TEST_ROOT}/t12/out"
+  local svc="${base}/front/logs/intra-web" report="${TEST_ROOT}/t12/out/delete_target_list.txt"
+  make_old_file "${svc}/mid/deep/old.log"
+  local text depth rc
+  for depth in 0 3 4; do
+    text="$(bash "$TARGET_SCRIPT" -n -d "$base" -o "$out_dir" --max-depth="$depth" 2>&1)"
+    assert_file_contains "$report" $'H\tmax_depth\t'"$depth" "深さ ${depth}: TSV に制限を記録"
+    assert_file_contains "$report" "部分集計" "深さ ${depth}: 部分集計を明示"
+    assert_contains "$(delete_target_section "$report")" "${svc}/mid/deep/old.log" "深さ ${depth}: 削除対象は全深度"
+    assert_contains "$text" "ディレクトリ構造の取得を開始" "深さ ${depth}: 取得開始を表示"
+    assert_contains "$text" "ディレクトリ容量を du で集計" "深さ ${depth}: du 集計の開始を表示"
+    assert_contains "$text" "ディレクトリ構造の並べ替えが完了" "深さ ${depth}: 完了を表示"
+    if awk -F '\t' -v max="$depth" '$1 == "E" && $10 > max { bad=1 } END { exit bad }' "$report"; then
+      pass "深さ ${depth}: 構造行は上限以内"
+    else
+      fail "深さ ${depth}: 上限より深い構造行がある"
+    fi
+  done
+  assert_file_contains "$report" $'E\tfront\tintra-web\tD\t'"${svc}/mid"$'\t' "深さ 4: 境界のディレクトリを含む"
+  assert_file_not_contains "$report" $'E\tfront\tintra-web\tD\t'"${svc}/mid/deep"$'\t' "深さ 4: 境界より下を含まない"
+
+  local svc_own svc_total root_own root_total
+  svc_own="$(stat -c '%s' "$svc")"
+  svc_total="$(du -sb -l -- "$svc" | cut -f1)"
+  root_own="$(stat -c '%s' "$base")"
+  root_total="$(du -sb -l -- "$base" | cut -f1)"
+  if (( svc_total > svc_own && root_total > root_own )); then
+    pass "深さ制限の検証データは配下にサイズを持つ"
+  else
+    fail "深さ制限の検証データは配下にサイズを持つ (svc=${svc_own}/${svc_total} root=${root_own}/${root_total})"
+  fi
+
+  bash "$TARGET_SCRIPT" -n -d "$base" -o "$out_dir" --max-depth 3 >/dev/null 2>&1
+  assert_file_contains "$report" $'S\tfront\tintra-web\t'"${svc}"$'\t1\t'"${svc_total}"$'\t0\t1\t0\t0' "深さ 3: サービスのサイズは配下すべての合計、件数は部分集計"
+  assert_file_contains "$report" $'E\tfront\tintra-web\tD\t'"${svc}"$'\t\t'"${svc_own}"$'\t'"${svc_total}"$'\t' "深さ 3: ディレクトリの集計サイズは du と一致"
+
+  bash "$TARGET_SCRIPT" -n -d "$base" -o "$out_dir" --max-depth 2 >/dev/null 2>&1
+  assert_file_contains "$report" $'S\tfront\tintra-web\t'"${svc}"$'\t1\t'"${svc_total}"$'\t0\t0\t0\t0' "深さ 2: 構造に出ないサービスもサイズは合計値"
+
+  bash "$TARGET_SCRIPT" -n -d "$base" -o "$out_dir" --max-depth 0 >/dev/null 2>&1
+  assert_file_contains "$report" $'E\t-\t-\tD\t'"${base}"$'\t\t'"${root_own}"$'\t'"${root_total}"$'\t' "深さ 0: ベースのサイズは配下すべての合計"
+
+  bash "$TARGET_SCRIPT" -n -d "$base" -o "$out_dir" >/dev/null 2>&1
+  assert_file_contains "$report" $'S\tfront\tintra-web\t'"${svc}"$'\t1\t'"${svc_total}"$'\t1\t' "深さ無制限: サービスのサイズも同じ値になる"
+  assert_file_contains "$report" $'E\t-\t-\tD\t'"${base}"$'\t\t'"${root_own}"$'\t'"${root_total}"$'\t' "深さ無制限: ベースのサイズも同じ値になる"
+  for depth in -1 abc '' 9999999999; do
+    rc=0
+    bash "$TARGET_SCRIPT" --max-depth="$depth" >/dev/null 2>&1 || rc=$?
+    assert_eq "$rc" 2 "不正な深さ [${depth}] を拒否"
+  done
+  rc=0
+  bash "$TARGET_SCRIPT" --max-depth >/dev/null 2>&1 || rc=$?
+  assert_eq "$rc" 2 "深さの値省略を拒否"
+
+  local bin="${TEST_ROOT}/t12/bin"
+  mkdir -p "$bin"
+  cat > "${bin}/find" <<'EOF'
+#!/bin/bash
+for arg in "$@"; do
+  if [[ "$arg" == -printf && "$*" == *'%TY-'* ]]; then
+    sleep 6
+    break
+  fi
+done
+exec /usr/bin/find "$@"
+EOF
+  chmod +x "${bin}/find"
+  text="$(PATH="${bin}:$PATH" bash "$TARGET_SCRIPT" -n -d "$base" -o "$out_dir" --max-depth 0 2>&1)"
+  assert_contains "$text" "ディレクトリ構造を取得中: 0 件" "取得待ちの間も進捗を表示"
+}
+
 # ==============================================================================
 # テスト実行
 # ==============================================================================
@@ -944,6 +1017,7 @@ run_test_8_inventory_sizes
 run_test_9_report_only
 run_test_10_keep_report_directory
 run_test_11_protection_scope
+run_test_12_inventory_depth
 
 printf '\n================================================================================\n'
 printf 'テスト結果サマリ: PASS=%d, FAIL=%d\n' "$PASS_COUNT" "$FAIL_COUNT"

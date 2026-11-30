@@ -4,3 +4,5 @@ Fetch-CleanupReport.ttl binary
 Fetch-CleanupReport.ttl.b64 text eol=lf
 # ダブルクリック用。cmd は CRLF のバッチを読む。
 *.bat text eol=crlf
+# Linux で実行するシェルスクリプトは LF を維持する。
+*.sh text eol=lf

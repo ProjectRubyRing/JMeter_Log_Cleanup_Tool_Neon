@@ -119,6 +119,22 @@ F	スキップ	/mnt/logs/front/logs/intra-web/mid/missing.log
 '@
 
 $report = ConvertFrom-CleanupReportText -Text $fixture
+$limitedFixture = $fixture.Replace("H`tversion`t1", "H`tversion`t1`nH`tmax_depth`t3")
+$limitedReport = ConvertFrom-CleanupReportText -Text $limitedFixture
+Assert-True (($limitedReport.Warnings -join "`n") -match '深さ 3 までです。ディレクトリサイズは配下すべての合計') '深さ制限を警告に表示'
+Assert-True (($limitedReport.Analytics.Findings -join "`n") -match '深さ 3 まで') '深さ制限を所見に表示'
+Assert-True ($null -ne $report.Analytics.Retention) '深さ無制限では保持の内訳を出す'
+Assert-True ($null -eq $limitedReport.Analytics.Retention) '深さ制限では保持の内訳を出さない'
+Assert-True (($limitedReport.Analytics.Findings -join "`n") -notmatch '削除対象のファイルとシンボリックリンクは') '深さ制限では保持の内訳の所見を出さない'
+Assert-True (@($report.Analytics.TierRows | Where-Object { -not $_.ReclaimKnown }).Count -eq 0) '深さ無制限では層ごとの削除見込を出す'
+Assert-True (@($limitedReport.Analytics.TierRows | Where-Object { $_.ReclaimKnown }).Count -eq 0) '深さ制限では層ごとの削除見込を出さない'
+Assert-True ($null -eq $limitedReport.Analytics.TopReclaim) '深さ制限では削除見込の最大サービスを出さない'
+
+$deepRemoved = @(($fixture -split "`r?`n") | Where-Object { -not ($_.StartsWith("E`t") -and [int]$_.Split("`t")[-1] -gt 1) }) -join "`n"
+$missingReport = ConvertFrom-CleanupReportText -Text $deepRemoved
+Assert-True (($missingReport.Analytics.QualityNotes -join "`n") -match 'パスが構造一覧にありません') '深さ無制限では構造に無いサービスを指摘'
+$shallowReport = ConvertFrom-CleanupReportText -Text $deepRemoved.Replace("H`tversion`t1", "H`tversion`t1`nH`tmax_depth`t1")
+Assert-True (($shallowReport.Analytics.QualityNotes -join "`n") -notmatch 'パスが構造一覧にありません') '深さ 3 未満ではサービスが構造に無くても指摘しない'
 Assert-Equal $report.Headers['実行日時'] '2026-11-28 10:00:00 JST' '実行日時'
 Assert-True ($report.Headers['除外ルール'] -match '配下すべてを削除対象外') '除外ルールの継続行'
 Assert-Equal (Get-HeaderInt $report.Headers 'スキャン警告件数') 2 'スキャン警告件数'
@@ -252,8 +268,9 @@ if ($null -ne $wsl) {
 set -eu
 mkdir -p '$wslRoot/logs/front/logs/intra-web/mid'
 printf 'hello\n' > '$wslRoot/logs/front/logs/intra-web/hello.log'
-printf 'n\n' | bash '$wslScript' -d '$wslRoot/logs' -o '$wslRoot/out' >/tmp/cleanup-contract-stdout.txt
+printf 'n\n' | bash '$wslScript' -d '$wslRoot/logs' -o '$wslRoot/out' >/dev/null
 "@
+        $bash = $bash -replace "`r`n", "`n"
         & wsl.exe -e bash -lc $bash
         if ($LASTEXITCODE -ne 0) {
             Write-Fail "実レポート生成の終了コードが $LASTEXITCODE"

@@ -49,6 +49,7 @@ OUTPUT_FILE=""
 OUTPUT_FILE_REAL_PATH=""
 # 1 のとき削除確認と削除を行わず、同一テキストへの書き出しのみで終了する
 REPORT_ONLY=0
+INVENTORY_MAX_DEPTH=""
 
 TODAY_STR=""
 TODAY_EPOCH=0
@@ -99,6 +100,10 @@ usage() {
   -f, --output-file NAME   出力ファイル名を指定します (パス区切り '/' は不可)
                            (デフォルト: ${DEFAULT_OUTPUT_FILE_NAME})
                            ※ 同名ファイルが存在する場合は上書きします
+      --max-depth N        構造一覧の深さを制限します (ベース自身は 0、省略時は無制限)
+                           ディレクトリサイズは深さに関係なく配下すべての合計です (du で集計)。
+                           構造一覧の行とサービス別の件数は制限内のみの部分集計です。
+                           削除対象の検索には影響しません。
   -n, --report-only        削除確認と削除は行いません。削除対象一覧、ディスク容量、
                            ベースディレクトリ配下のディレクトリ構造、ファイルサイズ、
                            ディレクトリサイズ、ECSサービス別情報を同一テキストへ
@@ -195,6 +200,25 @@ parse_args() {
           exit 2
         fi
         shift
+        ;;
+      --max-depth|--max-depth=*)
+        local depth_arg
+        if [[ "$1" == --max-depth ]]; then
+          if (( $# < 2 )); then
+            err "オプション --max-depth には 0 以上の整数を指定してください。"
+            exit 2
+          fi
+          depth_arg="$2"
+          shift 2
+        else
+          depth_arg="${1#*=}"
+          shift
+        fi
+        if [[ ! "$depth_arg" =~ ^[0-9]+$ ]] || (( ${#depth_arg} > 9 )); then
+          err "オプション --max-depth には 0 以上の整数 (9 桁以内) を指定してください: ${depth_arg}"
+          exit 2
+        fi
+        INVENTORY_MAX_DEPTH=$(( 10#$depth_arg ))
         ;;
       -n|--report-only)
         REPORT_ONLY=1
@@ -743,6 +767,16 @@ tsv_escape() {
   printf '%s' "$s"
 }
 
+inventory_escape() {
+  INV_ESCAPED="${1-}"
+  local special=$'\\\t\n\r'
+  [[ "$INV_ESCAPED" == *["$special"]* ]] || return 0
+  INV_ESCAPED="${INV_ESCAPED//\\/\\\\}"
+  INV_ESCAPED="${INV_ESCAPED//$'\t'/\\t}"
+  INV_ESCAPED="${INV_ESCAPED//$'\n'/\\n}"
+  INV_ESCAPED="${INV_ESCAPED//$'\r'/\\r}"
+}
+
 # ------------------------------------------------------------------------------
 # 見かけバイト数の概算表示 (1024 刻み、小数1桁)
 # ------------------------------------------------------------------------------
@@ -785,28 +819,14 @@ human_bytes() {
 split_inventory_record() {
   local rest="$1"
   local rs=$'\x1e'
-  local i part
-  INV_F1=''
-  INV_F2=''
-  INV_F3=''
-  INV_F4=''
-  INV_F5=''
-  for i in 1 2 3 4; do
-    if [[ "$rest" == *"$rs"* ]]; then
-      part="${rest%%"$rs"*}"
-      rest="${rest#*"$rs"}"
-    else
-      part="$rest"
-      rest=''
-    fi
-    case "$i" in
-      1) INV_F1="$part" ;;
-      2) INV_F2="$part" ;;
-      3) INV_F3="$part" ;;
-      4) INV_F4="$part" ;;
-    esac
-  done
-  INV_F5="$rest"
+  INV_F1="${rest%%"$rs"*}"
+  rest="${rest#*"$rs"}"
+  INV_F2="${rest%%"$rs"*}"
+  rest="${rest#*"$rs"}"
+  INV_F3="${rest%%"$rs"*}"
+  rest="${rest#*"$rs"}"
+  INV_F4="${rest%%"$rs"*}"
+  INV_F5="${rest#*"$rs"}"
 }
 
 # ------------------------------------------------------------------------------
@@ -817,17 +837,12 @@ inventory_set_depth() {
   local base="${BASE_DIR%/}"
   local rel="${path#"$base"}"
   rel="${rel#/}"
-  if [[ -z "$rel" || "$path" == "$base" ]]; then
+  if [[ -z "$rel" ]]; then
     INV_DEPTH=0
     return 0
   fi
-  local depth=1
-  local cursor="$rel"
-  while [[ "$cursor" == */* ]]; do
-    cursor="${cursor#*/}"
-    depth=$(( depth + 1 ))
-  done
-  INV_DEPTH=$depth
+  local slashes="${rel//[!\/]/}"
+  INV_DEPTH=$(( ${#slashes} + 1 ))
 }
 
 # ------------------------------------------------------------------------------
@@ -836,24 +851,26 @@ inventory_set_depth() {
 inventory_assign_service() {
   local path="$1"
   local base="${BASE_DIR%/}"
-  local tier service prefix
+  local tier service rel
   INV_TIER='-'
   INV_SERVICE='-'
-  for tier in "${TIERS[@]}"; do
-    for service in "${ECS_SERVICES[@]}"; do
-      prefix="${base}/${tier}/logs/${service}"
-      if [[ "$path" == "$prefix" || "$path" == "$prefix/"* ]]; then
-        INV_TIER="$tier"
-        INV_SERVICE="$service"
-        return 0
-      fi
-    done
-  done
+  rel="${path#"$base"/}"
+  tier="${rel%%/*}"
+  [[ "$tier" == front || "$tier" == back ]] || return 0
+  [[ "$rel" == "$tier/logs/"* ]] || return 0
+  rel="${rel#"$tier/logs/"}"
+  service="${rel%%/*}"
+  case "$service" in
+    intra-web|intra-api|sf-api|inter-api)
+      INV_TIER="$tier"
+      INV_SERVICE="$service"
+      ;;
+  esac
 }
 
 # ------------------------------------------------------------------------------
 # ベースディレクトリ配下の構造と見かけサイズを収集する (シンボリックリンクは辿らない)
-# ディレクトリサイズ = 自身の st_size + 配下すべての見かけサイズ
+# -depth で子から親へ一度だけサイズを集計する。
 # ------------------------------------------------------------------------------
 collect_size_inventory() {
   INV_SERVICE_ROWS=()
@@ -864,14 +881,8 @@ collect_size_inventory() {
   local rs=$'\x1e'
   local fmt="%y${rs}%s${rs}%TY-%Tm-%Td %TH:%TM:%TS${rs}%l${rs}%p\0"
 
-  declare -A OWN_SIZE=()
   declare -A AGG_SIZE=()
-  declare -A KIND=()
-  declare -A MTIME_TEXT=()
-  declare -A LINK_TARGET=()
-  declare -A DEPTH=()
-  declare -A TIER_OF=()
-  declare -A SERVICE_OF=()
+  declare -A ENTRY_ROW=()
   declare -a ALL_PATHS=()
 
   declare -A SVC_FILES=()
@@ -897,11 +908,75 @@ collect_size_inventory() {
     done
   done
 
-  local max_depth=0
-  local record find_pid find_rc
+  local record fragment find_pid find_rc find_fd read_rc
+  local count=0 start_seconds=$SECONDS last_progress=$SECONDS
+
+  # 深さ制限時は find が深い所を訪れないため、ディレクトリ容量を du で別に集計する。
+  # 深さ 3 はサービスディレクトリ (BASE/tier/logs/service) まで届く最小値。
+  declare -A DU_SIZE=()
+  if [[ -n "$INVENTORY_MAX_DEPTH" ]]; then
+    local du_depth="$INVENTORY_MAX_DEPTH" du_fd du_pid du_rc=0 du_count=0
+    local du_record='' du_size du_path
+    (( du_depth >= 3 )) || du_depth=3
+    printf '[進捗] 深さ制限中のため、ディレクトリ容量を du で集計します。\n' >&2
+    exec {du_fd}< <(LC_ALL=C du -b -l -D -0 -d "$du_depth" -- "$BASE_DIR")
+    du_pid=$!
+    while :; do
+      fragment=''
+      read_rc=0
+      IFS= read -r -d '' -t 1 -u "$du_fd" fragment || read_rc=$?
+      du_record+="$fragment"
+      if (( SECONDS - last_progress >= 5 )); then
+        printf '[進捗] ディレクトリ容量を集計中: %d 件 (経過 %d 秒)\n' "$du_count" "$(( SECONDS - start_seconds ))" >&2
+        last_progress=$SECONDS
+      fi
+      if (( read_rc > 128 )); then
+        continue
+      elif (( read_rc != 0 )); then
+        break
+      fi
+      du_size="${du_record%%$'\t'*}"
+      du_path="${du_record#*$'\t'}"
+      du_record=''
+      if [[ "$du_size" =~ ^[0-9]+$ && -n "$du_path" ]]; then
+        DU_SIZE["$du_path"]="$du_size"
+        du_count=$(( du_count + 1 ))
+      fi
+    done
+    exec {du_fd}<&-
+    wait "$du_pid" || du_rc=$?
+    if (( du_rc != 0 )); then
+      warn "ディレクトリ容量の集計中にエラーが発生しました (exit=${du_rc}): ${BASE_DIR}"
+    fi
+    last_progress=$SECONDS
+  fi
+
+  local -a find_cmd=(find -H "$BASE_DIR")
+  if [[ -n "$INVENTORY_MAX_DEPTH" ]]; then
+    find_cmd+=(-maxdepth "$INVENTORY_MAX_DEPTH")
+  fi
+  find_cmd+=(-depth -printf "$fmt")
+  printf '[進捗] ディレクトリ構造の取得を開始します (深さ: %s)。\n' "${INVENTORY_MAX_DEPTH:-無制限}" >&2
+  exec {find_fd}< <(LC_ALL=C "${find_cmd[@]}")
+  find_pid=$!
   find_rc=0
-  while IFS= read -r -d '' record; do
+  record=''
+  while :; do
+    fragment=''
+    read_rc=0
+    IFS= read -r -d '' -t 1 -u "$find_fd" fragment || read_rc=$?
+    record+="$fragment"
+    if (( SECONDS - last_progress >= 5 )); then
+      printf '[進捗] ディレクトリ構造を取得中: %d 件 (経過 %d 秒)\n' "$count" "$(( SECONDS - start_seconds ))" >&2
+      last_progress=$SECONDS
+    fi
+    if (( read_rc > 128 )); then
+      continue
+    elif (( read_rc != 0 )); then
+      break
+    fi
     split_inventory_record "$record"
+    record=''
     local ftype="$INV_F1"
     local size_raw="$INV_F2"
     local mtime_raw="$INV_F3"
@@ -909,9 +984,6 @@ collect_size_inventory() {
     local fpath="$INV_F5"
 
     if [[ -z "$fpath" ]]; then
-      continue
-    fi
-    if [[ -n "${OWN_SIZE["$fpath"]+x}" ]]; then
       continue
     fi
     if [[ ! "$size_raw" =~ ^[0-9]+$ ]]; then
@@ -931,19 +1003,27 @@ collect_size_inventory() {
     inventory_set_depth "$fpath"
     inventory_assign_service "$fpath"
 
-    OWN_SIZE["$fpath"]="$size_raw"
-    AGG_SIZE["$fpath"]="$size_raw"
-    KIND["$fpath"]="$kind"
-    MTIME_TEXT["$fpath"]="$mtime_text"
-    LINK_TARGET["$fpath"]="$link_target"
-    DEPTH["$fpath"]="$INV_DEPTH"
-    TIER_OF["$fpath"]="$INV_TIER"
-    SERVICE_OF["$fpath"]="$INV_SERVICE"
-    ALL_PATHS+=("$fpath")
-
-    if (( INV_DEPTH > max_depth )); then
-      max_depth=$INV_DEPTH
+    local aggregate parent parent_agg escaped_path escaped_link escaped_mtime row
+    aggregate=$(( size_raw + ${AGG_SIZE["$fpath"]:-0} ))
+    if [[ "$kind" == 'D' && -n "${DU_SIZE["$fpath"]+set}" ]]; then
+      aggregate="${DU_SIZE["$fpath"]}"
     fi
+    AGG_SIZE["$fpath"]="$aggregate"
+    if (( INV_DEPTH > 0 )); then
+      parent="${fpath%/*}"
+      [[ -n "$parent" ]] || parent="/"
+      parent_agg="${AGG_SIZE["$parent"]:-0}"
+      AGG_SIZE["$parent"]=$(( parent_agg + aggregate ))
+    fi
+    inventory_escape "$fpath"; escaped_path="$INV_ESCAPED"
+    inventory_escape "$link_target"; escaped_link="$INV_ESCAPED"
+    inventory_escape "$mtime_text"; escaped_mtime="$INV_ESCAPED"
+    printf -v row 'E\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s' \
+      "$INV_TIER" "$INV_SERVICE" "$kind" "$escaped_path" "$escaped_link" \
+      "$size_raw" "$aggregate" "$escaped_mtime" "$INV_DEPTH"
+    ENTRY_ROW["$fpath"]="$row"
+    ALL_PATHS+=("$fpath")
+    count=$(( count + 1 ))
 
     if [[ "$INV_TIER" != '-' ]]; then
       key="${INV_TIER}/${INV_SERVICE}"
@@ -954,32 +1034,14 @@ collect_size_inventory() {
         *) SVC_OTHER["$key"]=$(( SVC_OTHER["$key"] + 1 )) ;;
       esac
     fi
-  done < <(LC_ALL=C find -H "$BASE_DIR" -printf "$fmt")
-  find_pid=$!
+  done
+  exec {find_fd}<&-
   wait "$find_pid" || find_rc=$?
   if (( find_rc != 0 )); then
     warn "ディレクトリ構造の取得中にエラーが発生しました (exit=${find_rc}): ${BASE_DIR}"
   fi
 
-  # 深い順に子の合算サイズを親へ加算する。
-  # パスは空白や [ ] を含み得るため、算術式の中では数値だけを展開する。
-  local depth_cursor p parent child_depth child_agg parent_agg
-  for (( depth_cursor = max_depth; depth_cursor >= 1; depth_cursor-- )); do
-    for p in "${ALL_PATHS[@]}"; do
-      child_depth="${DEPTH["$p"]}"
-      if (( child_depth == depth_cursor )); then
-        parent="${p%/*}"
-        if [[ -z "$parent" ]]; then
-          parent="/"
-        fi
-        if [[ -n "${AGG_SIZE["$parent"]+x}" ]]; then
-          child_agg="${AGG_SIZE["$p"]}"
-          parent_agg="${AGG_SIZE["$parent"]}"
-          AGG_SIZE["$parent"]=$(( parent_agg + child_agg ))
-        fi
-      fi
-    done
-  done
+  printf '[進捗] ディレクトリ構造の取得が完了しました: %d 件。並べ替え中です。\n' "$count" >&2
 
   local exists_flag bytes status_text files dirs links others
   for tier in "${TIERS[@]}"; do
@@ -992,7 +1054,11 @@ collect_size_inventory() {
       links="${SVC_LINKS["$key"]}"
       others="${SVC_OTHER["$key"]}"
       if [[ "$exists_flag" == 1 ]]; then
-        bytes="${AGG_SIZE["$prefix"]:-0}"
+        if [[ -n "${DU_SIZE["$prefix"]+set}" ]]; then
+          bytes="${DU_SIZE["$prefix"]}"
+        else
+          bytes="${AGG_SIZE["$prefix"]:-0}"
+        fi
         status_text='存在'
       else
         bytes=0
@@ -1025,28 +1091,37 @@ collect_size_inventory() {
   done
 
   if (( ${#ALL_PATHS[@]} > 0 )); then
-    local sorted_path sort_pid sort_rc
+    local sorted_path sort_pid sort_rc sort_fd sorted_count=0
     sort_rc=0
-    while IFS= read -r -d '' sorted_path; do
-      INV_ENTRY_ROWS+=(
-        "$(printf 'E\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s' \
-          "${TIER_OF["$sorted_path"]}" \
-          "${SERVICE_OF["$sorted_path"]}" \
-          "${KIND["$sorted_path"]}" \
-          "$(tsv_escape "$sorted_path")" \
-          "$(tsv_escape "${LINK_TARGET["$sorted_path"]}")" \
-          "${OWN_SIZE["$sorted_path"]}" \
-          "${AGG_SIZE["$sorted_path"]}" \
-          "$(tsv_escape "${MTIME_TEXT["$sorted_path"]}")" \
-          "${DEPTH["$sorted_path"]}")"
-      )
-    done < <(printf '%s\0' "${ALL_PATHS[@]}" | LC_ALL=C sort -z)
+    sorted_path=''
+    last_progress=$SECONDS
+    exec {sort_fd}< <(printf '%s\0' "${ALL_PATHS[@]}" | LC_ALL=C sort -z)
     sort_pid=$!
+    while :; do
+      fragment=''
+      read_rc=0
+      IFS= read -r -d '' -t 1 -u "$sort_fd" fragment || read_rc=$?
+      sorted_path+="$fragment"
+      if (( SECONDS - last_progress >= 5 )); then
+        printf '[進捗] ディレクトリ構造を並べ替え中: %d / %d 件\n' "$sorted_count" "$count" >&2
+        last_progress=$SECONDS
+      fi
+      if (( read_rc > 128 )); then
+        continue
+      elif (( read_rc != 0 )); then
+        break
+      fi
+      INV_ENTRY_ROWS+=("${ENTRY_ROW["$sorted_path"]}")
+      sorted_path=''
+      sorted_count=$(( sorted_count + 1 ))
+    done
+    exec {sort_fd}<&-
     wait "$sort_pid" || sort_rc=$?
     if (( sort_rc != 0 )); then
       warn "ディレクトリ構造の並べ替えに失敗しました (exit=${sort_rc})"
     fi
   fi
+  printf '[進捗] ディレクトリ構造の並べ替えが完了しました。\n' >&2
 }
 
 # 人が読めるサービス別サイズ行 (collect_size_inventory が埋める)
@@ -1134,7 +1209,13 @@ write_initial_report_file() {
     printf '%s\n' "================================================================================"
     printf '%s\n' "取得時点            : 削除実行前"
     printf '%s\n' "サイズの定義        : 見かけのバイト数 (シンボリックリンクの先は辿らない)"
-    printf '%s\n' "ディレクトリサイズ  : ディレクトリ自身と配下すべての見かけサイズの合計"
+    if [[ -n "$INVENTORY_MAX_DEPTH" ]]; then
+      printf '構造一覧の最大深さ  : %s (ベースディレクトリ自身は 0)\n' "$INVENTORY_MAX_DEPTH"
+      printf '%s\n' "注意                : 構造一覧の行とECSサービス別の件数は指定深さまでの部分集計です。ディレクトリサイズは du による配下すべての合計です。削除対象の検索は深さ制限なしです。"
+    else
+      printf '%s\n' "構造一覧の最大深さ  : 無制限"
+      printf '%s\n' "ディレクトリサイズ  : ディレクトリ自身と配下すべての見かけサイズの合計"
+    fi
     printf '\n'
     printf '%s\n' "[ECSサービス別 ディレクトリサイズ]"
     printf 'サービス\t状態\tサイズ(bytes)\t表示サイズ\tファイル\tディレクトリ\tリンク\tその他\tパス\n'
@@ -1149,6 +1230,7 @@ write_initial_report_file() {
     printf 'H\tbase_dir\t%s\n' "$(tsv_escape "$BASE_DIR")"
     printf 'H\tsize_basis\tapparent_bytes_symlink_not_followed\n'
     printf 'H\tsnapshot\tbefore_delete\n'
+    printf 'H\tmax_depth\t%s\n' "${INVENTORY_MAX_DEPTH:-unlimited}"
     if (( ${#INV_SERVICE_ROWS[@]} > 0 )); then
       printf '%s\n' "${INV_SERVICE_ROWS[@]}"
     fi
@@ -1362,9 +1444,11 @@ main() {
 
   # 4. 削除前のディスク容量取得
   local disk_before
+  printf '[進捗] 削除前のディスク容量を取得中です。\n' >&2
   disk_before="$(capture_disk_usage "削除前のディスク容量")"
 
   # 5. 削除対象一覧ファイル出力 (同名ファイルがある場合は上書き)
+  printf '[進捗] レポートを書き出しています。\n' >&2
   write_initial_report_file "$disk_before"
 
   # 6. 画面表示 (サービス別件数・current除外・削除前ディスク容量・ファイル出力通知)

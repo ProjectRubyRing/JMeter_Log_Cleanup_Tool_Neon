@@ -238,6 +238,17 @@ function Split-TsvFields {
     return $fields
 }
 
+function Get-InventoryDepthLimit {
+    param($Report)
+    if ($Report.InventoryHeaders.ContainsKey('max_depth')) {
+        $value = [string]$Report.InventoryHeaders['max_depth']
+        if (-not [string]::IsNullOrEmpty($value) -and $value -ne 'unlimited') {
+            return $value
+        }
+    }
+    return $null
+}
+
 function Add-InventoryRecord {
     param(
         $Report,
@@ -634,6 +645,10 @@ function ConvertFrom-CleanupReportText {
         }
     }
     if ($ShowProgress) { Write-ConvertProgress '解析完了。集計・分析を行っています...' }
+    $depthLimit = Get-InventoryDepthLimit $report
+    if ($null -ne $depthLimit) {
+        [void]$report.ParseNotes.Add("構造一覧の行は深さ $depthLimit までです。ディレクトリサイズは配下すべての合計ですが、構造に基づく件数、削除見込のサイズ、保持の内訳、ファイルの上位・年齢の分析は、深さ $depthLimit までの行だけが対象です。削除対象一覧は深さ制限されていません。")
+    }
     Add-CleanupWarnings -Report $report
     $report.Analytics = Get-CleanupAnalytics -Report $report
     $warningList = New-Object System.Collections.Generic.List[string]
@@ -1414,7 +1429,7 @@ function Get-RetentionBreakdown {
 }
 
 function Get-TierRollup {
-    param($Report, $ByService)
+    param($Report, $ByService, [bool]$DepthLimited = $false)
     $rows = New-Object System.Collections.Generic.List[object]
     foreach ($tier in @('front', 'back')) {
         $services = 0
@@ -1440,12 +1455,13 @@ function Get-TierRollup {
             }
         }
         [void]$rows.Add([pscustomobject]@{
-                Tier     = $tier
-                HasRow   = $hasRow
-                Services = $services
-                Present  = $present
-                Bytes    = $bytes
-                Reclaim  = $reclaim
+                Tier         = $tier
+                HasRow       = $hasRow
+                Services     = $services
+                Present      = $present
+                Bytes        = $bytes
+                Reclaim      = $reclaim
+                ReclaimKnown = -not $DepthLimited
             })
     }
     return $rows
@@ -1473,6 +1489,11 @@ function Get-QualityNotes {
             [void]$notes.Add("$($pair.Name)のパスが $dups 件重複しています。総数は重複を含んだ値です。")
         }
     }
+    $depthLimit = Get-InventoryDepthLimit $Report
+    $serviceBelowLimit = $false
+    if ($null -ne $depthLimit -and $depthLimit -match '^\d+$' -and [int64]$depthLimit -lt 3) {
+        $serviceBelowLimit = $true
+    }
     foreach ($svc in $Report.InventoryServices) {
         if (-not $svc.Exists) {
             continue
@@ -1480,7 +1501,9 @@ function Get-QualityNotes {
         $path = [string]$svc.Path
         $label = "$($svc.Tier)/$($svc.Service)"
         if (-not $Index.ContainsKey($path)) {
-            [void]$notes.Add("サービス $label のパスが構造一覧にありません。")
+            if (-not $serviceBelowLimit) {
+                [void]$notes.Add("サービス $label のパスが構造一覧にありません。")
+            }
             continue
         }
         $entry = $Index[$path]
@@ -1800,9 +1823,13 @@ function Get-CleanupAnalytics {
     if ($outerProtected.Targets.Count -gt 0) {
         $protectedBytes = $protectedSum
     }
-    $retention = Get-RetentionBreakdown -Report $Report -Cutoff $cutoff -DeleteFileSet $deleteFileSet -OuterTargets $outerProtected.Targets
-    $tierRows = Get-TierRollup -Report $Report -ByService $byService
-    $qualityNotes = Get-QualityNotes -Report $Report -Index $index -OuterTargets $outerProtected.Targets
+    $depthLimit = Get-InventoryDepthLimit $Report
+    $retention = $null
+    if ($null -eq $depthLimit) {
+        $retention = Get-RetentionBreakdown -Report $Report -Cutoff $cutoff -DeleteFileSet $deleteFileSet -OuterTargets $outerProtected.Targets
+    }
+    $tierRows = Get-TierRollup -Report $Report -ByService $byService -DepthLimited ($null -ne $depthLimit)
+    $qualityNotes = @(Get-QualityNotes -Report $Report -Index $index -OuterTargets $outerProtected.Targets)
     $topReclaim = $null
     foreach ($key in @($byService.Keys)) {
         $stat = $byService[$key]
@@ -1825,7 +1852,7 @@ function Get-CleanupAnalytics {
             }
         }
     }
-    if ($null -ne $topReclaim -and [int64]$topReclaim.Bytes -le 0) {
+    if ($null -ne $topReclaim -and ([int64]$topReclaim.Bytes -le 0 -or $null -ne $depthLimit)) {
         $topReclaim = $null
     }
 
@@ -1929,6 +1956,10 @@ function Get-CleanupAnalytics {
 function New-CleanupFindings {
     param($Report, $Analytics)
     $lines = New-Object System.Collections.Generic.List[string]
+    $depthLimit = Get-InventoryDepthLimit $Report
+    if ($null -ne $depthLimit) {
+        [void]$lines.Add("注意: 構造一覧は深さ $depthLimit までです。ディレクトリサイズは配下すべての合計ですが、件数、削除見込のサイズ、ファイルの上位と経過日数は、深さ $depthLimit までの行だけが対象です。保持と削除の内訳は出していません。")
+    }
     $mode = ''
     if ($Report.Headers.Contains('実行モード')) {
         $mode = [string]$Report.Headers['実行モード']
@@ -2103,6 +2134,10 @@ function New-CleanupFindings {
         foreach ($tierRow in $Analytics.TierRows) {
             if (-not $tierRow.HasRow) {
                 [void]$lines.Add("$($tierRow.Tier) のサービス行はありません。比較できるのは、行がある側だけです。")
+                continue
+            }
+            if (-not $tierRow.ReclaimKnown) {
+                [void]$lines.Add("$($tierRow.Tier) はサービス $($tierRow.Services) 件のうち $($tierRow.Present) 件が存在し、ディレクトリサイズの合計は $(Format-ByteSizeJa $tierRow.Bytes)です。構造一覧が深さ制限されているため、削除見込との割合は出していません。")
                 continue
             }
             $tierSentence = "$($tierRow.Tier) はサービス $($tierRow.Services) 件のうち $($tierRow.Present) 件が存在し、ディレクトリサイズの合計は $(Format-ByteSizeJa $tierRow.Bytes)、削除見込は $(Format-ByteSizeJa $tierRow.Reclaim)です。"
@@ -2968,6 +3003,9 @@ function Write-AnalysisSheet {
     $row = Write-AnalysisHeading -Sheet $Sheet -Row $row -Text '保持と削除の内訳' -Columns $width
     $retentionRows = New-Object System.Collections.Generic.List[object]
     $retention = $analytics.Retention
+    if ($null -eq $retention -and $null -ne (Get-InventoryDepthLimit $Report)) {
+        [void]$retentionRows.Add(@('深さ制限のため集計なし', "構造一覧が深さ $(Get-InventoryDepthLimit $Report) までのため、保持と削除の内訳は出していません。", '', '', ''))
+    }
     if ($null -ne $retention) {
         [void]$retentionRows.Add(@('削除対象', '削除一覧にあるファイルとシンボリックリンクです。', [double]$retention.CandidateCount, [double]$retention.CandidateBytes, (Format-ByteSize $retention.CandidateBytes)))
         [void]$retentionRows.Add(@('基準日以降のため残す', '更新日が削除基準日以降です。current の有無にかかわらず残します。', [double]$retention.FreshCount, [double]$retention.FreshBytes, (Format-ByteSize $retention.FreshBytes)))
@@ -2989,8 +3027,12 @@ function Write-AnalysisSheet {
             continue
         }
         $tierPercent = ''
-        if ([int64]$tierRow.Bytes -gt 0) {
-            $tierPercent = Format-PercentText $tierRow.Reclaim $tierRow.Bytes
+        $tierReclaim = ''
+        if ($tierRow.ReclaimKnown) {
+            $tierReclaim = [double]$tierRow.Reclaim
+            if ([int64]$tierRow.Bytes -gt 0) {
+                $tierPercent = Format-PercentText $tierRow.Reclaim $tierRow.Bytes
+            }
         }
         [void]$tierRows.Add(@(
                 [string]$tierRow.Tier,
@@ -2998,7 +3040,7 @@ function Write-AnalysisSheet {
                 [double]$tierRow.Services,
                 [double]$tierRow.Present,
                 [double]$tierRow.Bytes,
-                [double]$tierRow.Reclaim,
+                $tierReclaim,
                 $tierPercent
             ))
     }
@@ -3086,6 +3128,10 @@ function Write-AnalysisSheet {
 
     $row = Write-AnalysisHeading -Sheet $Sheet -Row $row -Text '分析の限界' -Columns $width
     $limitRows = New-Object System.Collections.Generic.List[object]
+    $limitDepth = Get-InventoryDepthLimit $Report
+    if ($null -ne $limitDepth) {
+        [void]$limitRows.Add(@('深さ制限', "構造一覧は深さ $limitDepth までです。ディレクトリサイズは配下すべての合計です。件数、削除見込のサイズ、ファイルの上位・経過日数は深さ $limitDepth までの行が対象で、保持と削除の内訳、削除見込の割合は出していません。削除対象一覧は全深度です。"))
+    }
     [void]$limitRows.Add(@('サイズ', '見かけのバイト数です。シンボリックリンクの先は辿りません。ハードリンクが複数あると、同じ実体を二重に数えることがあります。'))
     [void]$limitRows.Add(@('削除見込', '削除対象のファイルとリンク自身のサイズだけです。ディレクトリは配下の集計を足しません。削除後に空くブロック数とは一致しないことがあります。'))
     [void]$limitRows.Add(@('対象範囲', 'レポートに含まれる全件です。標本ではないため、信頼区間は付けていません。df はファイルシステム全体、du はディレクトリ使用量で、単位の出どころが違います。'))
