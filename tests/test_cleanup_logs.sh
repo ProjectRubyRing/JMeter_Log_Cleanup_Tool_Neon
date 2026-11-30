@@ -467,6 +467,25 @@ run_test_5_symlink_edge_cases() {
   assert_file_contains "${out_dir}/delete_target_list.txt" "[保護範囲の注意]" "レポート: mid の外を守る記録"
   assert_file_contains "${out_dir}/delete_target_list.txt" "current のリンク先が mid の外です" "レポート: mid の外である旨"
   assert_file_contains "${out_dir}/delete_target_list.txt" "outside_active" "レポート: mid の外のリンク先"
+
+  # 削除すると du の前後がずれる。レポートのみで、今の du -sh -D と突き合わせる。
+  local real2="${TEST_ROOT}/t5/real2"
+  local link2="${TEST_ROOT}/t5/link2"
+  local out2="${TEST_ROOT}/t5/out2"
+  mkdir -p -- "${real2}/front/logs/intra-web"
+  printf 'size-me\n' > "${real2}/front/logs/intra-web/a.log"
+  ln -s -- "$real2" "$link2"
+  bash "$TARGET_SCRIPT" -n -d "$link2" -o "$out2" >/dev/null
+  local du_line du_follow du_plain
+  du_line="$(awk '/対象ディレクトリ使用量/{getline; print; exit}' "${out2}/delete_target_list.txt")"
+  du_follow="$(du -sh -D -- "$link2")"
+  du_plain="$(du -sh -- "$link2")"
+  assert_eq "$du_line" "$du_follow" "symlink BASE: du はリンク先の使用量"
+  if [[ "$du_line" != "$du_plain" ]]; then
+    pass "symlink BASE: リンク自身のサイズではない"
+  else
+    fail "symlink BASE: リンク自身のサイズではない (both [$du_line])"
+  fi
 }
 
 # ==============================================================================
@@ -753,7 +772,7 @@ run_test_9_report_only() {
   assert_file_not_contains "$report" "ユーザー確認によりキャンセル" "レポート: キャンセル記録ではない"
   assert_file_contains "$report" "[削除前のディスク容量]" "レポート: ディスク容量節"
   assert_file_contains "$report" "--- ファイルシステム容量 (df -hP) ---" "レポート: df -hP"
-  assert_file_contains "$report" "--- 対象ディレクトリ使用量 (du -sh) ---" "レポート: du -sh"
+  assert_file_contains "$report" "--- 対象ディレクトリ使用量 (du -sh -D) ---" "レポート: du -sh -D"
   assert_file_contains "$report" "[ディレクトリ構造・ファイルサイズ・ディレクトリサイズ]" "レポート: 構造とサイズの見出し"
   assert_file_contains "$report" "[ECSサービス別 ディレクトリサイズ]" "レポート: ECSサービス別の見出し"
   assert_file_contains "$report" "INVENTORY_TSV_BEGIN" "レポート: インベントリ開始"
@@ -928,6 +947,60 @@ run_test_11_protection_scope() {
   assert_exists "${svc5}/mid/old.log" "mid 全体保護: mid 配下の古いファイルは残る"
   assert_not_exists "${svc5}/outside_mid.log" "mid 全体保護: mid の外の古いファイルは消える"
   assert_file_contains "${out5}/delete_target_list.txt" "mid ディレクトリ全体です" "レポート: mid 全体の警告"
+
+  local base6="${TEST_ROOT}/t11/logs6"
+  local out6="${TEST_ROOT}/t11/out6"
+  local own6="${base6}/front/logs/intra-web"
+  local sibling6="${base6}/front/logs/intra-api"
+  local other6="${base6}/back/logs/sf-api"
+  make_old_file "${own6}/old.log" "${TWO_DAYS_AGO} 08:00:00"
+  make_old_file "${sibling6}/old.log" "${TWO_DAYS_AGO} 08:00:00"
+  make_old_file "${other6}/old.log" "${TWO_DAYS_AGO} 08:00:00"
+  mkdir -p -- "${own6}/mid"
+  ln -s -- "../.." "${own6}/mid/current"
+  touch -h -d "${TWO_DAYS_AGO} 08:00:00" -- "${own6}/mid/current"
+  rc=0
+  text="$(printf 'y\n' | bash "$TARGET_SCRIPT" -d "$base6" -o "$out6" 2>&1)" || rc=$?
+  assert_eq "$rc" "0" "サービスより広い current でも exit 0"
+  assert_exists "${own6}/old.log" "広い保護: 自サービスの古いファイルは残る"
+  assert_exists "${sibling6}/old.log" "広い保護: 同じ logs 配下の兄弟サービスも残る"
+  assert_not_exists "${other6}/old.log" "広い保護: 範囲外の back は消える"
+  assert_file_contains "${out6}/delete_target_list.txt" "サービスディレクトリより広い範囲を含む" "レポート: サービスより広い警告"
+  assert_contains "$text" "サービスディレクトリより広い範囲を含む" "画面: サービスより広い警告"
+  assert_file_not_contains "${out6}/delete_target_list.txt" "サービスディレクトリ全体を含む" "広い保護はサービス全体の文言と分けない"
+  assert_file_not_contains "${out6}/delete_target_list.txt" "[保護範囲の注意]" "広い保護はスキャン警告であり注意ではない"
+  assert_file_contains "${out6}/delete_target_list.txt" "スキャン警告件数        : 1" "広い保護: スキャン警告は 1 件"
+}
+
+run_test_13_refuse_script_output() {
+  printf '\n=== Test 13: 出力先がスクリプト本体なら拒否する ===\n'
+  local tool_dir="${TEST_ROOT}/t13/tool"
+  local link_dir="${TEST_ROOT}/t13/link"
+  local base="${TEST_ROOT}/t13/logs"
+  mkdir -p -- "$tool_dir" "$link_dir" "$base"
+  local copy="${tool_dir}/cleanup_logs.sh"
+  cp -- "$TARGET_SCRIPT" "$copy"
+  chmod +x -- "$copy"
+
+  local rc=0
+  local text
+  text="$(bash "$copy" -d "$base" -o "$tool_dir" -f "cleanup_logs.sh" 2>&1)" || rc=$?
+  assert_eq "$rc" "2" "同じパスへの出力は exit 2"
+  assert_contains "$text" "スクリプト本体と同じ" "同じパスへの出力を拒否する"
+  assert_file_contains "$copy" "#!/bin/bash" "同じパスを拒否したあともスクリプトが残る"
+
+  ln -- "$copy" "${link_dir}/report.txt"
+  rc=0
+  text="$(bash "$copy" -d "$base" -o "$link_dir" -f "report.txt" 2>&1)" || rc=$?
+  assert_eq "$rc" "2" "ハードリンクへの出力は exit 2"
+  assert_file_contains "$copy" "#!/bin/bash" "ハードリンクを拒否したあともスクリプトが残る"
+
+  rm -f -- "${link_dir}/report.txt"
+  ln -s -- "$copy" "${link_dir}/report.txt"
+  rc=0
+  text="$(bash "$copy" -d "$base" -o "$link_dir" -f "report.txt" 2>&1)" || rc=$?
+  assert_eq "$rc" "2" "スクリプトへのシンボリックリンク出力は exit 2"
+  assert_file_contains "$copy" "#!/bin/bash" "シンボリックリンクを拒否したあともスクリプトが残る"
 }
 
 run_test_12_inventory_depth() {
@@ -1018,6 +1091,7 @@ run_test_9_report_only
 run_test_10_keep_report_directory
 run_test_11_protection_scope
 run_test_12_inventory_depth
+run_test_13_refuse_script_output
 
 printf '\n================================================================================\n'
 printf 'テスト結果サマリ: PASS=%d, FAIL=%d\n' "$PASS_COUNT" "$FAIL_COUNT"

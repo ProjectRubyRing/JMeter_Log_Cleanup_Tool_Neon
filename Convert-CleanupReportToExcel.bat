@@ -10,7 +10,7 @@ if "%~1"=="" goto Pick
 set "ERR=0"
 :NextArg
 if "%~1"=="" goto Finish
-"%PS%" -NoProfile -ExecutionPolicy Bypass -File "%~dp0Convert-CleanupReportToExcel.ps1" -InputFile "%~1"
+"%PS%" -NoProfile -Sta -ExecutionPolicy Bypass -File "%~dp0Convert-CleanupReportToExcel.ps1" -InputFile "%~1"
 if errorlevel 1 set "ERR=1"
 shift
 goto NextArg

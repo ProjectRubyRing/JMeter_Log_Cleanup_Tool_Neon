@@ -118,18 +118,41 @@ function Format-ByteSize {
     if ($null -eq $Bytes -or "$Bytes" -eq '') {
         return ''
     }
-    $value = [double]$Bytes
+    $n = [int64]0
+    try {
+        $n = [int64]$Bytes
+    }
+    catch {
+        return ''
+    }
+    if ($n -lt 0) {
+        return ''
+    }
     $units = @('B', 'KB', 'MB', 'GB', 'TB', 'PB')
-    $index = 0
-    while ($value -ge 1024.0 -and $index -lt ($units.Length - 1)) {
-        $value = $value / 1024.0
-        $index++
+    if ($n -lt 1024) {
+        return ([string]$n + ' B')
     }
-    if ($index -eq 0) {
-        return ([string]([int64]$Bytes) + ' B')
+    # cleanup_logs.sh の human_bytes と同じ。小数1桁で 1024.0 になったら次の単位へ繰り上げる。
+    # 1024 の倍数は double でも正確なので、割る前に余りを引く。
+    $whole = [int64]$n
+    $i = 0
+    while ($i -lt 5) {
+        $rem = [int64]($whole % 1024)
+        # double の / を int64 へキャストすると 0.5 が偶数丸めになる。整数除算と同じく 0 方向へ切り捨てる。
+        $whole = [int64][math]::Floor(($whole - $rem) / 1024.0)
+        $i++
+        $frac = [int64][math]::Floor(($rem * 10 + 512) / 1024.0)
+        if ($frac -ge 10) {
+            $whole = $whole + [int64]1
+            $frac = [int64]0
+        }
+        if ($whole -ge 1024 -and $i -lt 5) {
+            continue
+        }
+        $culture = [System.Globalization.CultureInfo]::InvariantCulture
+        return [string]::Format($culture, '{0}.{1} {2}', $whole, $frac, $units[$i])
     }
-    $culture = [System.Globalization.CultureInfo]::InvariantCulture
-    return ([string]::Format($culture, '{0:0.0} {1}', $value, $units[$index]))
+    return ''
 }
 
 function ConvertTo-ExcelText {
@@ -394,7 +417,8 @@ function Add-CurrentLinkLine {
     }
     $link = $Matches[1].Trim()
     $target = $Matches[2].Trim()
-    $warning = [bool]($target -match '循環|存在しません|解決不可')
+    # パス中の「循環」だけでは警告にしない。シェルが付ける括弧書きだけを警告にする。
+    $warning = [bool]($target -match '(?:^|\s)\((循環シンボリックリンク|リンク先が存在しません|解決不可)')
     [void]$Report.CurrentLinks.Add([pscustomobject]@{
             Link    = $link
             Target  = $target
@@ -1061,6 +1085,30 @@ function Format-PercentText {
     return [string]::Format($culture, '{0:0.0}%', $pct)
 }
 
+function Get-ReclaimPercentText {
+    param(
+        $ReclaimBytes,
+        $TotalBytes,
+        $MissingCount
+    )
+    if ($null -eq $TotalBytes -or "$TotalBytes" -eq '') {
+        return ''
+    }
+    $total = [int64]$TotalBytes
+    if ($total -le 0) {
+        return ''
+    }
+    $missing = 0
+    if ($null -ne $MissingCount -and "$MissingCount" -ne '') {
+        $missing = [int]$MissingCount
+    }
+    # 構造に無い削除対象があると、分子だけが小さくなり割合が過少になる。
+    if ($missing -gt 0) {
+        return '一部不明'
+    }
+    return (Format-PercentText $ReclaimBytes $total)
+}
+
 function Add-Int64 {
     param([int64]$Left, [int64]$Right)
     return [int64]([decimal]$Left + [decimal]$Right)
@@ -1258,7 +1306,7 @@ function Test-UnixPathWithin {
 function Get-CurrentTargetPath {
     param($Link)
     $target = [string]$Link.Target
-    if ($target -match '^(.*)\s+\(') {
+    if ($target -match '^(.*)\s+\((循環シンボリックリンク|リンク先が存在しません|解決不可)') {
         $target = $Matches[1].Trim()
     }
     return $target.Trim()
@@ -2556,11 +2604,8 @@ function Write-ServiceSheet {
         $cells += [double]$reclaim
         $cells += (ConvertTo-ExcelText (Format-ByteSize $reclaim))
         $pctText = ''
-        if ($null -ne $bytes -and [int64]$bytes -gt 0) {
-            $pctText = Format-PercentText $reclaim $bytes
-            if ($fileMissing -gt 0) {
-                $pctText += '（一部不明）'
-            }
+        if ($null -ne $bytes) {
+            $pctText = Get-ReclaimPercentText -ReclaimBytes $reclaim -TotalBytes $bytes -MissingCount $fileMissing
         }
         $cells += (ConvertTo-ExcelText $pctText)
         [void]$rows.Add($cells)
@@ -2584,12 +2629,12 @@ function Write-ServiceSheet {
             }
         }
         $Sheet.Cells.Item($totalRow, 16).Value2 = Format-ByteSize $totals[9]
-        if ($hasSize -and [int64]$totals[0] -gt 0) {
-            $totalPercent = Format-PercentText $totals[9] $totals[0]
-            if ($null -ne $Report.Analytics -and [int]$Report.Analytics.ReclaimFileMissing -gt 0) {
-                $totalPercent += '（一部不明）'
+        if ($hasSize) {
+            $totalMissing = 0
+            if ($null -ne $Report.Analytics) {
+                $totalMissing = [int]$Report.Analytics.ReclaimFileMissing
             }
-            $Sheet.Cells.Item($totalRow, 17).Value2 = $totalPercent
+            $Sheet.Cells.Item($totalRow, 17).Value2 = Get-ReclaimPercentText -ReclaimBytes $totals[9] -TotalBytes $totals[0] -MissingCount $totalMissing
         }
         $totalRange = $Sheet.Range($Sheet.Cells.Item($totalRow, 1), $Sheet.Cells.Item($totalRow, $headers.Count))
         $totalRange.Interior.Color = $script:ColorBand
@@ -2790,10 +2835,7 @@ function Write-LinkSheet {
         if ($link.Warning) {
             $judgement = [string]$link.Target
         }
-        $target = [string]$link.Target
-        if ($link.Warning -and $target -match '^(.*)\s+\(') {
-            $target = $Matches[1].Trim()
-        }
+        $target = Get-CurrentTargetPath $link
         [void]$rows.Add(@(
                 (ConvertTo-ExcelText $link.Link),
                 (ConvertTo-ExcelText $target),

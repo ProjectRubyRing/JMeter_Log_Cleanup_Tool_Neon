@@ -1,6 +1,7 @@
 ; Fetch-CleanupReport.ttl
-; Tera Term 4.57 以降の SSH SCP で cleanup_logs.sh のレポートを受信し、
+; Tera Term 4.78 以降の SSH SCP で cleanup_logs.sh のレポートを受信し、
 ; Windows PowerShell 5.1 で Excel へ変換する。
+; パスの正規表現は Shift_JIS で解釈する。受信前に保存先の同名ファイルを削除する。
 ;
 ; 起動例:
 ;   ttpmacro.exe Fetch-CleanupReport.ttl 10.0.0.5 ec2-user /var/tmp/cleanup_reports/delete_target_list.txt C:\Temp\delete_target_list.txt 22
@@ -67,6 +68,8 @@ if result = 1 then
   goto slashloop
 endif
 
+; 表 など、Shift_JIS の 2 バイト目が 0x5C の文字をバックスラッシュと誤らない。
+regexoption 'SJIS'
 strmatch localnorm '^(.*)\\[^\\]+$'
 if result = 0 then
   messagebox 'ローカルファイルはフルパスで指定してください。' 'パス'
@@ -83,10 +86,22 @@ if result = 0 then
   end
 endif
 
+userarg = user
+strmatch userarg '\s'
+if result > 0 then
+  sprintf2 userarg '"%s"' user
+endif
+keyarg = keyfile
+if keyfile <> '' then
+  strmatch keyarg '\s'
+  if result > 0 then
+    sprintf2 keyarg '"%s"' keyfile
+  endif
+endif
 if keyfile = '' then
-  sprintf2 connectcmd '%s:%s /ssh /2 /auth=password /user=%s /ask4passwd' host port user
+  sprintf2 connectcmd '%s:%s /ssh /2 /auth=password /user=%s /ask4passwd' host port userarg
 else
-  sprintf2 connectcmd '%s:%s /ssh /2 /auth=publickey /user=%s /ask4passwd /keyfile=%s' host port user keyfile
+  sprintf2 connectcmd '%s:%s /ssh /2 /auth=publickey /user=%s /ask4passwd /keyfile=%s' host port userarg keyarg
 endif
 connect connectcmd
 if result <> 2 then
@@ -96,6 +111,16 @@ endif
 
 timeout = 15
 wait '$' '#' '>'
+
+; scprecv は転送完了を待たない。古いファイルが残っていると、転送前のサイズで完了と誤認する。
+filesearch localnorm
+if result = 1 then
+  filedelete localnorm
+  if result <> 0 then
+    messagebox '保存先の既存ファイルを削除できませんでした。ファイルを閉じてから、もう一度実行してください。' 'SCP'
+    end
+  endif
+endif
 
 scprecv remote localnorm
 
@@ -141,7 +166,7 @@ if result <> 1 then
   ps_exe = 'C:\Windows\System32\WindowsPowerShell\v1.0\powershell.exe'
 endif
 
-sprintf2 pscmd '"%s" -NoProfile -ExecutionPolicy Bypass -File "%s" -InputFile "%s"' ps_exe ps1 localnorm
+sprintf2 pscmd '"%s" -NoProfile -Sta -ExecutionPolicy Bypass -File "%s" -InputFile "%s"' ps_exe ps1 localnorm
 exec pscmd 'show' 1
 if result <> 0 then
   messagebox 'Excel変換に失敗しました。PowerShellのメッセージを確認してください。' '変換エラー'

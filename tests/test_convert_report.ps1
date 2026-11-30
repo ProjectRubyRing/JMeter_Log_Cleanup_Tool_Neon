@@ -44,6 +44,16 @@ if (-not (Test-Path -LiteralPath $converter)) {
 . $converter
 
 Assert-Equal (ConvertFrom-TsvEscaped 'a\tb\\c\n') ("a" + "`t" + "b\c" + "`n") 'TSVアンエスケープ'
+Assert-Equal (Format-ByteSize 0) '0 B' '0 バイト'
+Assert-Equal (Format-ByteSize 1023) '1023 B' '1023 バイト'
+Assert-Equal (Format-ByteSize 1024) '1.0 KB' '1024 バイト'
+Assert-Equal (Format-ByteSize 1536) '1.5 KB' '1536 バイト'
+Assert-Equal (Format-ByteSize 1048524) '1023.9 KB' '繰り上げ直前'
+Assert-Equal (Format-ByteSize 1048525) '1.0 MB' '1024.0 KB ちょうどは 1.0 MB へ繰り上げ'
+Assert-Equal (Format-ByteSizeJa 6) '6 バイト' 'バイト表記'
+Assert-Equal (Get-ReclaimPercentText -ReclaimBytes 6 -TotalBytes 30 -MissingCount 0) '20.0%' '見込の割合'
+Assert-Equal (Get-ReclaimPercentText -ReclaimBytes 6 -TotalBytes 30 -MissingCount 2) '一部不明' 'サイズ不明のときは割合を出さない'
+Assert-Equal (Get-ReclaimPercentText -ReclaimBytes 0 -TotalBytes 0 -MissingCount 0) '' '分母 0 は空'
 
 $fixture = @'
 ================================================================================
@@ -141,6 +151,37 @@ Assert-Equal (Get-HeaderInt $report.Headers 'スキャン警告件数') 2 'ス�
 Assert-Equal $report.CurrentLinks.Count 2 'currentリンク件数'
 Assert-True (-not $report.CurrentLinks[0].Warning) '正常なcurrentリンクは警告ではない'
 Assert-True ([bool]$report.CurrentLinks[1].Warning) '循環リンクは警告'
+
+$namedCycle = @'
+実行日時                : 2026-11-28 10:00:00 JST
+対象ベースディレクトリ  : /logs
+削除基準                : 2026-11-28 00:00:00 より前に更新されたファイル
+削除対象ファイル総数    : 0 件
+削除対象ディレクトリ総数: 0 件
+
+[検出された current シンボリックリンク (除外対象)]
+  /logs/front/logs/intra-web/mid/current -> /logs/front/logs/intra-web/mid/循環
+  /logs/front/logs/sf-api/mid/current -> (循環シンボリックリンク: リンク自体を除外)
+  /logs/front/logs/intra-api/mid/current -> /logs/missing (リンク先が存在しません: リンク自体を除外)
+
+[削除対象ファイル一覧 (フルパス) : 0 件]
+(なし)
+
+[削除対象ディレクトリ一覧 (フルパス) : 0 件]
+(なし)
+
+INVENTORY_TSV_BEGIN
+S	front	intra-web	/logs/front/logs/intra-web	1	40	1	1	1	0
+E	front	intra-web	D	/logs/front/logs/intra-web/mid/循環		10	40	2026-11-20 00:00:00	5
+E	front	intra-web	F	/logs/front/logs/intra-web/mid/循環/old.log		8	8	2026-11-20 00:00:00	6
+INVENTORY_TSV_END
+'@
+$namedCycleReport = ConvertFrom-CleanupReportText -Text $namedCycle
+Assert-True (-not [bool]$namedCycleReport.CurrentLinks[0].Warning) 'パスに循環という文字があっても警告ではない'
+Assert-True ([bool]$namedCycleReport.CurrentLinks[1].Warning) '括弧付きの循環記録は警告'
+Assert-True ([bool]$namedCycleReport.CurrentLinks[2].Warning) '存在しないリンク先は警告'
+Assert-Equal (Get-CurrentTargetPath $namedCycleReport.CurrentLinks[2]) '/logs/missing' '存在しないリンク先からパスだけ取る'
+Assert-Equal ([int64]$namedCycleReport.Analytics.ProtectedBytes) ([int64]40) '循環というディレクトリ名の保護先を数える'
 Assert-Equal (@($report.ServiceSummaries | Where-Object { -not $_.IsTotal }).Count) 2 'サービス集計行'
 Assert-True (@($report.ServiceSummaries | Where-Object { $_.Note -match 'ディレクトリなし' }).Count -eq 1) 'ディレクトリなし注記'
 Assert-Equal $report.DeleteFiles.Count 1 '削除対象ファイル'

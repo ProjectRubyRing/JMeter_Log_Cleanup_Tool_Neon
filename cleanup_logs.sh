@@ -297,6 +297,13 @@ validate_and_normalize_paths() {
   local out_dir_real
   out_dir_real="$(readlink -f -- "$OUTPUT_DIR")"
   OUTPUT_FILE_REAL_PATH="${out_dir_real%/}/${OUTPUT_FILE_NAME}"
+  # レポートの上書きはリダイレクトなので、削除保護とは別にスクリプト本体を避ける。
+  # ハードリンクと、スクリプトを指すシンボリックリンクも同じ実体として拒否する。
+  if [[ "$OUTPUT_FILE_REAL_PATH" == "$SCRIPT_REAL_PATH" ]] ||
+    { [[ -e "$OUTPUT_FILE" || -L "$OUTPUT_FILE" ]] && [[ "$OUTPUT_FILE" -ef "$SCRIPT_REAL_PATH" ]]; }; then
+    err "出力ファイルがスクリプト本体と同じファイルです。別の名前を -f または -o で指定してください: ${OUTPUT_FILE}"
+    exit 2
+  fi
   PROTECTED_EXACT["$SCRIPT_REAL_PATH"]=1
   PROTECTED_EXACT["$OUTPUT_FILE_REAL_PATH"]=1
 }
@@ -398,7 +405,12 @@ note_protection_scope() {
     return 0
   fi
   if [[ -n "$service_dir_real" ]] && path_is_within "$service_dir_real" "$target_real"; then
-    warn "current のリンク先がサービスディレクトリ全体を含むため、その配下の古いファイルは削除しません: ${link_path} -> ${target_real}"
+    if [[ "$target_real" == "$service_dir_real" ]]; then
+      warn "current のリンク先がサービスディレクトリ全体を含むため、その配下の古いファイルは削除しません: ${link_path} -> ${target_real}"
+    else
+      # サービスを含む親を守ると、兄弟サービスも削除されない。文言を分けて気づけるようにする。
+      warn "current のリンク先がサービスディレクトリより広い範囲を含むため、その範囲の古いファイルは削除しません: ${link_path} -> ${target_real}"
+    fi
     return 0
   fi
   if [[ -n "$mid_dir_real" && "$target_real" == "$mid_dir_real" ]]; then
@@ -669,12 +681,14 @@ capture_disk_usage() {
   local du_rc=0
 
   df_out="$(df -hP -- "$BASE_DIR" 2>&1)" || true
-  du_out="$(du -sh -- "$BASE_DIR" 2>/dev/null)" || du_rc=$?
+  # -D はコマンドライン引数のシンボリックリンクだけを辿る。
+  # 付けないと、ベース自体がリンクのとき使用量はリンク自身の 0 バイトになる。
+  du_out="$(du -sh -D -- "$BASE_DIR" 2>/dev/null)" || du_rc=$?
 
   printf '[%s]\n' "$label"
   printf '%s\n' "--- ファイルシステム容量 (df -hP) ---"
   printf '%s\n' "$df_out"
-  printf '%s\n' "--- 対象ディレクトリ使用量 (du -sh) ---"
+  printf '%s\n' "--- 対象ディレクトリ使用量 (du -sh -D) ---"
   if [[ -n "$du_out" ]]; then
     printf '%s\n' "$du_out"
     if (( du_rc != 0 )); then
