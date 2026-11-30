@@ -47,6 +47,10 @@ OUTPUT_DIR="$SCRIPT_DIR"
 OUTPUT_FILE_NAME="$DEFAULT_OUTPUT_FILE_NAME"
 OUTPUT_FILE=""
 OUTPUT_FILE_REAL_PATH=""
+# 同じベースディレクトリへの同時実行を防ぐロック
+LOCK_FILE=""
+LOCK_FD=""
+LOCK_DIR=""
 # 1 のとき削除確認と削除を行わず、同一テキストへの書き出しのみで終了する
 REPORT_ONLY=0
 INVENTORY_MAX_DEPTH=""
@@ -101,7 +105,9 @@ usage() {
                            (デフォルト: ${DEFAULT_OUTPUT_FILE_NAME})
                            ※ 同名ファイルが存在する場合は上書きします
       --max-depth N        構造一覧の深さを制限します (ベース自身は 0、省略時は無制限)
-                           ディレクトリサイズは深さに関係なく配下すべての合計です (du で集計)。
+                           ディレクトリサイズは深さに関係なく、配下のファイルと
+                           シンボリックリンクの見かけバイト数の合計です (find の %s。
+                           ディレクトリ自身のメタデータサイズは含めません)。
                            構造一覧の行とサービス別の件数は制限内のみの部分集計です。
                            削除対象の検索には影響しません。
   -n, --report-only        削除確認と削除は行いません。削除対象一覧、ディスク容量、
@@ -120,6 +126,12 @@ usage() {
   スキャン警告、削除の失敗、スキップがあった場合は、そのパスも同じテキストへ書き出します。
   current が mid の外を守る場合は [保護範囲の注意] を書きます。
   ベースディレクトリ、サービスディレクトリ、mid 全体を守る場合はスキャン警告にします。
+
+同時実行:
+  同じベースディレクトリに対する同時実行を防ぐため、ロックファイルを使います。
+  /var/lock に書き込めるときは /var/lock/cleanup_logs.<ハッシュ>.lock、
+  そうでなければ出力先の .cleanup_logs.<ハッシュ>.lock です。
+  flock が使えない場合は、同じパスに .dir を作って代用します。
 EOF
 }
 
@@ -884,7 +896,9 @@ inventory_assign_service() {
 
 # ------------------------------------------------------------------------------
 # ベースディレクトリ配下の構造と見かけサイズを収集する (シンボリックリンクは辿らない)
-# -depth で子から親へ一度だけサイズを集計する。
+# ディレクトリサイズは、配下のファイルとシンボリックリンクの見かけバイト数 (%s) の合計。
+# ディレクトリ自身のメタデータサイズは合計に含めない。深さ制限時も同じ定義で、
+# 構造一覧とは別に全深度を走査して集計する (coreutils の du の版差に依存しない)。
 # ------------------------------------------------------------------------------
 collect_size_inventory() {
   INV_SERVICE_ROWS=()
@@ -925,45 +939,55 @@ collect_size_inventory() {
   local record fragment find_pid find_rc find_fd read_rc
   local count=0 start_seconds=$SECONDS last_progress=$SECONDS
 
-  # 深さ制限時は find が深い所を訪れないため、ディレクトリ容量を du で別に集計する。
-  # 深さ 3 はサービスディレクトリ (BASE/tier/logs/service) まで届く最小値。
-  declare -A DU_SIZE=()
-  if [[ -n "$INVENTORY_MAX_DEPTH" ]]; then
-    local du_depth="$INVENTORY_MAX_DEPTH" du_fd du_pid du_rc=0 du_count=0
-    local du_record='' du_size du_path
-    (( du_depth >= 3 )) || du_depth=3
-    printf '[進捗] 深さ制限中のため、ディレクトリ容量を du で集計します。\n' >&2
-    exec {du_fd}< <(LC_ALL=C du -b -l -D -0 -d "$du_depth" -- "$BASE_DIR")
-    du_pid=$!
+  # 深さ制限の有無に関わらず、ファイルとシンボリックリンクの見かけサイズを全深度で集計する。
+  printf '[進捗] ファイルとシンボリックリンクのサイズを集計します。\n' >&2
+  local size_fd size_pid size_rc=0 size_count=0
+  local fsize fpath_size parent
+  record=''
+  exec {size_fd}< <(LC_ALL=C find -H "$BASE_DIR" \( -type f -o -type l \) -printf "%s${rs}%p\0")
+  size_pid=$!
+  while :; do
+    fragment=''
+    read_rc=0
+    IFS= read -r -d '' -t 1 -u "$size_fd" fragment || read_rc=$?
+    record+="$fragment"
+    if (( SECONDS - last_progress >= 5 )); then
+      printf '[進捗] ファイルとシンボリックリンクのサイズを集計中: %d 件 (経過 %d 秒)\n' "$size_count" "$(( SECONDS - start_seconds ))" >&2
+      last_progress=$SECONDS
+    fi
+    if (( read_rc > 128 )); then
+      continue
+    elif (( read_rc != 0 )); then
+      break
+    fi
+    fsize="${record%%"$rs"*}"
+    fpath_size="${record#*"$rs"}"
+    record=''
+    if [[ ! "$fsize" =~ ^[0-9]+$ || -z "$fpath_size" ]]; then
+      warn "サイズ値が不正なため集計からスキップしました: ${fpath_size:-"(空)"}"
+      continue
+    fi
+    parent="$fpath_size"
     while :; do
-      fragment=''
-      read_rc=0
-      IFS= read -r -d '' -t 1 -u "$du_fd" fragment || read_rc=$?
-      du_record+="$fragment"
-      if (( SECONDS - last_progress >= 5 )); then
-        printf '[進捗] ディレクトリ容量を集計中: %d 件 (経過 %d 秒)\n' "$du_count" "$(( SECONDS - start_seconds ))" >&2
-        last_progress=$SECONDS
-      fi
-      if (( read_rc > 128 )); then
-        continue
-      elif (( read_rc != 0 )); then
+      if [[ "$parent" == "$base_prefix" ]]; then
+        AGG_SIZE["$parent"]=$(( ${AGG_SIZE["$parent"]:-0} + fsize ))
         break
       fi
-      du_size="${du_record%%$'\t'*}"
-      du_path="${du_record#*$'\t'}"
-      du_record=''
-      if [[ "$du_size" =~ ^[0-9]+$ && -n "$du_path" ]]; then
-        DU_SIZE["$du_path"]="$du_size"
-        du_count=$(( du_count + 1 ))
+      if [[ "$parent" != "$base_prefix"/* ]]; then
+        break
       fi
+      AGG_SIZE["$parent"]=$(( ${AGG_SIZE["$parent"]:-0} + fsize ))
+      parent="${parent%/*}"
+      [[ -n "$parent" ]] || parent="/"
     done
-    exec {du_fd}<&-
-    wait "$du_pid" || du_rc=$?
-    if (( du_rc != 0 )); then
-      warn "ディレクトリ容量の集計中にエラーが発生しました (exit=${du_rc}): ${BASE_DIR}"
-    fi
-    last_progress=$SECONDS
+    size_count=$(( size_count + 1 ))
+  done
+  exec {size_fd}<&-
+  wait "$size_pid" || size_rc=$?
+  if (( size_rc != 0 )); then
+    warn "ファイルとシンボリックリンクのサイズ集計中にエラーが発生しました (exit=${size_rc}): ${BASE_DIR}"
   fi
+  last_progress=$SECONDS
 
   local -a find_cmd=(find -H "$BASE_DIR")
   if [[ -n "$INVENTORY_MAX_DEPTH" ]]; then
@@ -1017,17 +1041,11 @@ collect_size_inventory() {
     inventory_set_depth "$fpath"
     inventory_assign_service "$fpath"
 
-    local aggregate parent parent_agg escaped_path escaped_link escaped_mtime row
-    aggregate=$(( size_raw + ${AGG_SIZE["$fpath"]:-0} ))
-    if [[ "$kind" == 'D' && -n "${DU_SIZE["$fpath"]+set}" ]]; then
-      aggregate="${DU_SIZE["$fpath"]}"
-    fi
-    AGG_SIZE["$fpath"]="$aggregate"
-    if (( INV_DEPTH > 0 )); then
-      parent="${fpath%/*}"
-      [[ -n "$parent" ]] || parent="/"
-      parent_agg="${AGG_SIZE["$parent"]:-0}"
-      AGG_SIZE["$parent"]=$(( parent_agg + aggregate ))
+    local aggregate escaped_path escaped_link escaped_mtime row
+    if [[ "$kind" == 'D' ]]; then
+      aggregate="${AGG_SIZE["$fpath"]:-0}"
+    else
+      aggregate="$size_raw"
     fi
     inventory_escape "$fpath"; escaped_path="$INV_ESCAPED"
     inventory_escape "$link_target"; escaped_link="$INV_ESCAPED"
@@ -1068,11 +1086,7 @@ collect_size_inventory() {
       links="${SVC_LINKS["$key"]}"
       others="${SVC_OTHER["$key"]}"
       if [[ "$exists_flag" == 1 ]]; then
-        if [[ -n "${DU_SIZE["$prefix"]+set}" ]]; then
-          bytes="${DU_SIZE["$prefix"]}"
-        else
-          bytes="${AGG_SIZE["$prefix"]:-0}"
-        fi
+        bytes="${AGG_SIZE["$prefix"]:-0}"
         status_text='存在'
       else
         bytes=0
@@ -1222,13 +1236,13 @@ write_initial_report_file() {
     printf '%s\n' "[ディレクトリ構造・ファイルサイズ・ディレクトリサイズ]"
     printf '%s\n' "================================================================================"
     printf '%s\n' "取得時点            : 削除実行前"
-    printf '%s\n' "サイズの定義        : 見かけのバイト数 (シンボリックリンクの先は辿らない)"
+    printf '%s\n' "サイズの定義        : ファイルとシンボリックリンクの見かけバイト数 (リンク先は辿らない。ディレクトリ自身のメタデータサイズは合計に含めない)"
     if [[ -n "$INVENTORY_MAX_DEPTH" ]]; then
       printf '構造一覧の最大深さ  : %s (ベースディレクトリ自身は 0)\n' "$INVENTORY_MAX_DEPTH"
-      printf '%s\n' "注意                : 構造一覧の行とECSサービス別の件数は指定深さまでの部分集計です。ディレクトリサイズは du による配下すべての合計です。削除対象の検索は深さ制限なしです。"
+      printf '%s\n' "注意                : 構造一覧の行とECSサービス別の件数は指定深さまでの部分集計です。ディレクトリサイズは、深さに関係なく配下のファイルとシンボリックリンクの見かけサイズの合計です。削除対象の検索は深さ制限なしです。"
     else
       printf '%s\n' "構造一覧の最大深さ  : 無制限"
-      printf '%s\n' "ディレクトリサイズ  : ディレクトリ自身と配下すべての見かけサイズの合計"
+      printf '%s\n' "ディレクトリサイズ  : 配下のファイルとシンボリックリンクの見かけサイズの合計 (ディレクトリ自身のメタデータサイズは含めない)"
     fi
     printf '\n'
     printf '%s\n' "[ECSサービス別 ディレクトリサイズ]"
@@ -1337,7 +1351,7 @@ execute_deletion() {
         skipped_files=$(( skipped_files + 1 ))
         continue
       fi
-      if rm -- "$f"; then
+      if rm -f -- "$f"; then
         deleted_files=$(( deleted_files + 1 ))
       else
         err "ファイルの削除に失敗しました: ${f}"
@@ -1431,11 +1445,84 @@ finish_report_only() {
 }
 
 # ------------------------------------------------------------------------------
+# 同じベースディレクトリへの同時実行ロック
+# 優先: /var/lock (書き込み可能なとき)。次点: 出力先ディレクトリ。
+# flock があれば flock -n。無ければ mkdir によるロック (古い PID なら回収する)。
+# ------------------------------------------------------------------------------
+release_run_lock() {
+  if [[ -n "${LOCK_FD:-}" ]]; then
+    exec {LOCK_FD}>&- || true
+    LOCK_FD=""
+  fi
+  if [[ -n "${LOCK_DIR:-}" && -d "$LOCK_DIR" ]]; then
+    rm -f -- "${LOCK_DIR}/pid"
+    rmdir -- "$LOCK_DIR" 2>/dev/null || true
+    LOCK_DIR=""
+  fi
+}
+
+base_dir_lock_hash() {
+  local hash=""
+  hash="$(printf '%s' "$BASE_DIR_REAL" | sha256sum 2>/dev/null | awk '{print $1}')"
+  if [[ "$hash" =~ ^[0-9a-f]{64}$ ]]; then
+    printf '%s' "$hash"
+    return 0
+  fi
+  printf '%s' "$BASE_DIR_REAL" | cksum | awk '{printf "cksum-%s-%s", $1, $2}'
+}
+
+acquire_run_lock() {
+  local hash candidate
+  hash="$(base_dir_lock_hash)"
+  if [[ -d /var/lock && -w /var/lock ]]; then
+    candidate="/var/lock/cleanup_logs.${hash}.lock"
+  else
+    candidate="${OUTPUT_DIR%/}/.cleanup_logs.${hash}.lock"
+  fi
+  LOCK_FILE="$candidate"
+
+  if command -v flock >/dev/null 2>&1; then
+    if ! : >> "$LOCK_FILE"; then
+      err "ロックファイルを作成できません: ${LOCK_FILE}"
+      exit 1
+    fi
+    exec {LOCK_FD}>"$LOCK_FILE"
+    if ! flock -n "$LOCK_FD"; then
+      err "同じベースディレクトリに対する別の実行が進行中です。終了を待つか、ロックファイルを確認してください: ${LOCK_FILE}"
+      exec {LOCK_FD}>&- || true
+      LOCK_FD=""
+      exit 1
+    fi
+    return 0
+  fi
+
+  LOCK_DIR="${LOCK_FILE}.dir"
+  if mkdir -- "$LOCK_DIR" 2>/dev/null; then
+    printf '%s\n' "$$" > "${LOCK_DIR}/pid"
+    return 0
+  fi
+  local oldpid=""
+  oldpid="$(cat "${LOCK_DIR}/pid" 2>/dev/null || true)"
+  if [[ "$oldpid" =~ ^[0-9]+$ ]] && ! kill -0 "$oldpid" 2>/dev/null; then
+    rm -f -- "${LOCK_DIR}/pid"
+    rmdir -- "$LOCK_DIR" 2>/dev/null || true
+    if mkdir -- "$LOCK_DIR" 2>/dev/null; then
+      printf '%s\n' "$$" > "${LOCK_DIR}/pid"
+      return 0
+    fi
+  fi
+  err "同じベースディレクトリに対する別の実行が進行中です。終了を待つか、ロックディレクトリを確認してください: ${LOCK_DIR}"
+  exit 1
+}
+
+# ------------------------------------------------------------------------------
 # メイン処理
 # ------------------------------------------------------------------------------
 main() {
   parse_args "$@"
   validate_and_normalize_paths
+  trap 'release_run_lock' EXIT
+  acquire_run_lock
 
   # 実行開始時点の日付を固定 (日跨ぎによる基準ズレ防止)
   TODAY_STR="$(date +%Y-%m-%d)"
