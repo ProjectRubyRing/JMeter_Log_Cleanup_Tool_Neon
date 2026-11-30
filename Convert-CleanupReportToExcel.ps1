@@ -574,8 +574,13 @@ function Add-CleanupWarnings {
     $Report.Warnings = @($list)
 }
 
+function Write-ConvertProgress {
+    param([string]$Message)
+    Write-Host ('[{0}] {1}' -f (Get-Date -Format 'HH:mm:ss'), $Message)
+}
+
 function ConvertFrom-CleanupReportText {
-    param([string]$Text)
+    param([string]$Text, [switch]$ShowProgress)
     Set-StrictMode -Version 2.0
     $normalized = $Text -replace "`r`n", "`n" -replace "`r", "`n"
     $lines = $normalized -split "`n", -1
@@ -583,7 +588,18 @@ function ConvertFrom-CleanupReportText {
     $section = 'preamble'
     $inInventory = $false
     $lastLabel = ''
+    $lineTotal = $lines.Count
+    $lineNo = 0
+    $nextReport = 5000
+    if ($ShowProgress) {
+        Write-ConvertProgress ('レポートを解析しています... (全 {0} 行)' -f $lineTotal)
+    }
     foreach ($line in $lines) {
+        $lineNo++
+        if ($ShowProgress -and $lineNo -ge $nextReport) {
+            Write-ConvertProgress ('  解析中: {0} / {1} 行 ({2}%)' -f $lineNo, $lineTotal, [int](100 * $lineNo / $lineTotal))
+            $nextReport += 5000
+        }
         if ($line -eq 'INVENTORY_TSV_BEGIN') {
             $inInventory = $true
             continue
@@ -617,6 +633,7 @@ function ConvertFrom-CleanupReportText {
             default { }
         }
     }
+    if ($ShowProgress) { Write-ConvertProgress '解析完了。集計・分析を行っています...' }
     Add-CleanupWarnings -Report $report
     $report.Analytics = Get-CleanupAnalytics -Report $report
     $warningList = New-Object System.Collections.Generic.List[string]
@@ -3177,8 +3194,10 @@ function Export-CleanupReportToExcel {
         New-Item -ItemType Directory -Path $outputDirectory -Force | Out-Null
     }
 
+    Write-ConvertProgress "入力ファイルを読み込んでいます: $inputFull"
     $text = Read-Utf8TextFile -Path $inputFull
-    $report = ConvertFrom-CleanupReportText -Text $text
+    $report = ConvertFrom-CleanupReportText -Text $text -ShowProgress
+    Write-ConvertProgress ('レポート解析が完了しました。(構造 {0} 行 / 削除ファイル {1} 件 / 削除ディレクトリ {2} 件)' -f $report.InventoryEntries.Count, $report.DeleteFiles.Count, $report.DeleteDirs.Count)
     $excelMaxRows = 1048000
     if ($report.InventoryEntries.Count -gt $excelMaxRows -or $report.DeleteFiles.Count -gt $excelMaxRows -or $report.DeleteDirs.Count -gt $excelMaxRows) {
         throw "Excel の行数上限を超えています。構造 $($report.InventoryEntries.Count) 行、削除ファイル $($report.DeleteFiles.Count) 行、削除ディレクトリ $($report.DeleteDirs.Count) 行です。"
@@ -3192,6 +3211,7 @@ function Export-CleanupReportToExcel {
     $previousAlerts = $true
     $previousScreen = $true
     try {
+        Write-ConvertProgress 'Excel を起動しています...'
         $excel = New-Object -ComObject Excel.Application
         Start-Sleep -Milliseconds 300
         $after = Get-ExcelProcessIds
@@ -3212,19 +3232,29 @@ function Export-CleanupReportToExcel {
         }
 
         $names = @('概要', '分析', 'ECSサービス', 'ディレクトリ構造', 'ディスク容量', '削除対象ファイル', '削除対象ディレクトリ', 'currentリンク', '削除結果')
+        Write-ConvertProgress 'ブックを作成しています...'
         $workbook = New-ReportWorkbook -Excel $excel -Names $names
+        Write-ConvertProgress 'シート作成 (1/9): 概要'
         Write-OverviewSheet -Excel $excel -Sheet $workbook.Worksheets.Item('概要') -Report $report
+        Write-ConvertProgress 'シート作成 (2/9): 分析'
         Write-AnalysisSheet -Excel $excel -Sheet $workbook.Worksheets.Item('分析') -Report $report
+        Write-ConvertProgress 'シート作成 (3/9): ECSサービス'
         Write-ServiceSheet -Excel $excel -Sheet $workbook.Worksheets.Item('ECSサービス') -Report $report
+        Write-ConvertProgress 'シート作成 (4/9): ディレクトリ構造'
         Write-TreeSheet -Excel $excel -Sheet $workbook.Worksheets.Item('ディレクトリ構造') -Report $report
+        Write-ConvertProgress 'シート作成 (5/9): ディスク容量'
         Write-DiskSheet -Excel $excel -Sheet $workbook.Worksheets.Item('ディスク容量') -Report $report
+        Write-ConvertProgress 'シート作成 (6/9): 削除対象ファイル'
         Write-TargetSheet -Excel $excel -Sheet $workbook.Worksheets.Item('削除対象ファイル') -Report $report `
             -Paths $report.DeleteFiles -DirectorySize $false -EmptyText '削除対象ファイルはありません。' `
             -TabColor $script:ColorAccent -PrintTitle '削除対象ファイル'
+        Write-ConvertProgress 'シート作成 (7/9): 削除対象ディレクトリ'
         Write-TargetSheet -Excel $excel -Sheet $workbook.Worksheets.Item('削除対象ディレクトリ') -Report $report `
             -Paths $report.DeleteDirs -DirectorySize $true -EmptyText '削除対象ディレクトリはありません。' `
             -TabColor $script:ColorTabMuted -PrintTitle '削除対象ディレクトリ'
+        Write-ConvertProgress 'シート作成 (8/9): currentリンク'
         Write-LinkSheet -Excel $excel -Sheet $workbook.Worksheets.Item('currentリンク') -Report $report
+        Write-ConvertProgress 'シート作成 (9/9): 削除結果'
         Write-ResultSheet -Excel $excel -Sheet $workbook.Worksheets.Item('削除結果') -Report $report
         try {
             $workbook.BuiltinDocumentProperties.Item('Title').Value = 'ログクリーンアップ レポート'
@@ -3233,6 +3263,7 @@ function Export-CleanupReportToExcel {
         catch {
         }
         $workbook.Worksheets.Item('概要').Activate() | Out-Null
+        Write-ConvertProgress "ファイルを保存しています: $outputFull"
         if (Test-Path -LiteralPath $outputFull) {
             Remove-Item -LiteralPath $outputFull -Force
         }
@@ -3299,6 +3330,7 @@ if ($MyInvocation.InvocationName -ne '.') {
     try {
         if ([string]::IsNullOrWhiteSpace($InputFile)) {
             if ($PickFile) {
+                Write-Host 'レポートのテキストファイルを選択してください (ダイアログが背面に隠れている場合があります)...'
                 $InputFile = Read-CleanupReportInputFile
                 if ([string]::IsNullOrWhiteSpace($InputFile)) {
                     Write-Host 'ファイル選択をキャンセルしました。'
@@ -3320,6 +3352,7 @@ if ($MyInvocation.InvocationName -ne '.') {
             exit 0
         }
         $written = Export-CleanupReportToExcel -InputFile $InputFile -OutputFile $OutputFile
+        Write-ConvertProgress '完了しました。'
         Write-Output $written
         exit 0
     }
