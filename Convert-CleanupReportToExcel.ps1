@@ -22,14 +22,43 @@
   Excel を起動せず、読み取り結果の件数だけを表示します。
 
 .PARAMETER PickFile
-  入力ファイルが省略されたとき、ファイル選択ダイアログを開きます。
-  Convert-CleanupReportToExcel.bat のダブルクリックで使います。
+  互換オプション。設定・進捗ダイアログを開きます。
+
+.PARAMETER ShowDialog
+  設定・進捗ダイアログを開きます。Convert-CleanupReportToExcel.bat の起動で使います。
+
+.PARAMETER TreeMaxDepth
+  ディレクトリ構造シートに出力する最大深さ (0 以上の整数)。-1 または省略時は無制限です。
+
+.PARAMETER TreeDirsOnly
+  ディレクトリ構造シートにディレクトリのみを出力します（ファイル・リンク行を除外）。
+
+.PARAMETER SkipTreeSheet
+  ディレクトリ構造シートの出力をスキップします。
+
+.PARAMETER SkipDeleteTargetSheets
+  削除対象ファイル・削除対象ディレクトリシートの出力をスキップします。
+
+.PARAMETER SkipAnalytics
+  詳細分析の集計をスキップします（分析シートも除外されます）。
+
+.PARAMETER SkipPageSetup
+  Excel の印刷設定（ページ設定）をスキップして処理を高速化します。
+
+.PARAMETER SkipConditionalFormatting
+  データテーブルの条件付き書式とオートフィルタをスキップして処理を高速化します。
+
+.PARAMETER SkipSheets
+  出力をスキップするシート名またはキーの配列（例: 'ディレクトリ構造', '分析'）。
 
 .EXAMPLE
   .\Convert-CleanupReportToExcel.bat
 
 .EXAMPLE
-  powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\Convert-CleanupReportToExcel.ps1 -InputFile .\delete_target_list.txt
+  powershell.exe -NoProfile -Sta -ExecutionPolicy Bypass -File .\Convert-CleanupReportToExcel.ps1 -ShowDialog
+
+.EXAMPLE
+  powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\Convert-CleanupReportToExcel.ps1 -InputFile .\delete_target_list.txt -TreeMaxDepth 4 -SkipPageSetup
 #>
 [CmdletBinding()]
 param(
@@ -43,10 +72,38 @@ param(
     [switch]$ParseOnly,
 
     [Parameter(Mandatory = $false)]
-    [switch]$PickFile
+    [switch]$PickFile,
+
+    [Parameter(Mandatory = $false)]
+    [switch]$ShowDialog,
+
+    [Parameter(Mandatory = $false)]
+    [int]$TreeMaxDepth = -1,
+
+    [Parameter(Mandatory = $false)]
+    [switch]$TreeDirsOnly,
+
+    [Parameter(Mandatory = $false)]
+    [switch]$SkipTreeSheet,
+
+    [Parameter(Mandatory = $false)]
+    [switch]$SkipDeleteTargetSheets,
+
+    [Parameter(Mandatory = $false)]
+    [switch]$SkipAnalytics,
+
+    [Parameter(Mandatory = $false)]
+    [switch]$SkipPageSetup,
+
+    [Parameter(Mandatory = $false)]
+    [switch]$SkipConditionalFormatting,
+
+    [Parameter(Mandatory = $false)]
+    [string[]]$SkipSheets = @()
 )
 
 $script:ConverterRoot = $PSScriptRoot
+$script:ConverterScriptPath = $PSCommandPath
 
 function Get-OleColor {
     param(
@@ -609,13 +666,582 @@ function Add-CleanupWarnings {
     $Report.Warnings = @($list)
 }
 
+function Get-ExportSheetCatalog {
+    return @(
+        [pscustomobject]@{ Key = 'Overview'; Name = '概要'; Description = '実行情報・集計・注意・所見' }
+        [pscustomobject]@{ Key = 'Analysis'; Name = '分析'; Description = '整合・品質・保持内訳・経過日数・上位20件' }
+        [pscustomobject]@{ Key = 'Services'; Name = 'ECSサービス'; Description = 'サービス別サイズ・件数・削除見込' }
+        [pscustomobject]@{ Key = 'Tree'; Name = 'ディレクトリ構造'; Description = '全ファイル・ディレクトリの階層一覧' }
+        [pscustomobject]@{ Key = 'Disk'; Name = 'ディスク容量'; Description = '削除前後の df / du 出力' }
+        [pscustomobject]@{ Key = 'DeleteFiles'; Name = '削除対象ファイル'; Description = '削除対象ファイルの一覧とサイズ' }
+        [pscustomobject]@{ Key = 'DeleteDirs'; Name = '削除対象ディレクトリ'; Description = '削除対象ディレクトリの一覧とサイズ' }
+        [pscustomobject]@{ Key = 'CurrentLinks'; Name = 'currentリンク'; Description = '検出された current シンボリックリンク' }
+        [pscustomobject]@{ Key = 'Result'; Name = '削除結果'; Description = '削除結果および失敗・スキップ詳細' }
+    )
+}
+
+function New-ExportOptions {
+    param(
+        [int]$TreeMaxDepth = -1,
+        [bool]$TreeDirsOnly = $false,
+        [bool]$SkipTreeSheet = $false,
+        [bool]$SkipDeleteTargetSheets = $false,
+        [bool]$SkipAnalytics = $false,
+        [bool]$SkipPageSetup = $false,
+        [bool]$SkipConditionalFormatting = $false,
+        [string[]]$SkipSheets = @(),
+        [hashtable]$IncludeSheets = $null
+    )
+    if ($TreeMaxDepth -lt -1) {
+        throw "最大深さは 0 以上の整数（または無制限の -1）を指定してください: $TreeMaxDepth"
+    }
+    $catalog = Get-ExportSheetCatalog
+    $map = [ordered]@{}
+    $nameToKey = @{}
+    foreach ($item in $catalog) {
+        $map[$item.Key] = $true
+        $nameToKey[$item.Key.ToLowerInvariant()] = $item.Key
+        $nameToKey[$item.Name] = $item.Key
+    }
+    if ($null -ne $IncludeSheets) {
+        foreach ($key in @($IncludeSheets.Keys)) {
+            $lookup = [string]$key
+            if ($map.Contains($lookup)) {
+                $map[$lookup] = [bool]$IncludeSheets[$key]
+            }
+            elseif ($nameToKey.ContainsKey($lookup)) {
+                $map[$nameToKey[$lookup]] = [bool]$IncludeSheets[$key]
+            }
+            elseif ($nameToKey.ContainsKey($lookup.ToLowerInvariant())) {
+                $map[$nameToKey[$lookup.ToLowerInvariant()]] = [bool]$IncludeSheets[$key]
+            }
+        }
+    }
+    if ($SkipTreeSheet) {
+        $map['Tree'] = $false
+    }
+    if ($SkipDeleteTargetSheets) {
+        $map['DeleteFiles'] = $false
+        $map['DeleteDirs'] = $false
+    }
+    foreach ($skipItem in @($SkipSheets)) {
+        if ([string]::IsNullOrWhiteSpace([string]$skipItem)) {
+            continue
+        }
+        $trimmed = ([string]$skipItem).Trim()
+        if ($nameToKey.ContainsKey($trimmed)) {
+            $map[$nameToKey[$trimmed]] = $false
+        }
+        elseif ($nameToKey.ContainsKey($trimmed.ToLowerInvariant())) {
+            $map[$nameToKey[$trimmed.ToLowerInvariant()]] = $false
+        }
+        else {
+            throw "不明なシート指定です: $trimmed"
+        }
+    }
+    if ($SkipAnalytics) {
+        $map['Analysis'] = $false
+    }
+    return [pscustomobject]@{
+        TreeMaxDepth              = $TreeMaxDepth
+        TreeDirsOnly              = $TreeDirsOnly
+        IncludeSheets             = $map
+        SkipAnalytics             = $SkipAnalytics
+        SkipPageSetup             = $SkipPageSetup
+        SkipConditionalFormatting = $SkipConditionalFormatting
+    }
+}
+
+function Test-HasCustomExportOptions {
+    param($Options)
+    if ($null -eq $Options) {
+        return $false
+    }
+    if ([int]$Options.TreeMaxDepth -ge 0) { return $true }
+    if ([bool]$Options.TreeDirsOnly) { return $true }
+    if ([bool]$Options.SkipAnalytics) { return $true }
+    if ([bool]$Options.SkipPageSetup) { return $true }
+    if ([bool]$Options.SkipConditionalFormatting) { return $true }
+    foreach ($item in (Get-ExportSheetCatalog)) {
+        if (-not [bool]$Options.IncludeSheets[$item.Key]) {
+            return $true
+        }
+    }
+    return $false
+}
+
+function Get-ExportOptionsSummaryLines {
+    param($Options)
+    $lines = New-Object System.Collections.Generic.List[string]
+    if ($null -eq $Options) {
+        return @()
+    }
+    $skippedSheets = New-Object System.Collections.Generic.List[string]
+    foreach ($item in (Get-ExportSheetCatalog)) {
+        if (-not [bool]$Options.IncludeSheets[$item.Key]) {
+            [void]$skippedSheets.Add($item.Name)
+        }
+    }
+    if ([bool]$Options.IncludeSheets['Tree']) {
+        $treeNotes = New-Object System.Collections.Generic.List[string]
+        if ([int]$Options.TreeMaxDepth -ge 0) {
+            [void]$treeNotes.Add("最大深さ $([int]$Options.TreeMaxDepth) まで")
+        }
+        if ([bool]$Options.TreeDirsOnly) {
+            [void]$treeNotes.Add('ディレクトリのみ（ファイル行を除外）')
+        }
+        if ($treeNotes.Count -gt 0) {
+            [void]$lines.Add('ディレクトリ構造シートの抽出条件: ' + ($treeNotes -join ' / ') + '（分析・集計の数値は元レポート全体から計算しています）。')
+        }
+    }
+    if ($skippedSheets.Count -gt 0) {
+        [void]$lines.Add('出力をスキップしたシート: ' + ($skippedSheets -join '、'))
+    }
+    $skippedSteps = New-Object System.Collections.Generic.List[string]
+    if ([bool]$Options.SkipAnalytics) {
+        [void]$skippedSteps.Add('詳細分析の集計')
+    }
+    if ([bool]$Options.SkipPageSetup) {
+        [void]$skippedSteps.Add('印刷設定（ページ設定）')
+    }
+    if ([bool]$Options.SkipConditionalFormatting) {
+        [void]$skippedSteps.Add('条件付き書式・オートフィルタ')
+    }
+    if ($skippedSteps.Count -gt 0) {
+        [void]$lines.Add('スキップした工程: ' + ($skippedSteps -join '、'))
+    }
+    return @($lines)
+}
+
+function Test-CancelRequested {
+    param($ProgressState)
+    if ($null -eq $ProgressState) {
+        return $false
+    }
+    if ($ProgressState -is [hashtable] -and $ProgressState.ContainsKey('CancelRequested')) {
+        return [bool]$ProgressState['CancelRequested']
+    }
+    return $false
+}
+
+function Assert-NotCancelled {
+    param($ProgressState)
+    if (Test-CancelRequested -ProgressState $ProgressState) {
+        throw (New-Object System.OperationCanceledException 'ユーザーにより処理が中止されました。')
+    }
+}
+
 function Write-ConvertProgress {
-    param([string]$Message)
-    Write-Host ('[{0}] {1}' -f (Get-Date -Format 'HH:mm:ss'), $Message)
+    param(
+        [string]$Message,
+        [int]$Percent = -1,
+        $ProgressState = $null
+    )
+    $stamp = Get-Date -Format 'HH:mm:ss'
+    $formatted = ''
+    if ($Percent -ge 0) {
+        $clamped = [Math]::Min(100, [Math]::Max(0, $Percent))
+        $formatted = '[{0}] [{1,3}%] {2}' -f $stamp, $clamped, $Message
+    }
+    else {
+        $formatted = '[{0}] {1}' -f $stamp, $Message
+    }
+    if ($null -ne $ProgressState -and $ProgressState -is [hashtable]) {
+        $ProgressState['Status'] = $Message
+        if ($Percent -ge 0) {
+            $ProgressState['Percent'] = [Math]::Min(100, [Math]::Max(0, $Percent))
+        }
+        if ($ProgressState.ContainsKey('Logs') -and $null -ne $ProgressState['Logs']) {
+            $ProgressState['Logs'].Enqueue($formatted)
+        }
+    }
+    else {
+        Write-Host $formatted
+    }
+}
+
+function Format-DurationJa {
+    param(
+        [double]$Seconds,
+        [switch]$AllowSubSecond
+    )
+    if ($Seconds -lt 0) {
+        $Seconds = 0
+    }
+    if ($AllowSubSecond -and $Seconds -lt 1.0) {
+        return '1 秒未満'
+    }
+    $rounded = [int][Math]::Max(1, [Math]::Round($Seconds))
+    if ($rounded -lt 60) {
+        return ('約 {0} 秒' -f $rounded)
+    }
+    $hours = [int][Math]::Floor($rounded / 3600)
+    $minutes = [int][Math]::Floor(($rounded % 3600) / 60)
+    $secs = [int]($rounded % 60)
+    if ($hours -gt 0) {
+        if ($minutes -gt 0) {
+            return ('約 {0} 時間 {1} 分' -f $hours, $minutes)
+        }
+        return ('約 {0} 時間' -f $hours)
+    }
+    if ($secs -gt 0) {
+        return ('約 {0} 分 {1} 秒' -f $minutes, $secs)
+    }
+    return ('約 {0} 分' -f $minutes)
+}
+
+function Get-CleanupReportPreview {
+    param(
+        [string]$Path,
+        $ProgressState = $null
+    )
+    Set-StrictMode -Version 2.0
+    if ([string]::IsNullOrWhiteSpace($Path)) {
+        throw '入力ファイルを指定してください。'
+    }
+    if (-not (Test-Path -LiteralPath $Path -PathType Leaf)) {
+        throw "入力ファイルが見つかりません: $Path"
+    }
+    $fullPath = [System.IO.Path]::GetFullPath($Path)
+    $fileInfo = New-Object System.IO.FileInfo $fullPath
+    $depthAll = @{}
+    $depthDirs = @{}
+    $totalLines = 0
+    $inventoryEntryCount = 0
+    $inventoryDirCount = 0
+    $serviceCount = 0
+    $summaryServiceCount = 0
+    $deleteFileCount = 0
+    $deleteDirCount = 0
+    $currentLinkCount = 0
+    $diskLineCount = 0
+    $maxObservedDepth = -1
+    $reportMaxDepth = $null
+    $executedAt = ''
+    $baseDir = ''
+    $executionMode = ''
+    $section = 'preamble'
+    $inInventory = $false
+
+    $utf8 = New-Object System.Text.UTF8Encoding $false
+    $reader = New-Object System.IO.StreamReader ($fullPath, $utf8, $true)
+    try {
+        while ($null -ne ($line = $reader.ReadLine())) {
+            $totalLines++
+            if (($totalLines % 5000) -eq 0) {
+                Assert-NotCancelled -ProgressState $ProgressState
+            }
+            if ($line -eq 'INVENTORY_TSV_BEGIN') {
+                $inInventory = $true
+                continue
+            }
+            if ($line -eq 'INVENTORY_TSV_END') {
+                $inInventory = $false
+                continue
+            }
+            if ($inInventory) {
+                if ($line.Length -lt 2 -or $line[0] -eq '#') {
+                    continue
+                }
+                if ($line.StartsWith("E`t")) {
+                    $parts = $line.Split([char]9)
+                    if ($parts.Length -ge 10) {
+                        $depthVal = 0
+                        if ([int]::TryParse($parts[9], [ref]$depthVal)) {
+                            $inventoryEntryCount++
+                            if ($depthVal -gt $maxObservedDepth) {
+                                $maxObservedDepth = $depthVal
+                            }
+                            if ($depthAll.ContainsKey($depthVal)) {
+                                $depthAll[$depthVal] = [int]$depthAll[$depthVal] + 1
+                            }
+                            else {
+                                $depthAll[$depthVal] = 1
+                            }
+                            if ($parts[3] -eq 'D') {
+                                $inventoryDirCount++
+                                if ($depthDirs.ContainsKey($depthVal)) {
+                                    $depthDirs[$depthVal] = [int]$depthDirs[$depthVal] + 1
+                                }
+                                else {
+                                    $depthDirs[$depthVal] = 1
+                                }
+                            }
+                        }
+                    }
+                }
+                elseif ($line.StartsWith("S`t")) {
+                    $serviceCount++
+                }
+                elseif ($line.StartsWith("H`tmax_depth`t")) {
+                    $parts = $line.Split([char]9)
+                    if ($parts.Length -ge 3 -and -not [string]::IsNullOrWhiteSpace($parts[2]) -and $parts[2] -ne 'unlimited') {
+                        $reportMaxDepth = $parts[2].Trim()
+                    }
+                }
+                continue
+            }
+            if ($line.Length -gt 2 -and $line[0] -eq '[' -and $line.TrimEnd().EndsWith(']')) {
+                $title = $line.Trim()
+                $title = $title.Substring(1, $title.Length - 2)
+                $section = Get-ReportSectionName $title
+                continue
+            }
+            switch ($section) {
+                'preamble' {
+                    if ($line -match '^実行日時\s{2,}:\s*(.*)$') { $executedAt = $Matches[1].Trim() }
+                    elseif ($line -match '^対象ベースディレクトリ\s{2,}:\s*(.*)$') { $baseDir = $Matches[1].Trim() }
+                    elseif ($line -match '^実行モード\s{2,}:\s*(.*)$') { $executionMode = $Matches[1].Trim() }
+                }
+                'current' {
+                    if ($line -match '->') { $currentLinkCount++ }
+                }
+                'services' {
+                    if ($line -match '\s{2,}\d+\s+件\s+\d+\s+件' -and $line -notmatch '^\s*合計\s{2,}') {
+                        $summaryServiceCount++
+                    }
+                }
+                'diskbefore' {
+                    if (-not [string]::IsNullOrWhiteSpace($line)) { $diskLineCount++ }
+                }
+                'diskafter' {
+                    if (-not [string]::IsNullOrWhiteSpace($line)) { $diskLineCount++ }
+                }
+                'files' {
+                    $trim = $line.TrimEnd([char]13)
+                    if ($trim.Length -gt 0 -and $trim -ne '(なし)' -and $trim -notmatch '^=+$') {
+                        $deleteFileCount++
+                    }
+                }
+                'dirs' {
+                    $trim = $line.TrimEnd([char]13)
+                    if ($trim.Length -gt 0 -and $trim -ne '(なし)' -and $trim -notmatch '^=+$') {
+                        $deleteDirCount++
+                    }
+                }
+                default { }
+            }
+        }
+    }
+    finally {
+        $reader.Dispose()
+    }
+    if ($serviceCount -eq 0 -and $summaryServiceCount -gt 0) {
+        $serviceCount = $summaryServiceCount
+    }
+    return [pscustomobject]@{
+        Path                = $fullPath
+        FileSizeBytes       = [int64]$fileInfo.Length
+        TotalLines          = $totalLines
+        ExecutedAt          = $executedAt
+        BaseDir             = $baseDir
+        ExecutionMode       = $executionMode
+        ReportMaxDepth      = $reportMaxDepth
+        ServiceCount        = $serviceCount
+        DeleteFileCount     = $deleteFileCount
+        DeleteDirCount      = $deleteDirCount
+        CurrentLinkCount    = $currentLinkCount
+        DiskLineCount       = $diskLineCount
+        InventoryEntryCount = $inventoryEntryCount
+        InventoryDirCount   = $inventoryDirCount
+        MaxObservedDepth    = $maxObservedDepth
+        DepthCountsAll      = $depthAll
+        DepthCountsDirs     = $depthDirs
+    }
+}
+
+function Get-FilteredTreeRowCount {
+    param(
+        $Preview,
+        [int]$TreeMaxDepth = -1,
+        [bool]$TreeDirsOnly = $false
+    )
+    if ($null -eq $Preview) {
+        return 0
+    }
+    $source = $Preview.DepthCountsAll
+    if ($TreeDirsOnly) {
+        $source = $Preview.DepthCountsDirs
+    }
+    if ($null -eq $source -or $source.Count -eq 0) {
+        return 0
+    }
+    $sum = 0
+    foreach ($depth in @($source.Keys)) {
+        if ($TreeMaxDepth -lt 0 -or [int]$depth -le $TreeMaxDepth) {
+            $sum += [int]$source[$depth]
+        }
+    }
+    return $sum
+}
+
+function Get-EstimatedExportDuration {
+    param(
+        $Preview,
+        $Options
+    )
+    if ($null -eq $Options) {
+        $Options = New-ExportOptions
+    }
+    $excelMaxRows = 1048000
+    $totalLines = 0
+    $invCount = 0
+    $deleteFileCount = 0
+    $deleteDirCount = 0
+    $serviceCount = 0
+    $diskLineCount = 0
+    $linkCount = 0
+    if ($null -ne $Preview) {
+        $totalLines = [int]$Preview.TotalLines
+        $invCount = [int]$Preview.InventoryEntryCount
+        $deleteFileCount = [int]$Preview.DeleteFileCount
+        $deleteDirCount = [int]$Preview.DeleteDirCount
+        $serviceCount = [int]$Preview.ServiceCount
+        $diskLineCount = [int]$Preview.DiskLineCount
+        $linkCount = [int]$Preview.CurrentLinkCount
+    }
+
+    $skipInventory = [bool](
+        $Options.SkipAnalytics -and
+        (-not [bool]$Options.IncludeSheets['Tree']) -and
+        (-not [bool]$Options.IncludeSheets['DeleteFiles']) -and
+        (-not [bool]$Options.IncludeSheets['DeleteDirs'])
+    )
+
+    $parseSec = 0.2 + ($totalLines * $(if ($skipInventory) { 0.000004 } else { 0.000028 }))
+    $analyticsSec = 0.0
+    if (-not [bool]$Options.SkipAnalytics) {
+        $analyticsSec = 0.15 + ($invCount * 0.000065) + (($deleteFileCount + $deleteDirCount) * 0.000035)
+    }
+    $startupSec = 2.4
+    $pageSetupPerSheet = $(if ([bool]$Options.SkipPageSetup) { 0.0 } else { 1.7 })
+    $treeRowFactor = $(if ([bool]$Options.SkipConditionalFormatting) { 0.00065 } else { 0.00095 })
+    $targetRowFactor = $(if ([bool]$Options.SkipConditionalFormatting) { 0.00055 } else { 0.00075 })
+
+    $treeRowCount = Get-FilteredTreeRowCount -Preview $Preview -TreeMaxDepth ([int]$Options.TreeMaxDepth) -TreeDirsOnly ([bool]$Options.TreeDirsOnly)
+    $sheetEstimates = [ordered]@{}
+    $enabledSheetCount = 0
+    $totalWrittenRows = 0
+    $sheetsTotalSec = 0.0
+    $blockedReasons = New-Object System.Collections.Generic.List[string]
+
+    foreach ($def in (Get-ExportSheetCatalog)) {
+        $enabled = [bool]$Options.IncludeSheets[$def.Key]
+        $rows = 0
+        $baseSec = 0.35
+        $rowSec = 0.0
+        switch ($def.Key) {
+            'Overview' { $rows = 45; $baseSec = 0.55 }
+            'Analysis' { $rows = 70; $baseSec = 0.90 }
+            'Services' { $rows = [Math]::Max(1, $serviceCount + 1); $baseSec = 0.45 }
+            'Tree' { $rows = $treeRowCount; $baseSec = 0.35; $rowSec = $rows * $treeRowFactor }
+            'Disk' { $rows = [Math]::Max(1, $diskLineCount); $baseSec = 0.30; $rowSec = $rows * 0.0004 }
+            'DeleteFiles' { $rows = $deleteFileCount; $baseSec = 0.35; $rowSec = $rows * $targetRowFactor }
+            'DeleteDirs' { $rows = $deleteDirCount; $baseSec = 0.35; $rowSec = $rows * $targetRowFactor }
+            'CurrentLinks' { $rows = $linkCount; $baseSec = 0.30; $rowSec = $rows * 0.0005 }
+            'Result' { $rows = 12; $baseSec = 0.30 }
+        }
+        $exceeds = $false
+        $sec = 0.0
+        if ($enabled) {
+            $enabledSheetCount++
+            $totalWrittenRows += $rows
+            $sec = $baseSec + $pageSetupPerSheet + $rowSec
+            $sheetsTotalSec += $sec
+            if ($rows -gt $excelMaxRows) {
+                $exceeds = $true
+                [void]$blockedReasons.Add("$($def.Name) ($($rows.ToString('#,##0')) 行) が Excel の上限 ($($excelMaxRows.ToString('#,##0')) 行) を超えています。")
+            }
+        }
+        $sheetEstimates[$def.Key] = [pscustomobject]@{
+            Key               = $def.Key
+            Name              = $def.Name
+            Enabled           = $enabled
+            RowCount          = $rows
+            Seconds           = $sec
+            FormattedSeconds  = $(if ($enabled) { Format-DurationJa -Seconds $sec -AllowSubSecond } else { 'スキップ' })
+            ExceedsExcelLimit = $exceeds
+        }
+    }
+
+    if ($enabledSheetCount -eq 0) {
+        [void]$blockedReasons.Add('出力するシートを1つ以上選択してください。')
+    }
+
+    $saveSec = 0.6 + ($totalWrittenRows * 0.00014)
+    $totalSec = $parseSec + $analyticsSec + $startupSec + $sheetsTotalSec + $saveSec
+    if ($enabledSheetCount -eq 0) {
+        $totalSec = 0.0
+    }
+
+    $severity = 'Normal'
+    $recommendation = '通常の処理時間です。このまま「Excel作成開始」を実行できます。'
+    if ($blockedReasons.Count -gt 0) {
+        $severity = 'Blocked'
+        $recommendation = ($blockedReasons -join ' ')
+    }
+    elseif ($totalSec -ge 120.0 -or ($sheetEstimates['Tree'].Enabled -and $treeRowCount -ge 30000)) {
+        $severity = 'Heavy'
+        $tips = New-Object System.Collections.Generic.List[string]
+        if ($sheetEstimates['Tree'].Enabled -and $treeRowCount -ge 5000) {
+            [void]$tips.Add('「ディレクトリ構造の出力をスキップ」または最大深さの制限')
+        }
+        if ($sheetEstimates['DeleteFiles'].Enabled -and $deleteFileCount -ge 20000) {
+            [void]$tips.Add('「削除対象一覧の出力をスキップ」')
+        }
+        if (-not [bool]$Options.SkipAnalytics -and $invCount -ge 30000) {
+            [void]$tips.Add('「詳細分析の集計をスキップ」')
+        }
+        if (-not [bool]$Options.SkipPageSetup) {
+            [void]$tips.Add('「印刷設定をスキップ」')
+        }
+        if ($tips.Count -eq 0) {
+            [void]$tips.Add('軽量または最速プリセットの利用')
+        }
+        $recommendation = '処理が非常に長くなる見込みです。' + ($tips -join '、') + 'を推奨します。'
+    }
+    elseif ($totalSec -ge 30.0 -or ($sheetEstimates['Tree'].Enabled -and $treeRowCount -ge 10000)) {
+        $severity = 'Warning'
+        $tips = New-Object System.Collections.Generic.List[string]
+        if ($sheetEstimates['Tree'].Enabled -and $treeRowCount -ge 5000) {
+            [void]$tips.Add('最大深さの制限やディレクトリ構造のスキップ')
+        }
+        if (-not [bool]$Options.SkipPageSetup) {
+            [void]$tips.Add('印刷設定のスキップ')
+        }
+        if ($tips.Count -eq 0) {
+            [void]$tips.Add('不要シートの除外')
+        }
+        $recommendation = 'やや時間がかかる見込みです。短縮したい場合は ' + ($tips -join '・') + 'をご検討ください。'
+    }
+
+    return [pscustomobject]@{
+        TotalSeconds      = $totalSec
+        FormattedDuration = $(if ($enabledSheetCount -eq 0) { '-' } else { Format-DurationJa -Seconds $totalSec })
+        ParseSeconds      = $parseSec
+        AnalyticsSeconds  = $analyticsSec
+        StartupSeconds    = $startupSec
+        SaveSeconds       = $saveSec
+        SheetEstimates    = $sheetEstimates
+        EnabledSheetCount = $enabledSheetCount
+        TotalWrittenRows  = $totalWrittenRows
+        TreeRowCount      = $treeRowCount
+        SkipInventory     = $skipInventory
+        Severity          = $severity
+        Recommendation    = $recommendation
+    }
 }
 
 function ConvertFrom-CleanupReportText {
-    param([string]$Text, [switch]$ShowProgress)
+    param(
+        [string]$Text,
+        [switch]$ShowProgress,
+        [switch]$SkipAnalytics,
+        [switch]$SkipInventoryEntries,
+        $ProgressState = $null,
+        [int]$ProgressStartPercent = 0,
+        [int]$ProgressEndPercent = 15
+    )
     Set-StrictMode -Version 2.0
     $normalized = $Text -replace "`r`n", "`n" -replace "`r", "`n"
     $lines = $normalized -split "`n", -1
@@ -626,13 +1252,22 @@ function ConvertFrom-CleanupReportText {
     $lineTotal = $lines.Count
     $lineNo = 0
     $nextReport = 5000
-    if ($ShowProgress) {
-        Write-ConvertProgress ('レポートを解析しています... (全 {0} 行)' -f $lineTotal)
+    $parseEnd = $ProgressEndPercent
+    if (-not $SkipAnalytics -and $ProgressEndPercent -gt ($ProgressStartPercent + 2)) {
+        $parseEnd = $ProgressStartPercent + [int][Math]::Floor(($ProgressEndPercent - $ProgressStartPercent) * 0.65)
+    }
+    if ($ShowProgress -or $null -ne $ProgressState) {
+        Write-ConvertProgress -Message ('レポートを解析しています... (全 {0} 行)' -f $lineTotal) -Percent $ProgressStartPercent -ProgressState $ProgressState
     }
     foreach ($line in $lines) {
         $lineNo++
-        if ($ShowProgress -and $lineNo -ge $nextReport) {
-            Write-ConvertProgress ('  解析中: {0} / {1} 行 ({2}%)' -f $lineNo, $lineTotal, [int](100 * $lineNo / $lineTotal))
+        if (($lineNo % 2000) -eq 0) {
+            Assert-NotCancelled -ProgressState $ProgressState
+        }
+        if (($ShowProgress -or $null -ne $ProgressState) -and $lineNo -ge $nextReport) {
+            $ratio = [double]$lineNo / [double][Math]::Max(1, $lineTotal)
+            $pct = $ProgressStartPercent + [int][Math]::Floor(($parseEnd - $ProgressStartPercent) * $ratio)
+            Write-ConvertProgress -Message ('レポート解析中: {0} / {1} 行 ({2}%)' -f $lineNo.ToString('#,##0'), $lineTotal.ToString('#,##0'), [int](100 * $ratio)) -Percent $pct -ProgressState $ProgressState
             $nextReport += 5000
         }
         if ($line -eq 'INVENTORY_TSV_BEGIN') {
@@ -645,6 +1280,12 @@ function ConvertFrom-CleanupReportText {
         }
         if ($inInventory) {
             if (-not [string]::IsNullOrWhiteSpace($line) -and -not $line.StartsWith('#')) {
+                if ($SkipInventoryEntries -and $line.StartsWith("E`t")) {
+                    $lastTab = $line.LastIndexOf([char]9)
+                    if ($lastTab -lt 0 -or $line.Substring($lastTab + 1) -ne '0') {
+                        continue
+                    }
+                }
                 Add-InventoryRecord -Report $report -Line $line
             }
             continue
@@ -668,13 +1309,23 @@ function ConvertFrom-CleanupReportText {
             default { }
         }
     }
-    if ($ShowProgress) { Write-ConvertProgress '解析完了。集計・分析を行っています...' }
+    Assert-NotCancelled -ProgressState $ProgressState
     $depthLimit = Get-InventoryDepthLimit $report
     if ($null -ne $depthLimit) {
         [void]$report.ParseNotes.Add("構造一覧の行は深さ $depthLimit までです。ディレクトリサイズは配下すべての合計ですが、構造に基づく件数、削除見込のサイズ、保持の内訳、ファイルの上位・年齢の分析は、深さ $depthLimit までの行だけが対象です。削除対象一覧は深さ制限されていません。")
     }
     Add-CleanupWarnings -Report $report
+    if ($SkipAnalytics) {
+        if ($ShowProgress -or $null -ne $ProgressState) {
+            Write-ConvertProgress -Message '解析完了（詳細分析はスキップ設定のため省略しました）。' -Percent $ProgressEndPercent -ProgressState $ProgressState
+        }
+        return $report
+    }
+    if ($ShowProgress -or $null -ne $ProgressState) {
+        Write-ConvertProgress -Message '解析完了。集計・分析を行っています...' -Percent $parseEnd -ProgressState $ProgressState
+    }
     $report.Analytics = Get-CleanupAnalytics -Report $report
+    Assert-NotCancelled -ProgressState $ProgressState
     $warningList = New-Object System.Collections.Generic.List[string]
     foreach ($warning in @($report.Warnings)) {
         [void]$warningList.Add([string]$warning)
@@ -693,6 +1344,9 @@ function ConvertFrom-CleanupReportText {
     }
     $report.Warnings = @($warningList)
     $report.Analytics.Findings = @(New-CleanupFindings -Report $report -Analytics $report.Analytics)
+    if ($ShowProgress -or $null -ne $ProgressState) {
+        Write-ConvertProgress -Message '集計・分析が完了しました。' -Percent $ProgressEndPercent -ProgressState $ProgressState
+    }
     return $report
 }
 
@@ -791,23 +1445,21 @@ function Set-ThinBorder {
     $Range.Borders.Color = $Color
 }
 
-function Write-CellMatrix {
+function Write-CellMatrixCellByCell {
     param(
         $Sheet,
         [int]$StartRow,
         [int]$StartColumn,
-        $Matrix
+        $Matrix,
+        [int]$RowOffset,
+        [int]$RowLength,
+        [int]$ColumnCount
     )
-    $rowCount = $Matrix.GetLength(0)
-    $columnCount = $Matrix.GetLength(1)
-    if ($rowCount -le 0 -or $columnCount -le 0) {
-        return
-    }
-    # PowerShell 5.1 では配列要素を COM の Value2 へ直接代入すると型変換に失敗する
-    for ($row = 0; $row -lt $rowCount; $row++) {
-        for ($column = 0; $column -lt $columnCount; $column++) {
-            $value = $Matrix[$row, $column]
-            $cell = $Sheet.Cells.Item(($StartRow + $row), ($StartColumn + $column))
+    for ($r = 0; $r -lt $RowLength; $r++) {
+        $srcRow = $RowOffset + $r
+        for ($column = 0; $column -lt $ColumnCount; $column++) {
+            $value = $Matrix[$srcRow, $column]
+            $cell = $Sheet.Cells.Item(($StartRow + $srcRow), ($StartColumn + $column))
             if ($null -eq $value -or ($value -is [string] -and [string]$value -eq '')) {
                 $cell.Value2 = ''
             }
@@ -825,6 +1477,57 @@ function Write-CellMatrix {
                 }
                 $cell.Formula = $literal
             }
+        }
+    }
+}
+
+function Write-CellMatrix {
+    param(
+        $Sheet,
+        [int]$StartRow,
+        [int]$StartColumn,
+        $Matrix,
+        $ProgressState = $null,
+        [scriptblock]$ProgressCallback = $null
+    )
+    $rowCount = $Matrix.GetLength(0)
+    $columnCount = $Matrix.GetLength(1)
+    if ($rowCount -le 0 -or $columnCount -le 0) {
+        return
+    }
+    $chunkSize = 500
+    for ($offset = 0; $offset -lt $rowCount; $offset += $chunkSize) {
+        Assert-NotCancelled -ProgressState $ProgressState
+        $len = [Math]::Min($chunkSize, $rowCount - $offset)
+        $chunk = New-Object 'object[,]' $len, $columnCount
+        for ($r = 0; $r -lt $len; $r++) {
+            $srcRow = $offset + $r
+            for ($column = 0; $column -lt $columnCount; $column++) {
+                $value = $Matrix[$srcRow, $column]
+                if ($null -eq $value -or ($value -is [string] -and [string]$value -eq '')) {
+                    $chunk[$r, $column] = ''
+                }
+                elseif ($value -is [string]) {
+                    $chunk[$r, $column] = [string]$value
+                }
+                else {
+                    $chunk[$r, $column] = [double]$value
+                }
+            }
+        }
+        $firstRow = $StartRow + $offset
+        $lastRow = $firstRow + $len - 1
+        try {
+            $targetRange = $Sheet.Range($Sheet.Cells.Item($firstRow, $StartColumn), $Sheet.Cells.Item($lastRow, $StartColumn + $columnCount - 1))
+            $targetRange.Value2 = $chunk
+        }
+        catch {
+            # COM 配列代入が失敗する環境・長大文字列ではセル単位のフォールバックへ切り替える
+            Write-CellMatrixCellByCell -Sheet $Sheet -StartRow $StartRow -StartColumn $StartColumn `
+                -Matrix $Matrix -RowOffset $offset -RowLength $len -ColumnCount $columnCount
+        }
+        if ($null -ne $ProgressCallback) {
+            & $ProgressCallback ($offset + $len) $rowCount
         }
     }
 }
@@ -855,7 +1558,8 @@ function Set-SheetChrome {
         $Sheet,
         [string]$HeaderTitle,
         [int]$HeaderRows,
-        [int]$TabColor
+        [int]$TabColor,
+        [bool]$SkipPageSetup = $false
     )
     $Sheet.Tab.Color = $TabColor
     $Sheet.Activate() | Out-Null
@@ -868,6 +1572,10 @@ function Set-SheetChrome {
     }
     $window.DisplayGridlines = $false
     $window.Zoom = 100
+
+    if ($SkipPageSetup) {
+        return
+    }
 
     $page = $Sheet.PageSetup
     $page.Orientation = 2
@@ -990,7 +1698,11 @@ function Write-DataTable {
         [string]$EmptyText,
         [hashtable]$Widths,
         [int]$TabColor,
-        [string]$PrintTitle
+        [string]$PrintTitle,
+        [bool]$SkipPageSetup = $false,
+        [bool]$SkipConditionalFormatting = $false,
+        $ProgressState = $null,
+        [scriptblock]$ProgressCallback = $null
     )
     $columnCount = $Headers.Count
     $Sheet.Cells.Font.Name = $script:FontName
@@ -1001,7 +1713,7 @@ function Write-DataTable {
     for ($column = 0; $column -lt $columnCount; $column++) {
         $headerMatrix[0, $column] = $Headers[$column]
     }
-    Write-CellMatrix -Sheet $Sheet -StartRow 1 -StartColumn 1 -Matrix $headerMatrix
+    Write-CellMatrix -Sheet $Sheet -StartRow 1 -StartColumn 1 -Matrix $headerMatrix -ProgressState $ProgressState
     $headerRange = $Sheet.Range($Sheet.Cells.Item(1, 1), $Sheet.Cells.Item(1, $columnCount))
     $headerRange.Interior.Color = $script:ColorAccent
     Set-RangeFont -Range $headerRange -Size 10 -Color $script:ColorWhite -Bold $true
@@ -1025,7 +1737,8 @@ function Write-DataTable {
     }
     else {
         $matrix = New-CellMatrix -Rows $Rows -Columns $columnCount
-        Write-CellMatrix -Sheet $Sheet -StartRow 2 -StartColumn 1 -Matrix $matrix
+        Write-CellMatrix -Sheet $Sheet -StartRow 2 -StartColumn 1 -Matrix $matrix -ProgressState $ProgressState -ProgressCallback $ProgressCallback
+        Assert-NotCancelled -ProgressState $ProgressState
         $lastDataRow = 1 + $Rows.Count
         $dataRange = $Sheet.Range($Sheet.Cells.Item(2, 1), $Sheet.Cells.Item($lastDataRow, $columnCount))
         Set-RangeFont -Range $dataRange -Size 10 -Color $script:ColorText -Bold $false
@@ -1049,13 +1762,16 @@ function Write-DataTable {
                 }
             }
         }
-        Add-MonotoneFormats -Excel $Excel -Range $dataRange -KindColumn $KindColumn -FirstDataRow 2
-        $filterRange = $Sheet.Range($Sheet.Cells.Item(1, 1), $Sheet.Cells.Item($lastDataRow, $columnCount))
-        $filterRange.AutoFilter() | Out-Null
+        if (-not $SkipConditionalFormatting) {
+            Add-MonotoneFormats -Excel $Excel -Range $dataRange -KindColumn $KindColumn -FirstDataRow 2
+            $filterRange = $Sheet.Range($Sheet.Cells.Item(1, 1), $Sheet.Cells.Item($lastDataRow, $columnCount))
+            $filterRange.AutoFilter() | Out-Null
+        }
     }
 
+    Assert-NotCancelled -ProgressState $ProgressState
     Set-PreferredWidths -Sheet $Sheet -ColumnCount $columnCount -Preferred $Widths
-    Set-SheetChrome -Excel $Excel -Sheet $Sheet -HeaderTitle $PrintTitle -HeaderRows 1 -TabColor $TabColor
+    Set-SheetChrome -Excel $Excel -Sheet $Sheet -HeaderTitle $PrintTitle -HeaderRows 1 -TabColor $TabColor -SkipPageSetup $SkipPageSetup
     return $lastDataRow
 }
 
@@ -2233,7 +2949,14 @@ function New-CleanupFindings {
 }
 
 function Write-OverviewSheet {
-    param($Excel, $Sheet, $Report)
+    param(
+        $Excel,
+        $Sheet,
+        $Report,
+        $Options = $null
+    )
+    $skipAnalytics = ($null -ne $Options -and [bool]$Options.SkipAnalytics)
+    $skipPageSetup = ($null -ne $Options -and [bool]$Options.SkipPageSetup)
     $Sheet.Cells.Font.Name = $script:FontName
     $Sheet.Cells.Font.Size = 10
     $Sheet.Cells.Font.Color = $script:ColorText
@@ -2388,8 +3111,14 @@ function Write-OverviewSheet {
         }
     }
     if ($null -eq $reclaimBytes) {
-        $Sheet.Cells.Item(15, 5).Value2 = '（サイズ情報なし）'
-        Set-RangeFont -Range $Sheet.Cells.Item(15, 5) -Size 14 -Color $script:ColorWarn -Bold $true
+        if ($skipAnalytics) {
+            $Sheet.Cells.Item(15, 5).Value2 = '（分析スキップ）'
+            Set-RangeFont -Range $Sheet.Cells.Item(15, 5) -Size 12 -Color $script:ColorText -Bold $false
+        }
+        else {
+            $Sheet.Cells.Item(15, 5).Value2 = '（サイズ情報なし）'
+            Set-RangeFont -Range $Sheet.Cells.Item(15, 5) -Size 14 -Color $script:ColorWarn -Bold $true
+        }
     }
     else {
         $Sheet.Cells.Item(15, 5).Value2 = [double]$reclaimBytes
@@ -2478,10 +3207,16 @@ function Write-OverviewSheet {
     if ($null -ne $Report.Analytics) {
         $findings = $Report.Analytics.Findings
     }
+    $lastFindingRow = $findingStart + 1
     if ($null -eq $findings -or $findings.Count -eq 0) {
         $noneFinding = $Sheet.Range($Sheet.Cells.Item($findingStart + 1, 1), $Sheet.Cells.Item($findingStart + 1, 8))
         $noneFinding.Merge() | Out-Null
-        $noneFinding.Value2 = '（なし）'
+        if ($skipAnalytics) {
+            $noneFinding.Value2 = '詳細分析の集計をスキップしたため、所見は出力していません。'
+        }
+        else {
+            $noneFinding.Value2 = '（なし）'
+        }
         Set-RangeFont -Range $noneFinding -Size 10 -Color $script:ColorText -Bold $false -Italic $true
     }
     else {
@@ -2494,17 +3229,52 @@ function Write-OverviewSheet {
             $range.WrapText = $true
             $range.VerticalAlignment = -4108
             $Sheet.Rows.Item($row).RowHeight = 36
+            $lastFindingRow = $row
+        }
+    }
+
+    if (Test-HasCustomExportOptions -Options $Options) {
+        $optionLines = @(Get-ExportOptionsSummaryLines -Options $Options)
+        if ($optionLines.Count -gt 0) {
+            $optStart = $lastFindingRow + 2
+            $optTitle = $Sheet.Range($Sheet.Cells.Item($optStart, 1), $Sheet.Cells.Item($optStart, 8))
+            $optTitle.Merge() | Out-Null
+            $optTitle.Value2 = 'Excel出力条件'
+            Set-RangeFont -Range $optTitle -Size 12 -Color $script:ColorAccent -Bold $true
+            $optTitle.Borders.Item(9).Color = $script:ColorAccent
+            $optTitle.Borders.Item(9).Weight = 3
+            $Sheet.Rows.Item($optStart).RowHeight = 22
+            for ($index = 0; $index -lt $optionLines.Count; $index++) {
+                $row = $optStart + 1 + $index
+                $range = $Sheet.Range($Sheet.Cells.Item($row, 1), $Sheet.Cells.Item($row, 8))
+                $range.Merge() | Out-Null
+                $range.Value2 = ConvertTo-ExcelText $optionLines[$index]
+                Set-RangeFont -Range $range -Size 10 -Color $script:ColorText -Bold $false
+                $range.WrapText = $true
+                $range.VerticalAlignment = -4108
+                $Sheet.Rows.Item($row).RowHeight = 24
+            }
         }
     }
 
     Set-PreferredWidths -Sheet $Sheet -ColumnCount 8 -Preferred @{
         1 = 28; 2 = 24; 3 = 28; 4 = 18; 5 = 24; 6 = 18; 7 = 14; 8 = 18
     }
-    Set-SheetChrome -Excel $Excel -Sheet $Sheet -HeaderTitle '概要' -HeaderRows 2 -TabColor $script:ColorAccent
+    Set-SheetChrome -Excel $Excel -Sheet $Sheet -HeaderTitle '概要' -HeaderRows 2 -TabColor $script:ColorAccent -SkipPageSetup $skipPageSetup
 }
 
 function Write-ServiceSheet {
-    param($Excel, $Sheet, $Report)
+    param(
+        $Excel,
+        $Sheet,
+        $Report,
+        $Options = $null,
+        $ProgressState = $null,
+        [scriptblock]$ProgressCallback = $null
+    )
+    $skipAnalytics = ($null -ne $Options -and [bool]$Options.SkipAnalytics)
+    $skipPageSetup = ($null -ne $Options -and [bool]$Options.SkipPageSetup)
+    $skipCondFmt = ($null -ne $Options -and [bool]$Options.SkipConditionalFormatting)
     $headers = @(
         'Tier', 'ECSサービス', '対象パス', '状態',
         '削除前ディレクトリサイズ(バイト)', '表示サイズ',
@@ -2592,22 +3362,29 @@ function Write-ServiceSheet {
                 $totals[$index + 1] = Add-Int64 ([int64]$totals[$index + 1]) ([int64]$countValues[$index])
             }
         }
-        $reclaim = [int64]0
-        $fileMissing = 0
-        $serviceKey = Get-AnalyticsServiceKey -Tier $tier -Service $service -Path $path
-        if ($null -ne $Report.Analytics -and $Report.Analytics.ByService.ContainsKey($serviceKey)) {
-            $stat = $Report.Analytics.ByService[$serviceKey]
-            $reclaim = [int64]$stat.FileBytes
-            $fileMissing = [int]$stat.FileMissing
+        if ($skipAnalytics) {
+            $cells += ''
+            $cells += ''
+            $cells += ''
         }
-        $totals[9] = Add-Int64 ([int64]$totals[9]) $reclaim
-        $cells += [double]$reclaim
-        $cells += (ConvertTo-ExcelText (Format-ByteSize $reclaim))
-        $pctText = ''
-        if ($null -ne $bytes) {
-            $pctText = Get-ReclaimPercentText -ReclaimBytes $reclaim -TotalBytes $bytes -MissingCount $fileMissing
+        else {
+            $reclaim = [int64]0
+            $fileMissing = 0
+            $serviceKey = Get-AnalyticsServiceKey -Tier $tier -Service $service -Path $path
+            if ($null -ne $Report.Analytics -and $Report.Analytics.ByService.ContainsKey($serviceKey)) {
+                $stat = $Report.Analytics.ByService[$serviceKey]
+                $reclaim = [int64]$stat.FileBytes
+                $fileMissing = [int]$stat.FileMissing
+            }
+            $totals[9] = Add-Int64 ([int64]$totals[9]) $reclaim
+            $cells += [double]$reclaim
+            $cells += (ConvertTo-ExcelText (Format-ByteSize $reclaim))
+            $pctText = ''
+            if ($null -ne $bytes) {
+                $pctText = Get-ReclaimPercentText -ReclaimBytes $reclaim -TotalBytes $bytes -MissingCount $fileMissing
+            }
+            $cells += (ConvertTo-ExcelText $pctText)
         }
-        $cells += (ConvertTo-ExcelText $pctText)
         [void]$rows.Add($cells)
         [void]$flags.Add((Test-CautionText $status))
     }
@@ -2615,7 +3392,9 @@ function Write-ServiceSheet {
         -NumericColumns @(5, 7, 8, 9, 10, 11, 12, 13, 14, 15) -CautionColumn 4 -CautionFlags $flags.ToArray() `
         -KindColumn 0 -EmptyText 'ECSサービスの情報はありません。' `
         -Widths @{ 1 = 12; 2 = 16; 3 = 72; 4 = 18; 5 = 24; 6 = 16; 7 = 12; 8 = 16; 9 = 20; 10 = 12; 11 = 20; 12 = 12; 13 = 12; 14 = 16; 15 = 22; 16 = 14; 17 = 16 } `
-        -TabColor $script:ColorAccent -PrintTitle 'ECSサービス'
+        -TabColor $script:ColorAccent -PrintTitle 'ECSサービス' `
+        -SkipPageSetup $skipPageSetup -SkipConditionalFormatting $skipCondFmt `
+        -ProgressState $ProgressState -ProgressCallback $ProgressCallback
     if ($rows.Count -gt 0) {
         $totalRow = $last + 1
         $Sheet.Cells.Item($totalRow, 1).Value2 = '合計'
@@ -2624,17 +3403,20 @@ function Write-ServiceSheet {
             $Sheet.Cells.Item($totalRow, 6).Value2 = Format-ByteSize $totals[0]
         }
         if ($hasSummary -or $hasSize) {
-            for ($index = 1; $index -lt $totals.Count; $index++) {
+            $maxTotalIndex = $(if ($skipAnalytics) { $totals.Count - 1 } else { $totals.Count })
+            for ($index = 1; $index -lt $maxTotalIndex; $index++) {
                 $Sheet.Cells.Item($totalRow, (6 + $index)).Value2 = [double]$totals[$index]
             }
         }
-        $Sheet.Cells.Item($totalRow, 16).Value2 = Format-ByteSize $totals[9]
-        if ($hasSize) {
-            $totalMissing = 0
-            if ($null -ne $Report.Analytics) {
-                $totalMissing = [int]$Report.Analytics.ReclaimFileMissing
+        if (-not $skipAnalytics) {
+            $Sheet.Cells.Item($totalRow, 16).Value2 = Format-ByteSize $totals[9]
+            if ($hasSize) {
+                $totalMissing = 0
+                if ($null -ne $Report.Analytics) {
+                    $totalMissing = [int]$Report.Analytics.ReclaimFileMissing
+                }
+                $Sheet.Cells.Item($totalRow, 17).Value2 = Get-ReclaimPercentText -ReclaimBytes $totals[9] -TotalBytes $totals[0] -MissingCount $totalMissing
             }
-            $Sheet.Cells.Item($totalRow, 17).Value2 = Get-ReclaimPercentText -ReclaimBytes $totals[9] -TotalBytes $totals[0] -MissingCount $totalMissing
         }
         $totalRange = $Sheet.Range($Sheet.Cells.Item($totalRow, 1), $Sheet.Cells.Item($totalRow, $headers.Count))
         $totalRange.Interior.Color = $script:ColorBand
@@ -2650,11 +3432,56 @@ function Write-ServiceSheet {
     }
 }
 
+function Get-FilteredTreeEntries {
+    param(
+        $Entries,
+        [int]$TreeMaxDepth = -1,
+        [bool]$TreeDirsOnly = $false
+    )
+    $filtered = New-Object System.Collections.Generic.List[object]
+    if ($null -eq $Entries) {
+        return ,$filtered
+    }
+    foreach ($entry in $Entries) {
+        if ($TreeMaxDepth -ge 0 -and [int]$entry.Depth -gt $TreeMaxDepth) {
+            continue
+        }
+        if ($TreeDirsOnly -and [string]$entry.Kind -ne 'D') {
+            continue
+        }
+        [void]$filtered.Add($entry)
+    }
+    return ,$filtered
+}
+
 function Write-TreeSheet {
-    param($Excel, $Sheet, $Report)
+    param(
+        $Excel,
+        $Sheet,
+        $Report,
+        $Options = $null,
+        $ProgressState = $null,
+        [scriptblock]$ProgressCallback = $null
+    )
+    $treeMaxDepth = -1
+    $treeDirsOnly = $false
+    $skipPageSetup = $false
+    $skipCondFmt = $false
+    if ($null -ne $Options) {
+        $treeMaxDepth = [int]$Options.TreeMaxDepth
+        $treeDirsOnly = [bool]$Options.TreeDirsOnly
+        $skipPageSetup = [bool]$Options.SkipPageSetup
+        $skipCondFmt = [bool]$Options.SkipConditionalFormatting
+    }
     $headers = @('深さ', '種別', 'Tier', 'ECSサービス', 'ツリー', 'パス', '削除前サイズ(バイト)', '表示サイズ', '更新日時', 'リンク先')
     $rows = New-Object System.Collections.Generic.List[object]
-    foreach ($entry in $Report.InventoryEntries) {
+    $entries = Get-FilteredTreeEntries -Entries $Report.InventoryEntries -TreeMaxDepth $treeMaxDepth -TreeDirsOnly $treeDirsOnly
+    $processed = 0
+    foreach ($entry in $entries) {
+        $processed++
+        if (($processed % 2000) -eq 0) {
+            Assert-NotCancelled -ProgressState $ProgressState
+        }
         $service = [string]$entry.Service
         if ($service -eq '-') {
             $service = '対象外'
@@ -2681,15 +3508,41 @@ function Write-TreeSheet {
                 (ConvertTo-ExcelText $entry.LinkTarget)
             ))
     }
+    $emptyText = 'ディレクトリ構造はレポートに含まれていません。'
+    if ($Report.InventoryEntries.Count -gt 0 -and $rows.Count -eq 0) {
+        $emptyText = '指定された抽出条件（最大深さ / ディレクトリのみ）に一致する項目はありません。'
+    }
+    $printTitle = 'ディレクトリ構造'
+    $titleNotes = New-Object System.Collections.Generic.List[string]
+    if ($treeMaxDepth -ge 0) {
+        [void]$titleNotes.Add("深さ $treeMaxDepth まで")
+    }
+    if ($treeDirsOnly) {
+        [void]$titleNotes.Add('ディレクトリのみ')
+    }
+    if ($titleNotes.Count -gt 0) {
+        $printTitle = 'ディレクトリ構造 (' + ($titleNotes -join '・') + ')'
+    }
     [void](Write-DataTable -Excel $Excel -Sheet $Sheet -Headers $headers -Rows $rows `
             -NumericColumns @(1, 7) -CautionColumn 0 -CautionFlags $null `
-            -KindColumn 2 -EmptyText 'ディレクトリ構造はレポートに含まれていません。' `
+            -KindColumn 2 -EmptyText $emptyText `
             -Widths @{ 1 = 10; 2 = 20; 3 = 12; 4 = 16; 5 = 36; 6 = 72; 7 = 22; 8 = 16; 9 = 20; 10 = 48 } `
-            -TabColor $script:ColorTabMuted -PrintTitle 'ディレクトリ構造')
+            -TabColor $script:ColorTabMuted -PrintTitle $printTitle `
+            -SkipPageSetup $skipPageSetup -SkipConditionalFormatting $skipCondFmt `
+            -ProgressState $ProgressState -ProgressCallback $ProgressCallback)
 }
 
 function Write-DiskSheet {
-    param($Excel, $Sheet, $Report)
+    param(
+        $Excel,
+        $Sheet,
+        $Report,
+        $Options = $null,
+        $ProgressState = $null,
+        [scriptblock]$ProgressCallback = $null
+    )
+    $skipPageSetup = ($null -ne $Options -and [bool]$Options.SkipPageSetup)
+    $skipCondFmt = ($null -ne $Options -and [bool]$Options.SkipConditionalFormatting)
     $headers = @('区分', '内容')
     $rows = New-Object System.Collections.Generic.List[object]
     $flags = New-Object System.Collections.Generic.List[bool]
@@ -2711,7 +3564,9 @@ function Write-DiskSheet {
             -NumericColumns @() -CautionColumn 2 -CautionFlags $flags.ToArray() `
             -KindColumn 0 -EmptyText 'ディスク容量は記録されていません。' `
             -Widths @{ 1 = 14; 2 = 100 } `
-            -TabColor $script:ColorTabMuted -PrintTitle 'ディスク容量')
+            -TabColor $script:ColorTabMuted -PrintTitle 'ディスク容量' `
+            -SkipPageSetup $skipPageSetup -SkipConditionalFormatting $skipCondFmt `
+            -ProgressState $ProgressState -ProgressCallback $ProgressCallback)
 }
 
 function Write-TargetSheet {
@@ -2723,8 +3578,13 @@ function Write-TargetSheet {
         [bool]$DirectorySize,
         [string]$EmptyText,
         [int]$TabColor,
-        [string]$PrintTitle
+        [string]$PrintTitle,
+        $Options = $null,
+        $ProgressState = $null,
+        [scriptblock]$ProgressCallback = $null
     )
+    $skipPageSetup = ($null -ne $Options -and [bool]$Options.SkipPageSetup)
+    $skipCondFmt = ($null -ne $Options -and [bool]$Options.SkipConditionalFormatting)
     $sizeHeader = '削除前サイズ(バイト)'
     if ($DirectorySize) {
         $sizeHeader = '配下を含む集計サイズ(バイト)'
@@ -2736,7 +3596,12 @@ function Write-TargetSheet {
     $ownSum = [int64]0
     $knownCount = 0
     $missingCount = 0
+    $processed = 0
     foreach ($path in $Paths) {
+        $processed++
+        if (($processed % 2000) -eq 0) {
+            Assert-NotCancelled -ProgressState $ProgressState
+        }
         $tier = '-'
         $service = '対象外'
         $bytes = $null
@@ -2797,7 +3662,9 @@ function Write-TargetSheet {
             -NumericColumns @(4) -CautionColumn 7 -CautionFlags $flags.ToArray() `
             -KindColumn 0 -EmptyText $EmptyText `
             -Widths @{ 1 = 72; 2 = 12; 3 = 16; 4 = 24; 5 = 16; 6 = 20; 7 = 36 } `
-            -TabColor $TabColor -PrintTitle $PrintTitle
+            -TabColor $TabColor -PrintTitle $PrintTitle `
+            -SkipPageSetup $skipPageSetup -SkipConditionalFormatting $skipCondFmt `
+            -ProgressState $ProgressState -ProgressCallback $ProgressCallback
     if ($Paths.Count -gt 0) {
         $totalRow = $last + 1
         $Sheet.Cells.Item($totalRow, 1).Value2 = '合計'
@@ -2826,7 +3693,16 @@ function Write-TargetSheet {
 }
 
 function Write-LinkSheet {
-    param($Excel, $Sheet, $Report)
+    param(
+        $Excel,
+        $Sheet,
+        $Report,
+        $Options = $null,
+        $ProgressState = $null,
+        [scriptblock]$ProgressCallback = $null
+    )
+    $skipPageSetup = ($null -ne $Options -and [bool]$Options.SkipPageSetup)
+    $skipCondFmt = ($null -ne $Options -and [bool]$Options.SkipConditionalFormatting)
     $headers = @('リンクパス', 'リンク先', '判定')
     $rows = New-Object System.Collections.Generic.List[object]
     $flags = New-Object System.Collections.Generic.List[bool]
@@ -2847,11 +3723,22 @@ function Write-LinkSheet {
             -NumericColumns @() -CautionColumn 3 -CautionFlags $flags.ToArray() `
             -KindColumn 0 -EmptyText 'current シンボリックリンクは検出されませんでした。' `
             -Widths @{ 1 = 72; 2 = 72; 3 = 42 } `
-            -TabColor $script:ColorTabMuted -PrintTitle 'currentリンク')
+            -TabColor $script:ColorTabMuted -PrintTitle 'currentリンク' `
+            -SkipPageSetup $skipPageSetup -SkipConditionalFormatting $skipCondFmt `
+            -ProgressState $ProgressState -ProgressCallback $ProgressCallback)
 }
 
 function Write-ResultSheet {
-    param($Excel, $Sheet, $Report)
+    param(
+        $Excel,
+        $Sheet,
+        $Report,
+        $Options = $null,
+        $ProgressState = $null,
+        [scriptblock]$ProgressCallback = $null
+    )
+    $skipPageSetup = ($null -ne $Options -and [bool]$Options.SkipPageSetup)
+    $skipCondFmt = ($null -ne $Options -and [bool]$Options.SkipConditionalFormatting)
     $headers = @('項目', '値')
     $rows = New-Object System.Collections.Generic.List[object]
     $flags = New-Object System.Collections.Generic.List[bool]
@@ -2907,7 +3794,9 @@ function Write-ResultSheet {
             -NumericColumns @() -CautionColumn 2 -CautionFlags $flags.ToArray() `
             -KindColumn 0 -EmptyText '削除結果はありません。' `
             -Widths @{ 1 = 28; 2 = 72 } `
-            -TabColor $tab -PrintTitle '削除結果')
+            -TabColor $tab -PrintTitle '削除結果' `
+            -SkipPageSetup $skipPageSetup -SkipConditionalFormatting $skipCondFmt `
+            -ProgressState $ProgressState -ProgressCallback $ProgressCallback)
 }
 
 function Write-AnalysisHeading {
@@ -2991,7 +3880,14 @@ function Write-InlineTable {
 }
 
 function Write-AnalysisSheet {
-    param($Excel, $Sheet, $Report)
+    param(
+        $Excel,
+        $Sheet,
+        $Report,
+        $Options = $null,
+        $ProgressState = $null
+    )
+    $skipPageSetup = ($null -ne $Options -and [bool]$Options.SkipPageSetup)
     $Sheet.Cells.Font.Name = $script:FontName
     $Sheet.Cells.Font.Size = 10
     $Sheet.Cells.Font.Color = $script:ColorText
@@ -3017,7 +3913,7 @@ function Write-AnalysisSheet {
     $row = 4
     if ($null -eq $analytics) {
         $Sheet.Cells.Item($row, 1).Value2 = '分析データはありません。'
-        Set-SheetChrome -Excel $Excel -Sheet $Sheet -HeaderTitle '分析' -HeaderRows 1 -TabColor $script:ColorAccent
+        Set-SheetChrome -Excel $Excel -Sheet $Sheet -HeaderTitle '分析' -HeaderRows 1 -TabColor $script:ColorAccent -SkipPageSetup $skipPageSetup
         return
     }
 
@@ -3174,6 +4070,12 @@ function Write-AnalysisSheet {
     if ($null -ne $limitDepth) {
         [void]$limitRows.Add(@('深さ制限', "構造一覧は深さ $limitDepth までです。ディレクトリサイズは配下すべての合計です。件数、削除見込のサイズ、ファイルの上位・経過日数は深さ $limitDepth までの行が対象で、保持と削除の内訳、削除見込の割合は出していません。削除対象一覧は全深度です。"))
     }
+    if (Test-HasCustomExportOptions -Options $Options) {
+        $optLines = @(Get-ExportOptionsSummaryLines -Options $Options)
+        if ($optLines.Count -gt 0) {
+            [void]$limitRows.Add(@('Excel出力設定', ($optLines -join ' ')))
+        }
+    }
     [void]$limitRows.Add(@('サイズ', '見かけのバイト数です。シンボリックリンクの先は辿りません。ハードリンクが複数あると、同じ実体を二重に数えることがあります。'))
     [void]$limitRows.Add(@('削除見込', '削除対象のファイルとリンク自身のサイズだけです。ディレクトリは配下の集計を足しません。削除後に空くブロック数とは一致しないことがあります。'))
     [void]$limitRows.Add(@('対象範囲', 'レポートに含まれる全件です。標本ではないため、信頼区間は付けていません。df はファイルシステム全体、du はディレクトリ使用量で、単位の出どころが違います。'))
@@ -3183,7 +4085,7 @@ function Write-AnalysisSheet {
     Set-PreferredWidths -Sheet $Sheet -ColumnCount $width -Preferred @{
         1 = 28; 2 = 56; 3 = 20; 4 = 16; 5 = 22; 6 = 20; 7 = 16
     }
-    Set-SheetChrome -Excel $Excel -Sheet $Sheet -HeaderTitle '分析' -HeaderRows 1 -TabColor $script:ColorAccent
+    Set-SheetChrome -Excel $Excel -Sheet $Sheet -HeaderTitle '分析' -HeaderRows 1 -TabColor $script:ColorAccent -SkipPageSetup $skipPageSetup
 }
 
 function New-ReportWorkbook {
@@ -3257,15 +4159,29 @@ function Close-ExcelInstance {
 function Export-CleanupReportToExcel {
     param(
         [string]$InputFile,
-        [string]$OutputFile
+        [string]$OutputFile,
+        $Options = $null,
+        $ProgressState = $null
     )
     Set-StrictMode -Version 2.0
     $ErrorActionPreference = 'Stop'
+    if ($null -eq $Options) {
+        $Options = New-ExportOptions
+    }
     if ([string]::IsNullOrWhiteSpace($InputFile)) {
         throw '入力ファイルを指定してください。'
     }
     if (-not (Test-Path -LiteralPath $InputFile -PathType Leaf)) {
         throw "入力ファイルが見つかりません: $InputFile"
+    }
+    $selectedDefs = New-Object System.Collections.Generic.List[object]
+    foreach ($def in (Get-ExportSheetCatalog)) {
+        if ([bool]$Options.IncludeSheets[$def.Key]) {
+            [void]$selectedDefs.Add($def)
+        }
+    }
+    if ($selectedDefs.Count -eq 0) {
+        throw '出力するシートを1つ以上選択してください。'
     }
     $inputFull = [System.IO.Path]::GetFullPath($InputFile)
     if ([string]::IsNullOrWhiteSpace($OutputFile)) {
@@ -3282,14 +4198,62 @@ function Export-CleanupReportToExcel {
         New-Item -ItemType Directory -Path $outputDirectory -Force | Out-Null
     }
 
-    Write-ConvertProgress "入力ファイルを読み込んでいます: $inputFull"
+    Assert-NotCancelled -ProgressState $ProgressState
+    Write-ConvertProgress -Message "入力ファイルを読み込んでいます: $inputFull" -Percent 1 -ProgressState $ProgressState
     $text = Read-Utf8TextFile -Path $inputFull
-    $report = ConvertFrom-CleanupReportText -Text $text -ShowProgress
-    Write-ConvertProgress ('レポート解析が完了しました。(構造 {0} 行 / 削除ファイル {1} 件 / 削除ディレクトリ {2} 件)' -f $report.InventoryEntries.Count, $report.DeleteFiles.Count, $report.DeleteDirs.Count)
-    $excelMaxRows = 1048000
-    if ($report.InventoryEntries.Count -gt $excelMaxRows -or $report.DeleteFiles.Count -gt $excelMaxRows -or $report.DeleteDirs.Count -gt $excelMaxRows) {
-        throw "Excel の行数上限を超えています。構造 $($report.InventoryEntries.Count) 行、削除ファイル $($report.DeleteFiles.Count) 行、削除ディレクトリ $($report.DeleteDirs.Count) 行です。"
+    Assert-NotCancelled -ProgressState $ProgressState
+
+    $skipInventory = [bool](
+        $Options.SkipAnalytics -and
+        (-not [bool]$Options.IncludeSheets['Tree']) -and
+        (-not [bool]$Options.IncludeSheets['DeleteFiles']) -and
+        (-not [bool]$Options.IncludeSheets['DeleteDirs'])
+    )
+    $parseEndPercent = 18
+    $report = ConvertFrom-CleanupReportText -Text $text -ShowProgress `
+        -SkipAnalytics:([bool]$Options.SkipAnalytics) `
+        -SkipInventoryEntries:$skipInventory `
+        -ProgressState $ProgressState -ProgressStartPercent 2 -ProgressEndPercent $parseEndPercent
+
+    $treeCountForSheet = 0
+    if ([bool]$Options.IncludeSheets['Tree']) {
+        $treeFiltered = Get-FilteredTreeEntries -Entries $report.InventoryEntries -TreeMaxDepth ([int]$Options.TreeMaxDepth) -TreeDirsOnly ([bool]$Options.TreeDirsOnly)
+        $treeCountForSheet = $treeFiltered.Count
     }
+    Write-ConvertProgress -Message ('レポート解析が完了しました。(構造 {0} 行 / 削除ファイル {1} 件 / 削除ディレクトリ {2} 件)' -f $report.InventoryEntries.Count, $report.DeleteFiles.Count, $report.DeleteDirs.Count) -Percent $parseEndPercent -ProgressState $ProgressState
+
+    $excelMaxRows = 1048000
+    if ([bool]$Options.IncludeSheets['Tree'] -and $treeCountForSheet -gt $excelMaxRows) {
+        throw "ディレクトリ構造シートの行数が Excel の上限を超えています ($treeCountForSheet 行)。最大深さを制限するか、ディレクトリ構造シートをスキップしてください。"
+    }
+    if ([bool]$Options.IncludeSheets['DeleteFiles'] -and $report.DeleteFiles.Count -gt $excelMaxRows) {
+        throw "削除対象ファイルシートの行数が Excel の上限を超えています ($($report.DeleteFiles.Count) 行)。該当シートをスキップしてください。"
+    }
+    if ([bool]$Options.IncludeSheets['DeleteDirs'] -and $report.DeleteDirs.Count -gt $excelMaxRows) {
+        throw "削除対象ディレクトリシートの行数が Excel の上限を超えています ($($report.DeleteDirs.Count) 行)。該当シートをスキップしてください。"
+    }
+
+    # 各シートの処理量に応じて進捗配分を算出 (22%〜95% を各シートに割り当て)
+    $pageWeight = $(if ([bool]$Options.SkipPageSetup) { 0.4 } else { 2.0 })
+    $sheetWeights = New-Object System.Collections.Generic.List[double]
+    $weightTotal = 0.0
+    foreach ($def in $selectedDefs) {
+        $w = $pageWeight + 0.5
+        switch ($def.Key) {
+            'Overview' { $w += 0.6 }
+            'Analysis' { $w += 1.0 }
+            'Services' { $w += 0.5 }
+            'Tree' { $w += ($treeCountForSheet * 0.0012) }
+            'Disk' { $w += ($report.DiskBefore.Count + $report.DiskAfter.Count) * 0.0005 }
+            'DeleteFiles' { $w += ($report.DeleteFiles.Count * 0.0009) }
+            'DeleteDirs' { $w += ($report.DeleteDirs.Count * 0.0009) }
+            'CurrentLinks' { $w += ($report.CurrentLinks.Count * 0.0005) }
+            'Result' { $w += 0.3 }
+        }
+        [void]$sheetWeights.Add($w)
+        $weightTotal += $w
+    }
+    if ($weightTotal -le 0.0) { $weightTotal = 1.0 }
 
     $before = Get-ExcelProcessIds
     $excel = $null
@@ -3299,7 +4263,8 @@ function Export-CleanupReportToExcel {
     $previousAlerts = $true
     $previousScreen = $true
     try {
-        Write-ConvertProgress 'Excel を起動しています...'
+        Assert-NotCancelled -ProgressState $ProgressState
+        Write-ConvertProgress -Message 'Excel を起動しています...' -Percent 20 -ProgressState $ProgressState
         $excel = New-Object -ComObject Excel.Application
         Start-Sleep -Milliseconds 300
         $after = Get-ExcelProcessIds
@@ -3319,45 +4284,104 @@ function Export-CleanupReportToExcel {
             try { $excel.EnableEvents = $false } catch {}
         }
 
-        $names = @('概要', '分析', 'ECSサービス', 'ディレクトリ構造', 'ディスク容量', '削除対象ファイル', '削除対象ディレクトリ', 'currentリンク', '削除結果')
-        Write-ConvertProgress 'ブックを作成しています...'
+        Assert-NotCancelled -ProgressState $ProgressState
+        $names = @($selectedDefs | ForEach-Object { $_.Name })
+        Write-ConvertProgress -Message ('ブックを作成しています... (出力シート: {0} 件)' -f $names.Count) -Percent 22 -ProgressState $ProgressState
         $workbook = New-ReportWorkbook -Excel $excel -Names $names
-        Write-ConvertProgress 'シート作成 (1/9): 概要'
-        Write-OverviewSheet -Excel $excel -Sheet $workbook.Worksheets.Item('概要') -Report $report
-        Write-ConvertProgress 'シート作成 (2/9): 分析'
-        Write-AnalysisSheet -Excel $excel -Sheet $workbook.Worksheets.Item('分析') -Report $report
-        Write-ConvertProgress 'シート作成 (3/9): ECSサービス'
-        Write-ServiceSheet -Excel $excel -Sheet $workbook.Worksheets.Item('ECSサービス') -Report $report
-        Write-ConvertProgress 'シート作成 (4/9): ディレクトリ構造'
-        Write-TreeSheet -Excel $excel -Sheet $workbook.Worksheets.Item('ディレクトリ構造') -Report $report
-        Write-ConvertProgress 'シート作成 (5/9): ディスク容量'
-        Write-DiskSheet -Excel $excel -Sheet $workbook.Worksheets.Item('ディスク容量') -Report $report
-        Write-ConvertProgress 'シート作成 (6/9): 削除対象ファイル'
-        Write-TargetSheet -Excel $excel -Sheet $workbook.Worksheets.Item('削除対象ファイル') -Report $report `
-            -Paths $report.DeleteFiles -DirectorySize $false -EmptyText '削除対象ファイルはありません。' `
-            -TabColor $script:ColorAccent -PrintTitle '削除対象ファイル'
-        Write-ConvertProgress 'シート作成 (7/9): 削除対象ディレクトリ'
-        Write-TargetSheet -Excel $excel -Sheet $workbook.Worksheets.Item('削除対象ディレクトリ') -Report $report `
-            -Paths $report.DeleteDirs -DirectorySize $true -EmptyText '削除対象ディレクトリはありません。' `
-            -TabColor $script:ColorTabMuted -PrintTitle '削除対象ディレクトリ'
-        Write-ConvertProgress 'シート作成 (8/9): currentリンク'
-        Write-LinkSheet -Excel $excel -Sheet $workbook.Worksheets.Item('currentリンク') -Report $report
-        Write-ConvertProgress 'シート作成 (9/9): 削除結果'
-        Write-ResultSheet -Excel $excel -Sheet $workbook.Worksheets.Item('削除結果') -Report $report
+
+        $sheetRangeStart = 23.0
+        $sheetRangeSpan = 72.0
+        $cumWeight = 0.0
+        $sheetIndex = 0
+        $sheetTotal = $selectedDefs.Count
+        foreach ($def in $selectedDefs) {
+            Assert-NotCancelled -ProgressState $ProgressState
+            $w = $sheetWeights[$sheetIndex]
+            $startPct = [int][Math]::Round($sheetRangeStart + ($sheetRangeSpan * ($cumWeight / $weightTotal)))
+            $endPct = [int][Math]::Round($sheetRangeStart + ($sheetRangeSpan * (($cumWeight + $w) / $weightTotal)))
+            $sheetIndex++
+            $sheetLabel = 'シート作成 ({0}/{1}): {2}' -f $sheetIndex, $sheetTotal, $def.Name
+            Write-ConvertProgress -Message $sheetLabel -Percent $startPct -ProgressState $ProgressState
+
+            $capturedStart = $startPct
+            $capturedSpan = [Math]::Max(0, $endPct - $startPct)
+            $capturedLabel = $sheetLabel
+            $capturedState = $ProgressState
+            $rowProgressCb = {
+                param($DoneRows, $TotalRows)
+                if ($TotalRows -gt 0 -and $null -ne $capturedState) {
+                    $ratio = [double]$DoneRows / [double]$TotalRows
+                    $pct = $capturedStart + [int][Math]::Floor($capturedSpan * $ratio * 0.85)
+                    $capturedState['Percent'] = [Math]::Min(99, [Math]::Max($capturedStart, $pct))
+                    if ($TotalRows -gt 500) {
+                        $capturedState['Status'] = ('{0} ({1} / {2} 行)' -f $capturedLabel, $DoneRows.ToString('#,##0'), $TotalRows.ToString('#,##0'))
+                    }
+                }
+            }.GetNewClosure()
+
+            $sheetObj = $workbook.Worksheets.Item($def.Name)
+            switch ($def.Key) {
+                'Overview' {
+                    Write-OverviewSheet -Excel $excel -Sheet $sheetObj -Report $report -Options $Options
+                }
+                'Analysis' {
+                    Write-AnalysisSheet -Excel $excel -Sheet $sheetObj -Report $report -Options $Options -ProgressState $ProgressState
+                }
+                'Services' {
+                    Write-ServiceSheet -Excel $excel -Sheet $sheetObj -Report $report -Options $Options -ProgressState $ProgressState -ProgressCallback $rowProgressCb
+                }
+                'Tree' {
+                    Write-TreeSheet -Excel $excel -Sheet $sheetObj -Report $report -Options $Options -ProgressState $ProgressState -ProgressCallback $rowProgressCb
+                }
+                'Disk' {
+                    Write-DiskSheet -Excel $excel -Sheet $sheetObj -Report $report -Options $Options -ProgressState $ProgressState -ProgressCallback $rowProgressCb
+                }
+                'DeleteFiles' {
+                    Write-TargetSheet -Excel $excel -Sheet $sheetObj -Report $report `
+                        -Paths $report.DeleteFiles -DirectorySize $false -EmptyText '削除対象ファイルはありません。' `
+                        -TabColor $script:ColorAccent -PrintTitle '削除対象ファイル' `
+                        -Options $Options -ProgressState $ProgressState -ProgressCallback $rowProgressCb
+                }
+                'DeleteDirs' {
+                    Write-TargetSheet -Excel $excel -Sheet $sheetObj -Report $report `
+                        -Paths $report.DeleteDirs -DirectorySize $true -EmptyText '削除対象ディレクトリはありません。' `
+                        -TabColor $script:ColorTabMuted -PrintTitle '削除対象ディレクトリ' `
+                        -Options $Options -ProgressState $ProgressState -ProgressCallback $rowProgressCb
+                }
+                'CurrentLinks' {
+                    Write-LinkSheet -Excel $excel -Sheet $sheetObj -Report $report -Options $Options -ProgressState $ProgressState -ProgressCallback $rowProgressCb
+                }
+                'Result' {
+                    Write-ResultSheet -Excel $excel -Sheet $sheetObj -Report $report -Options $Options -ProgressState $ProgressState -ProgressCallback $rowProgressCb
+                }
+            }
+            $cumWeight += $w
+        }
+
+        Assert-NotCancelled -ProgressState $ProgressState
         try {
             $workbook.BuiltinDocumentProperties.Item('Title').Value = 'ログクリーンアップ レポート'
             $workbook.BuiltinDocumentProperties.Item('Subject').Value = 'ディレクトリ構造・サイズ・ECSサービス'
         }
         catch {
         }
-        $workbook.Worksheets.Item('概要').Activate() | Out-Null
-        Write-ConvertProgress "ファイルを保存しています: $outputFull"
+        if ([bool]$Options.IncludeSheets['Overview']) {
+            $workbook.Worksheets.Item('概要').Activate() | Out-Null
+        }
+        else {
+            $workbook.Worksheets.Item(1).Activate() | Out-Null
+        }
+        Write-ConvertProgress -Message "ファイルを保存しています: $outputFull" -Percent 96 -ProgressState $ProgressState
         if (Test-Path -LiteralPath $outputFull) {
             Remove-Item -LiteralPath $outputFull -Force
         }
         $workbook.SaveAs($outputFull, 51)
         $workbook.Close($true)
         $workbook = $null
+        Write-ConvertProgress -Message "Excelブックの出力が完了しました: $outputFull" -Percent 100 -ProgressState $ProgressState
+    }
+    catch [System.OperationCanceledException] {
+        throw
     }
     catch {
         throw "Excelファイルの作成に失敗しました: $($_.Exception.Message)"
@@ -3400,14 +4424,1521 @@ function Read-CleanupReportInputFile {
     }
 }
 
+function Format-ElapsedClock {
+    param([TimeSpan]$Elapsed)
+    if ($Elapsed.TotalHours -ge 1) {
+        return ('{0:00}:{1:00}:{2:00}' -f [int][Math]::Floor($Elapsed.TotalHours), $Elapsed.Minutes, $Elapsed.Seconds)
+    }
+    return ('{0:00}:{1:00}' -f [int][Math]::Floor($Elapsed.TotalMinutes), $Elapsed.Seconds)
+}
+
+function New-CleanupReportDialog {
+    param(
+        [string]$InitialInputFile = '',
+        [string]$InitialOutputFile = '',
+        $InitialOptions = $null,
+        [bool]$SuppressMessageBoxes = $false
+    )
+    Add-Type -AssemblyName System.Windows.Forms
+    Add-Type -AssemblyName System.Drawing
+    try {
+        [System.Windows.Forms.Application]::EnableVisualStyles()
+    }
+    catch {
+    }
+    if ($null -eq $InitialOptions) {
+        $InitialOptions = New-ExportOptions
+    }
+
+    # すべてのコントロール・状態・ヘルパーを単一の共有ハッシュテーブル $d に格納し、
+    # GetNewClosure() による PowerShell 5.1 イベントハンドラのスコープ分離を安全に保つ。
+    $d = @{
+        ConverterRoot        = $script:ConverterRoot
+        ConverterScriptPath  = $script:ConverterScriptPath
+        Navy                 = [System.Drawing.Color]::FromArgb(0x1A, 0x2B, 0x4C)
+        TextColor            = [System.Drawing.Color]::FromArgb(0x33, 0x33, 0x33)
+        MutedText            = [System.Drawing.Color]::FromArgb(0x5C, 0x65, 0x70)
+        WarnColor            = [System.Drawing.Color]::FromArgb(0x80, 0x00, 0x20)
+        AmberColor           = [System.Drawing.Color]::FromArgb(0x8A, 0x4B, 0x08)
+        BgColor              = [System.Drawing.Color]::FromArgb(0xF7, 0xF8, 0xFA)
+        CardBg               = [System.Drawing.Color]::White
+        NormalBannerBg       = [System.Drawing.Color]::FromArgb(0xEE, 0xF2, 0xF7)
+        WarnBannerBg         = [System.Drawing.Color]::FromArgb(0xFD, 0xF6, 0xE7)
+        HeavyBannerBg        = [System.Drawing.Color]::FromArgb(0xFD, 0xF2, 0xF4)
+        BaseFont             = New-Object System.Drawing.Font ('Meiryo UI', 9.0, [System.Drawing.FontStyle]::Regular)
+        BoldFont             = New-Object System.Drawing.Font ('Meiryo UI', 9.0, [System.Drawing.FontStyle]::Bold)
+        SmallFont            = New-Object System.Drawing.Font ('Meiryo UI', 8.2, [System.Drawing.FontStyle]::Regular)
+        TitleFont            = New-Object System.Drawing.Font ('Meiryo UI', 12.5, [System.Drawing.FontStyle]::Bold)
+        BigEstFont           = New-Object System.Drawing.Font ('Meiryo UI', 12.0, [System.Drawing.FontStyle]::Bold)
+        PctFont              = New-Object System.Drawing.Font ('Meiryo UI', 10.5, [System.Drawing.FontStyle]::Bold)
+        State                = @{
+            SuppressEvents       = $false
+            SuppressMessageBoxes = $SuppressMessageBoxes
+            Preview              = $null
+            LastEstimate         = $null
+            IsRunning            = $false
+            IsScanning           = $false
+            ScanSeq              = 0
+            OutputEditedManually = (-not [string]::IsNullOrWhiteSpace($InitialOutputFile))
+            LastWrittenFile      = ''
+            AnySucceeded         = $false
+            ExportSyncState      = $null
+            ExportPowerShell     = $null
+            ExportRunspace       = $null
+            ExportAsync          = $null
+            ExportStopwatch      = $null
+            ExportEstSeconds     = 0.0
+            ScanPowerShell       = $null
+            ScanRunspace         = $null
+            ScanAsync            = $null
+            ScanActiveSeq        = 0
+            ScanTargetPath       = ''
+        }
+    }
+
+    $form = New-Object System.Windows.Forms.Form
+    $form.Text = 'ログクリーンアップ レポート Excel変換'
+    $form.Font = $d.BaseFont
+    $form.ForeColor = $d.TextColor
+    $form.BackColor = $d.BgColor
+    $form.StartPosition = [System.Windows.Forms.FormStartPosition]::CenterScreen
+    $form.FormBorderStyle = [System.Windows.Forms.FormBorderStyle]::Sizable
+    $form.MaximizeBox = $true
+    $form.MinimizeBox = $true
+    $form.AllowDrop = $true
+    $workArea = [System.Windows.Forms.Screen]::PrimaryScreen.WorkingArea
+    $initWidth = [Math]::Min(880, [Math]::Max(760, $workArea.Width - 40))
+    $initHeight = [Math]::Min(755, [Math]::Max(560, $workArea.Height - 40))
+    $form.ClientSize = New-Object System.Drawing.Size ($initWidth, $initHeight)
+    $form.MinimumSize = New-Object System.Drawing.Size (780, [Math]::Min(580, $workArea.Height - 20))
+    $d.Form = $form
+
+    # --- ヘッダーバー ---
+    $headerPanel = New-Object System.Windows.Forms.Panel
+    $headerPanel.Dock = [System.Windows.Forms.DockStyle]::Top
+    $headerPanel.Height = 54
+    $headerPanel.BackColor = $d.Navy
+    $form.Controls.Add($headerPanel)
+
+    $lblHeaderTitle = New-Object System.Windows.Forms.Label
+    $lblHeaderTitle.Text = 'ログクリーンアップ レポート Excel変換'
+    $lblHeaderTitle.Font = $d.TitleFont
+    $lblHeaderTitle.ForeColor = [System.Drawing.Color]::White
+    $lblHeaderTitle.AutoSize = $true
+    $lblHeaderTitle.Location = New-Object System.Drawing.Point (14, 7)
+    $headerPanel.Controls.Add($lblHeaderTitle)
+
+    $lblHeaderSub = New-Object System.Windows.Forms.Label
+    $lblHeaderSub.Text = '対象ファイル・階層深さ・出力シート・スキップ工程を設定し、処理時間予定を確認してから Excel を作成します。'
+    $lblHeaderSub.Font = $d.SmallFont
+    $lblHeaderSub.ForeColor = [System.Drawing.Color]::FromArgb(0xD8, 0xE0, 0xEC)
+    $lblHeaderSub.AutoSize = $true
+    $lblHeaderSub.Location = New-Object System.Drawing.Point (15, 32)
+    $headerPanel.Controls.Add($lblHeaderSub)
+
+    # --- 下部ボタンバー ---
+    $bottomPanel = New-Object System.Windows.Forms.Panel
+    $bottomPanel.Dock = [System.Windows.Forms.DockStyle]::Bottom
+    $bottomPanel.Height = 48
+    $bottomPanel.BackColor = [System.Drawing.Color]::FromArgb(0xEE, 0xF0, 0xF4)
+    $form.Controls.Add($bottomPanel)
+
+    $btnOpenExcel = New-Object System.Windows.Forms.Button
+    $btnOpenExcel.Text = 'Excelを開く'
+    $btnOpenExcel.Size = New-Object System.Drawing.Size (104, 30)
+    $btnOpenExcel.Location = New-Object System.Drawing.Point (14, 9)
+    $btnOpenExcel.Enabled = $false
+    $btnOpenExcel.BackColor = $d.CardBg
+    $bottomPanel.Controls.Add($btnOpenExcel)
+    $d.BtnOpenExcel = $btnOpenExcel
+
+    $btnOpenFolder = New-Object System.Windows.Forms.Button
+    $btnOpenFolder.Text = 'フォルダを開く'
+    $btnOpenFolder.Size = New-Object System.Drawing.Size (114, 30)
+    $btnOpenFolder.Location = New-Object System.Drawing.Point (126, 9)
+    $btnOpenFolder.Enabled = $false
+    $btnOpenFolder.BackColor = $d.CardBg
+    $bottomPanel.Controls.Add($btnOpenFolder)
+    $d.BtnOpenFolder = $btnOpenFolder
+
+    $btnClose = New-Object System.Windows.Forms.Button
+    $btnClose.Text = '閉じる'
+    $btnClose.Size = New-Object System.Drawing.Size (88, 30)
+    $btnClose.Location = New-Object System.Drawing.Point (($initWidth - 102), 9)
+    $btnClose.Anchor = [System.Windows.Forms.AnchorStyles]::Top -bor [System.Windows.Forms.AnchorStyles]::Right
+    $btnClose.BackColor = $d.CardBg
+    $bottomPanel.Controls.Add($btnClose)
+    $d.BtnClose = $btnClose
+
+    $btnCancel = New-Object System.Windows.Forms.Button
+    $btnCancel.Text = '中止'
+    $btnCancel.Size = New-Object System.Drawing.Size (88, 30)
+    $btnCancel.Location = New-Object System.Drawing.Point (($initWidth - 198), 9)
+    $btnCancel.Anchor = [System.Windows.Forms.AnchorStyles]::Top -bor [System.Windows.Forms.AnchorStyles]::Right
+    $btnCancel.Enabled = $false
+    $btnCancel.BackColor = $d.CardBg
+    $bottomPanel.Controls.Add($btnCancel)
+    $d.BtnCancel = $btnCancel
+
+    $btnStart = New-Object System.Windows.Forms.Button
+    $btnStart.Text = 'Excel作成開始'
+    $btnStart.Font = $d.BoldFont
+    $btnStart.Size = New-Object System.Drawing.Size (136, 30)
+    $btnStart.Location = New-Object System.Drawing.Point (($initWidth - 342), 9)
+    $btnStart.Anchor = [System.Windows.Forms.AnchorStyles]::Top -bor [System.Windows.Forms.AnchorStyles]::Right
+    $btnStart.BackColor = $d.Navy
+    $btnStart.ForeColor = [System.Drawing.Color]::White
+    $btnStart.FlatStyle = [System.Windows.Forms.FlatStyle]::Flat
+    $btnStart.FlatAppearance.BorderSize = 0
+    $btnStart.Enabled = $false
+    $bottomPanel.Controls.Add($btnStart)
+    $d.BtnStart = $btnStart
+
+    # --- スクロール可能な中央コンテンツパネル ---
+    $bodyPanel = New-Object System.Windows.Forms.Panel
+    $bodyPanel.Dock = [System.Windows.Forms.DockStyle]::Fill
+    $bodyPanel.AutoScroll = $true
+    $bodyPanel.BackColor = $d.BgColor
+    $form.Controls.Add($bodyPanel)
+    $bodyPanel.BringToFront()
+
+    $contentW = 836
+
+    # --- 1. ファイル設定 ---
+    $grpFiles = New-Object System.Windows.Forms.GroupBox
+    $grpFiles.Text = '1. レポートファイル・出力先'
+    $grpFiles.Font = $d.BoldFont
+    $grpFiles.Location = New-Object System.Drawing.Point (12, 8)
+    $grpFiles.Size = New-Object System.Drawing.Size ($contentW, 108)
+    $grpFiles.BackColor = $d.CardBg
+    $bodyPanel.Controls.Add($grpFiles)
+    $d.GrpFiles = $grpFiles
+
+    $lblInput = New-Object System.Windows.Forms.Label
+    $lblInput.Text = '入力レポート (.txt):'
+    $lblInput.Font = $d.BaseFont
+    $lblInput.Location = New-Object System.Drawing.Point (12, 24)
+    $lblInput.Size = New-Object System.Drawing.Size (126, 20)
+    $grpFiles.Controls.Add($lblInput)
+
+    $txtInput = New-Object System.Windows.Forms.TextBox
+    $txtInput.Font = $d.BaseFont
+    $txtInput.Location = New-Object System.Drawing.Point (142, 21)
+    $txtInput.Size = New-Object System.Drawing.Size (522, 23)
+    $grpFiles.Controls.Add($txtInput)
+    $d.TxtInput = $txtInput
+
+    $btnBrowseInput = New-Object System.Windows.Forms.Button
+    $btnBrowseInput.Text = '参照...'
+    $btnBrowseInput.Font = $d.BaseFont
+    $btnBrowseInput.Location = New-Object System.Drawing.Point (672, 20)
+    $btnBrowseInput.Size = New-Object System.Drawing.Size (74, 25)
+    $grpFiles.Controls.Add($btnBrowseInput)
+
+    $btnReload = New-Object System.Windows.Forms.Button
+    $btnReload.Text = '再読込'
+    $btnReload.Font = $d.BaseFont
+    $btnReload.Location = New-Object System.Drawing.Point (752, 20)
+    $btnReload.Size = New-Object System.Drawing.Size (72, 25)
+    $grpFiles.Controls.Add($btnReload)
+
+    $lblOutput = New-Object System.Windows.Forms.Label
+    $lblOutput.Text = '出力先 (.xlsx):'
+    $lblOutput.Font = $d.BaseFont
+    $lblOutput.Location = New-Object System.Drawing.Point (12, 54)
+    $lblOutput.Size = New-Object System.Drawing.Size (126, 20)
+    $grpFiles.Controls.Add($lblOutput)
+
+    $txtOutput = New-Object System.Windows.Forms.TextBox
+    $txtOutput.Font = $d.BaseFont
+    $txtOutput.Location = New-Object System.Drawing.Point (142, 51)
+    $txtOutput.Size = New-Object System.Drawing.Size (522, 23)
+    $grpFiles.Controls.Add($txtOutput)
+    $d.TxtOutput = $txtOutput
+
+    $btnBrowseOutput = New-Object System.Windows.Forms.Button
+    $btnBrowseOutput.Text = '参照...'
+    $btnBrowseOutput.Font = $d.BaseFont
+    $btnBrowseOutput.Location = New-Object System.Drawing.Point (672, 50)
+    $btnBrowseOutput.Size = New-Object System.Drawing.Size (74, 25)
+    $grpFiles.Controls.Add($btnBrowseOutput)
+
+    $lblFileSummary = New-Object System.Windows.Forms.Label
+    $lblFileSummary.Text = 'レポート (.txt) を「参照...」で選択するか、この画面へドラッグ＆ドロップしてください。'
+    $lblFileSummary.Font = $d.SmallFont
+    $lblFileSummary.ForeColor = $d.MutedText
+    $lblFileSummary.Location = New-Object System.Drawing.Point (14, 80)
+    $lblFileSummary.Size = New-Object System.Drawing.Size (810, 22)
+    $grpFiles.Controls.Add($lblFileSummary)
+    $d.LblFileSummary = $lblFileSummary
+
+    # --- 2A. 出力するシートの選択 (左カラム) ---
+    $grpSheets = New-Object System.Windows.Forms.GroupBox
+    $grpSheets.Text = '2. 出力する内容（シート選択）'
+    $grpSheets.Font = $d.BoldFont
+    $grpSheets.Location = New-Object System.Drawing.Point (12, 122)
+    $grpSheets.Size = New-Object System.Drawing.Size (408, 290)
+    $grpSheets.BackColor = $d.CardBg
+    $bodyPanel.Controls.Add($grpSheets)
+    $d.GrpSheets = $grpSheets
+
+    $btnSelectAllSheets = New-Object System.Windows.Forms.Button
+    $btnSelectAllSheets.Text = 'すべて選択'
+    $btnSelectAllSheets.Font = $d.SmallFont
+    $btnSelectAllSheets.Location = New-Object System.Drawing.Point (12, 22)
+    $btnSelectAllSheets.Size = New-Object System.Drawing.Size (84, 24)
+    $grpSheets.Controls.Add($btnSelectAllSheets)
+
+    $btnSelectMinimalSheets = New-Object System.Windows.Forms.Button
+    $btnSelectMinimalSheets.Text = '最小構成'
+    $btnSelectMinimalSheets.Font = $d.SmallFont
+    $btnSelectMinimalSheets.Location = New-Object System.Drawing.Point (102, 22)
+    $btnSelectMinimalSheets.Size = New-Object System.Drawing.Size (82, 24)
+    $grpSheets.Controls.Add($btnSelectMinimalSheets)
+
+    $btnClearAllSheets = New-Object System.Windows.Forms.Button
+    $btnClearAllSheets.Text = 'すべて解除'
+    $btnClearAllSheets.Font = $d.SmallFont
+    $btnClearAllSheets.Location = New-Object System.Drawing.Point (190, 22)
+    $btnClearAllSheets.Size = New-Object System.Drawing.Size (84, 24)
+    $grpSheets.Controls.Add($btnClearAllSheets)
+
+    $sheetCheckBoxes = [ordered]@{}
+    $sheetY = 53
+    foreach ($def in (Get-ExportSheetCatalog)) {
+        $chk = New-Object System.Windows.Forms.CheckBox
+        $chk.Text = $def.Name
+        $chk.Font = $d.BaseFont
+        $chk.Checked = [bool]$InitialOptions.IncludeSheets[$def.Key]
+        $chk.Location = New-Object System.Drawing.Point (14, $sheetY)
+        $chk.Size = New-Object System.Drawing.Size (384, 22)
+        $chk.Tag = $def.Key
+        $grpSheets.Controls.Add($chk)
+        $sheetCheckBoxes[$def.Key] = $chk
+        $sheetY += 25
+    }
+    $d.SheetCheckBoxes = $sheetCheckBoxes
+
+    # --- 2B. ディレクトリ構造の階層設定 (右上カラム) ---
+    $grpDepth = New-Object System.Windows.Forms.GroupBox
+    $grpDepth.Text = '3. 階層の深さ設定（ディレクトリ構造シート）'
+    $grpDepth.Font = $d.BoldFont
+    $grpDepth.Location = New-Object System.Drawing.Point (428, 122)
+    $grpDepth.Size = New-Object System.Drawing.Size (420, 122)
+    $grpDepth.BackColor = $d.CardBg
+    $bodyPanel.Controls.Add($grpDepth)
+    $d.GrpDepth = $grpDepth
+
+    $rbDepthUnlimited = New-Object System.Windows.Forms.RadioButton
+    $rbDepthUnlimited.Text = '無制限（全階層）'
+    $rbDepthUnlimited.Font = $d.BaseFont
+    $rbDepthUnlimited.Location = New-Object System.Drawing.Point (14, 22)
+    $rbDepthUnlimited.Size = New-Object System.Drawing.Size (142, 22)
+    $rbDepthUnlimited.Checked = ([int]$InitialOptions.TreeMaxDepth -lt 0)
+    $grpDepth.Controls.Add($rbDepthUnlimited)
+    $d.RbDepthUnlimited = $rbDepthUnlimited
+
+    $rbDepthLimit = New-Object System.Windows.Forms.RadioButton
+    $rbDepthLimit.Text = '最大深さを制限:'
+    $rbDepthLimit.Font = $d.BaseFont
+    $rbDepthLimit.Location = New-Object System.Drawing.Point (162, 22)
+    $rbDepthLimit.Size = New-Object System.Drawing.Size (126, 22)
+    $rbDepthLimit.Checked = ([int]$InitialOptions.TreeMaxDepth -ge 0)
+    $grpDepth.Controls.Add($rbDepthLimit)
+    $d.RbDepthLimit = $rbDepthLimit
+
+    $numMaxDepth = New-Object System.Windows.Forms.NumericUpDown
+    $numMaxDepth.Font = $d.BaseFont
+    $numMaxDepth.Minimum = 0
+    $numMaxDepth.Maximum = 99
+    $numMaxDepth.Value = $(if ([int]$InitialOptions.TreeMaxDepth -ge 0) { [int]$InitialOptions.TreeMaxDepth } else { 4 })
+    $numMaxDepth.Enabled = $rbDepthLimit.Checked
+    $numMaxDepth.Location = New-Object System.Drawing.Point (292, 21)
+    $numMaxDepth.Size = New-Object System.Drawing.Size (62, 23)
+    $grpDepth.Controls.Add($numMaxDepth)
+    $d.NumMaxDepth = $numMaxDepth
+
+    $lblDepthUnit = New-Object System.Windows.Forms.Label
+    $lblDepthUnit.Text = '階層'
+    $lblDepthUnit.Font = $d.BaseFont
+    $lblDepthUnit.Location = New-Object System.Drawing.Point (358, 24)
+    $lblDepthUnit.Size = New-Object System.Drawing.Size (44, 20)
+    $grpDepth.Controls.Add($lblDepthUnit)
+
+    $lblDepthHelp = New-Object System.Windows.Forms.Label
+    $lblDepthHelp.Text = '目安: 0=ベース / 3=ECSサービス / 4=サービス直下（分析数値は全件から集計）'
+    $lblDepthHelp.Font = $d.SmallFont
+    $lblDepthHelp.ForeColor = $d.MutedText
+    $lblDepthHelp.Location = New-Object System.Drawing.Point (14, 48)
+    $lblDepthHelp.Size = New-Object System.Drawing.Size (398, 18)
+    $grpDepth.Controls.Add($lblDepthHelp)
+
+    $chkTreeDirsOnly = New-Object System.Windows.Forms.CheckBox
+    $chkTreeDirsOnly.Text = 'ディレクトリのみ出力（ファイル行を除外して軽量化）'
+    $chkTreeDirsOnly.Font = $d.BaseFont
+    $chkTreeDirsOnly.Checked = [bool]$InitialOptions.TreeDirsOnly
+    $chkTreeDirsOnly.Location = New-Object System.Drawing.Point (14, 70)
+    $chkTreeDirsOnly.Size = New-Object System.Drawing.Size (396, 22)
+    $grpDepth.Controls.Add($chkTreeDirsOnly)
+    $d.ChkTreeDirsOnly = $chkTreeDirsOnly
+
+    $lblDepthPreview = New-Object System.Windows.Forms.Label
+    $lblDepthPreview.Text = 'ディレクトリ構造 出力対象: -'
+    $lblDepthPreview.Font = $d.BoldFont
+    $lblDepthPreview.ForeColor = $d.Navy
+    $lblDepthPreview.Location = New-Object System.Drawing.Point (14, 96)
+    $lblDepthPreview.Size = New-Object System.Drawing.Size (396, 20)
+    $grpDepth.Controls.Add($lblDepthPreview)
+    $d.LblDepthPreview = $lblDepthPreview
+
+    # --- 2C. 特定工程のスキップ・高速化 (右下カラム) ---
+    $grpSkip = New-Object System.Windows.Forms.GroupBox
+    $grpSkip.Text = '4. 特定工程のスキップ・高速化'
+    $grpSkip.Font = $d.BoldFont
+    $grpSkip.Location = New-Object System.Drawing.Point (428, 250)
+    $grpSkip.Size = New-Object System.Drawing.Size (420, 162)
+    $grpSkip.BackColor = $d.CardBg
+    $bodyPanel.Controls.Add($grpSkip)
+    $d.GrpSkip = $grpSkip
+
+    $chkSkipTree = New-Object System.Windows.Forms.CheckBox
+    $chkSkipTree.Text = 'ディレクトリ構造の出力をスキップ'
+    $chkSkipTree.Font = $d.BaseFont
+    $chkSkipTree.Checked = (-not [bool]$InitialOptions.IncludeSheets['Tree'])
+    $chkSkipTree.Location = New-Object System.Drawing.Point (14, 21)
+    $chkSkipTree.Size = New-Object System.Drawing.Size (396, 21)
+    $grpSkip.Controls.Add($chkSkipTree)
+    $d.ChkSkipTree = $chkSkipTree
+
+    $chkSkipDeleteTargets = New-Object System.Windows.Forms.CheckBox
+    $chkSkipDeleteTargets.Text = '削除対象一覧の出力をスキップ（ファイル・ディレクトリ）'
+    $chkSkipDeleteTargets.Font = $d.BaseFont
+    $chkSkipDeleteTargets.Checked = ((-not [bool]$InitialOptions.IncludeSheets['DeleteFiles']) -and (-not [bool]$InitialOptions.IncludeSheets['DeleteDirs']))
+    $chkSkipDeleteTargets.Location = New-Object System.Drawing.Point (14, 43)
+    $chkSkipDeleteTargets.Size = New-Object System.Drawing.Size (396, 21)
+    $grpSkip.Controls.Add($chkSkipDeleteTargets)
+    $d.ChkSkipDeleteTargets = $chkSkipDeleteTargets
+
+    $chkSkipAnalytics = New-Object System.Windows.Forms.CheckBox
+    $chkSkipAnalytics.Text = '詳細分析の集計をスキップ（分析シートを除外）'
+    $chkSkipAnalytics.Font = $d.BaseFont
+    $chkSkipAnalytics.Checked = [bool]$InitialOptions.SkipAnalytics
+    $chkSkipAnalytics.Location = New-Object System.Drawing.Point (14, 65)
+    $chkSkipAnalytics.Size = New-Object System.Drawing.Size (396, 21)
+    $grpSkip.Controls.Add($chkSkipAnalytics)
+    $d.ChkSkipAnalytics = $chkSkipAnalytics
+
+    $chkSkipPageSetup = New-Object System.Windows.Forms.CheckBox
+    $chkSkipPageSetup.Text = '印刷設定（ページ設定）をスキップ（大幅高速化）'
+    $chkSkipPageSetup.Font = $d.BaseFont
+    $chkSkipPageSetup.Checked = [bool]$InitialOptions.SkipPageSetup
+    $chkSkipPageSetup.Location = New-Object System.Drawing.Point (14, 87)
+    $chkSkipPageSetup.Size = New-Object System.Drawing.Size (396, 21)
+    $grpSkip.Controls.Add($chkSkipPageSetup)
+    $d.ChkSkipPageSetup = $chkSkipPageSetup
+
+    $chkSkipCondFmt = New-Object System.Windows.Forms.CheckBox
+    $chkSkipCondFmt.Text = '条件付き書式・オートフィルタをスキップ（大量行向け）'
+    $chkSkipCondFmt.Font = $d.BaseFont
+    $chkSkipCondFmt.Checked = [bool]$InitialOptions.SkipConditionalFormatting
+    $chkSkipCondFmt.Location = New-Object System.Drawing.Point (14, 109)
+    $chkSkipCondFmt.Size = New-Object System.Drawing.Size (396, 21)
+    $grpSkip.Controls.Add($chkSkipCondFmt)
+    $d.ChkSkipCondFmt = $chkSkipCondFmt
+
+    $lblPreset = New-Object System.Windows.Forms.Label
+    $lblPreset.Text = 'プリセット:'
+    $lblPreset.Font = $d.SmallFont
+    $lblPreset.ForeColor = $d.MutedText
+    $lblPreset.Location = New-Object System.Drawing.Point (14, 136)
+    $lblPreset.Size = New-Object System.Drawing.Size (62, 18)
+    $grpSkip.Controls.Add($lblPreset)
+
+    $btnPresetStandard = New-Object System.Windows.Forms.Button
+    $btnPresetStandard.Text = '標準 (全出力)'
+    $btnPresetStandard.Font = $d.SmallFont
+    $btnPresetStandard.Location = New-Object System.Drawing.Point (78, 132)
+    $btnPresetStandard.Size = New-Object System.Drawing.Size (96, 24)
+    $grpSkip.Controls.Add($btnPresetStandard)
+
+    $btnPresetLight = New-Object System.Windows.Forms.Button
+    $btnPresetLight.Text = '軽量 (深さ4)'
+    $btnPresetLight.Font = $d.SmallFont
+    $btnPresetLight.Location = New-Object System.Drawing.Point (180, 132)
+    $btnPresetLight.Size = New-Object System.Drawing.Size (98, 24)
+    $grpSkip.Controls.Add($btnPresetLight)
+
+    $btnPresetFast = New-Object System.Windows.Forms.Button
+    $btnPresetFast.Text = '最速 (構造スキップ)'
+    $btnPresetFast.Font = $d.SmallFont
+    $btnPresetFast.Location = New-Object System.Drawing.Point (284, 132)
+    $btnPresetFast.Size = New-Object System.Drawing.Size (126, 24)
+    $grpSkip.Controls.Add($btnPresetFast)
+
+    # --- 5. 処理時間予定パネル ---
+    $pnlEstimate = New-Object System.Windows.Forms.Panel
+    $pnlEstimate.Location = New-Object System.Drawing.Point (12, 420)
+    $pnlEstimate.Size = New-Object System.Drawing.Size ($contentW, 68)
+    $pnlEstimate.BackColor = $d.NormalBannerBg
+    $pnlEstimate.BorderStyle = [System.Windows.Forms.BorderStyle]::FixedSingle
+    $bodyPanel.Controls.Add($pnlEstimate)
+    $d.PnlEstimate = $pnlEstimate
+
+    $lblEstCaption = New-Object System.Windows.Forms.Label
+    $lblEstCaption.Text = '処理時間予定:'
+    $lblEstCaption.Font = $d.BoldFont
+    $lblEstCaption.ForeColor = $d.Navy
+    $lblEstCaption.Location = New-Object System.Drawing.Point (12, 10)
+    $lblEstCaption.Size = New-Object System.Drawing.Size (96, 20)
+    $pnlEstimate.Controls.Add($lblEstCaption)
+
+    $lblEstDuration = New-Object System.Windows.Forms.Label
+    $lblEstDuration.Text = '-'
+    $lblEstDuration.Font = $d.BigEstFont
+    $lblEstDuration.ForeColor = $d.Navy
+    $lblEstDuration.Location = New-Object System.Drawing.Point (110, 6)
+    $lblEstDuration.Size = New-Object System.Drawing.Size (180, 26)
+    $pnlEstimate.Controls.Add($lblEstDuration)
+    $d.LblEstDuration = $lblEstDuration
+
+    $lblEstCounts = New-Object System.Windows.Forms.Label
+    $lblEstCounts.Text = '出力シート: - / 対象行: -'
+    $lblEstCounts.Font = $d.BaseFont
+    $lblEstCounts.ForeColor = $d.TextColor
+    $lblEstCounts.Location = New-Object System.Drawing.Point (296, 10)
+    $lblEstCounts.Size = New-Object System.Drawing.Size (526, 20)
+    $pnlEstimate.Controls.Add($lblEstCounts)
+    $d.LblEstCounts = $lblEstCounts
+
+    $lblEstAdvice = New-Object System.Windows.Forms.Label
+    $lblEstAdvice.Text = 'レポートファイルを選択すると、階層数・行数と処理時間の目安を表示します。'
+    $lblEstAdvice.Font = $d.SmallFont
+    $lblEstAdvice.ForeColor = $d.TextColor
+    $lblEstAdvice.Location = New-Object System.Drawing.Point (12, 36)
+    $lblEstAdvice.Size = New-Object System.Drawing.Size (810, 28)
+    $pnlEstimate.Controls.Add($lblEstAdvice)
+    $d.LblEstAdvice = $lblEstAdvice
+
+    # --- 6. 進捗・実行ログ ---
+    $grpProgress = New-Object System.Windows.Forms.GroupBox
+    $grpProgress.Text = '5. 進捗状況・実行ログ'
+    $grpProgress.Font = $d.BoldFont
+    $grpProgress.Location = New-Object System.Drawing.Point (12, 494)
+    $grpProgress.Size = New-Object System.Drawing.Size ($contentW, 148)
+    $grpProgress.BackColor = $d.CardBg
+    $bodyPanel.Controls.Add($grpProgress)
+
+    $progressBar = New-Object System.Windows.Forms.ProgressBar
+    $progressBar.Minimum = 0
+    $progressBar.Maximum = 100
+    $progressBar.Value = 0
+    $progressBar.Style = [System.Windows.Forms.ProgressBarStyle]::Continuous
+    $progressBar.Location = New-Object System.Drawing.Point (12, 22)
+    $progressBar.Size = New-Object System.Drawing.Size (748, 22)
+    $grpProgress.Controls.Add($progressBar)
+    $d.ProgressBar = $progressBar
+
+    $lblPercent = New-Object System.Windows.Forms.Label
+    $lblPercent.Text = '0%'
+    $lblPercent.Font = $d.PctFont
+    $lblPercent.ForeColor = $d.Navy
+    $lblPercent.TextAlign = [System.Drawing.ContentAlignment]::MiddleRight
+    $lblPercent.Location = New-Object System.Drawing.Point (764, 21)
+    $lblPercent.Size = New-Object System.Drawing.Size (58, 24)
+    $grpProgress.Controls.Add($lblPercent)
+    $d.LblPercent = $lblPercent
+
+    $lblStatus = New-Object System.Windows.Forms.Label
+    $lblStatus.Text = '待機中'
+    $lblStatus.Font = $d.BaseFont
+    $lblStatus.ForeColor = $d.TextColor
+    $lblStatus.Location = New-Object System.Drawing.Point (12, 48)
+    $lblStatus.Size = New-Object System.Drawing.Size (810, 20)
+    $grpProgress.Controls.Add($lblStatus)
+    $d.LblStatus = $lblStatus
+
+    $txtLog = New-Object System.Windows.Forms.TextBox
+    $txtLog.Font = $d.SmallFont
+    $txtLog.Multiline = $true
+    $txtLog.ReadOnly = $true
+    $txtLog.ScrollBars = [System.Windows.Forms.ScrollBars]::Vertical
+    $txtLog.BackColor = [System.Drawing.Color]::FromArgb(0xFB, 0xFC, 0xFD)
+    $txtLog.Location = New-Object System.Drawing.Point (12, 70)
+    $txtLog.Size = New-Object System.Drawing.Size (812, 68)
+    $grpProgress.Controls.Add($txtLog)
+    $d.TxtLog = $txtLog
+
+    $exportTimer = New-Object System.Windows.Forms.Timer
+    $exportTimer.Interval = 100
+    $d.ExportTimer = $exportTimer
+
+    $scanTimer = New-Object System.Windows.Forms.Timer
+    $scanTimer.Interval = 80
+    $d.ScanTimer = $scanTimer
+
+    # --- ヘルパー (すべて $d のみを参照し GetNewClosure() で束縛) ---
+    $d.AppendLog = {
+        param([string]$Line)
+        if ([string]::IsNullOrEmpty($Line)) { return }
+        if ($d.TxtLog.TextLength -gt 0) {
+            $d.TxtLog.AppendText("`r`n" + $Line)
+        }
+        else {
+            $d.TxtLog.AppendText($Line)
+        }
+        $d.TxtLog.SelectionStart = $d.TxtLog.TextLength
+        $d.TxtLog.ScrollToCaret()
+    }.GetNewClosure()
+
+    $d.GetCurrentOptions = {
+        $inc = @{}
+        foreach ($key in @($d.SheetCheckBoxes.Keys)) {
+            $inc[$key] = [bool]$d.SheetCheckBoxes[$key].Checked
+        }
+        $maxDepth = -1
+        if ($d.RbDepthLimit.Checked) {
+            $maxDepth = [int]$d.NumMaxDepth.Value
+        }
+        return (New-ExportOptions `
+                -TreeMaxDepth $maxDepth `
+                -TreeDirsOnly ([bool]$d.ChkTreeDirsOnly.Checked) `
+                -SkipAnalytics ([bool]$d.ChkSkipAnalytics.Checked) `
+                -SkipPageSetup ([bool]$d.ChkSkipPageSetup.Checked) `
+                -SkipConditionalFormatting ([bool]$d.ChkSkipCondFmt.Checked) `
+                -IncludeSheets $inc)
+    }.GetNewClosure()
+
+    $d.SetEditingEnabled = {
+        param([bool]$Enabled)
+        $d.GrpFiles.Enabled = $Enabled
+        $d.GrpSheets.Enabled = $Enabled
+        $d.GrpSkip.Enabled = $Enabled
+        $d.GrpDepth.Enabled = ($Enabled -and $d.SheetCheckBoxes['Tree'].Checked)
+        $d.BtnCancel.Enabled = (-not $Enabled)
+    }.GetNewClosure()
+
+    $d.SyncControlsFromState = {
+        $treeEnabled = [bool]$d.SheetCheckBoxes['Tree'].Checked
+        $d.ChkSkipTree.Checked = (-not $treeEnabled)
+        $d.GrpDepth.Enabled = ((-not $d.State.IsRunning) -and $treeEnabled)
+        $d.NumMaxDepth.Enabled = $d.RbDepthLimit.Checked
+
+        $d.ChkSkipDeleteTargets.Checked = ((-not [bool]$d.SheetCheckBoxes['DeleteFiles'].Checked) -and (-not [bool]$d.SheetCheckBoxes['DeleteDirs'].Checked))
+
+        if ($d.ChkSkipAnalytics.Checked) {
+            $d.SheetCheckBoxes['Analysis'].Checked = $false
+            $d.SheetCheckBoxes['Analysis'].Enabled = $false
+        }
+        else {
+            $d.SheetCheckBoxes['Analysis'].Enabled = $true
+        }
+    }.GetNewClosure()
+
+    $d.UpdateEstimateDisplay = {
+        $options = & $d.GetCurrentOptions
+        $preview = $d.State.Preview
+        if ($null -eq $preview) {
+            foreach ($def in (Get-ExportSheetCatalog)) {
+                $d.SheetCheckBoxes[$def.Key].Text = $def.Name
+            }
+            $d.LblDepthPreview.Text = 'ディレクトリ構造 出力対象: -'
+            $d.LblEstDuration.Text = '-'
+            $d.LblEstDuration.ForeColor = $d.Navy
+            $d.LblEstCounts.Text = '出力シート: - / 対象行: -'
+            $d.PnlEstimate.BackColor = $d.NormalBannerBg
+            if ($d.State.IsScanning) {
+                $d.LblEstAdvice.Text = 'レポートファイルをスキャンして行数・階層数と予定時間を計算しています...'
+                $d.LblEstAdvice.ForeColor = $d.Navy
+            }
+            else {
+                $d.LblEstAdvice.Text = 'レポートファイルを選択すると、階層数・行数と処理時間の目安を表示します。'
+                $d.LblEstAdvice.ForeColor = $d.TextColor
+            }
+            $d.BtnStart.Enabled = $false
+            $d.State.LastEstimate = $null
+            return
+        }
+
+        $est = Get-EstimatedExportDuration -Preview $preview -Options $options
+        $d.State.LastEstimate = $est
+
+        foreach ($def in (Get-ExportSheetCatalog)) {
+            $se = $est.SheetEstimates[$def.Key]
+            $labelText = $def.Name
+            switch ($def.Key) {
+                'Tree' {
+                    $labelText = ('{0} ({1} 行 / {2})' -f $def.Name, $se.RowCount.ToString('#,##0'), $se.FormattedSeconds)
+                }
+                'DeleteFiles' {
+                    $labelText = ('{0} ({1} 件 / {2})' -f $def.Name, $se.RowCount.ToString('#,##0'), $se.FormattedSeconds)
+                }
+                'DeleteDirs' {
+                    $labelText = ('{0} ({1} 件 / {2})' -f $def.Name, $se.RowCount.ToString('#,##0'), $se.FormattedSeconds)
+                }
+                default {
+                    $labelText = ('{0} ({1})' -f $def.Name, $se.FormattedSeconds)
+                }
+            }
+            $d.SheetCheckBoxes[$def.Key].Text = $labelText
+        }
+
+        if (-not [bool]$options.IncludeSheets['Tree']) {
+            $d.LblDepthPreview.Text = 'ディレクトリ構造 出力対象: スキップ設定（出力しません）'
+            $d.LblDepthPreview.ForeColor = $d.MutedText
+        }
+        elseif ($preview.InventoryEntryCount -eq 0) {
+            $d.LblDepthPreview.Text = 'ディレクトリ構造 出力対象: 0 行（元レポートに構造データなし）'
+            $d.LblDepthPreview.ForeColor = $d.MutedText
+        }
+        else {
+            $pctTree = Format-PercentText $est.TreeRowCount $preview.InventoryEntryCount
+            $depthNote = ''
+            if ($null -ne $preview.ReportMaxDepth) {
+                $depthNote = " / 元レポート上限: 深さ $($preview.ReportMaxDepth)"
+            }
+            elseif ($preview.MaxObservedDepth -ge 0) {
+                $depthNote = " / 最大深さ: $($preview.MaxObservedDepth)"
+            }
+            $d.LblDepthPreview.Text = ('出力対象: {0} / {1} 行 ({2}){3}' -f $est.TreeRowCount.ToString('#,##0'), $preview.InventoryEntryCount.ToString('#,##0'), $pctTree, $depthNote)
+            $d.LblDepthPreview.ForeColor = $(if ($est.TreeRowCount -ge 30000) { $d.WarnColor } else { $d.Navy })
+        }
+
+        $d.LblEstDuration.Text = $est.FormattedDuration
+        $d.LblEstCounts.Text = ('出力シート: {0} / 9 件  |  出力予定行数: 約 {1} 行' -f $est.EnabledSheetCount, $est.TotalWrittenRows.ToString('#,##0'))
+        $d.LblEstAdvice.Text = $est.Recommendation
+        switch ($est.Severity) {
+            'Blocked' {
+                $d.PnlEstimate.BackColor = $d.HeavyBannerBg
+                $d.LblEstDuration.ForeColor = $d.WarnColor
+                $d.LblEstAdvice.ForeColor = $d.WarnColor
+            }
+            'Heavy' {
+                $d.PnlEstimate.BackColor = $d.HeavyBannerBg
+                $d.LblEstDuration.ForeColor = $d.WarnColor
+                $d.LblEstAdvice.ForeColor = $d.WarnColor
+            }
+            'Warning' {
+                $d.PnlEstimate.BackColor = $d.WarnBannerBg
+                $d.LblEstDuration.ForeColor = $d.AmberColor
+                $d.LblEstAdvice.ForeColor = $d.AmberColor
+            }
+            default {
+                $d.PnlEstimate.BackColor = $d.NormalBannerBg
+                $d.LblEstDuration.ForeColor = $d.Navy
+                $d.LblEstAdvice.ForeColor = $d.TextColor
+            }
+        }
+        $d.BtnStart.Enabled = ((-not $d.State.IsRunning) -and (-not $d.State.IsScanning) -and ($est.Severity -ne 'Blocked') -and (-not [string]::IsNullOrWhiteSpace($d.TxtInput.Text)))
+    }.GetNewClosure()
+
+    $d.ApplyLoadedPreview = {
+        param($PreviewObj)
+        $d.State.Preview = $PreviewObj
+        $d.State.IsScanning = $false
+        $sizeText = Format-ByteSize $PreviewObj.FileSizeBytes
+        $depthText = $(if ($PreviewObj.MaxObservedDepth -ge 0) { [string]$PreviewObj.MaxObservedDepth } else { '-' })
+        $reportLimitText = $(if ($null -ne $PreviewObj.ReportMaxDepth) { " (元制限: $($PreviewObj.ReportMaxDepth))" } else { '' })
+        $d.LblFileSummary.Text = ('サイズ: {0} / 総行数: {1} 行 / 構造行: {2} 行 (最大深さ: {3}{4}) / 削除ファイル: {5} 件 / 削除ディレクトリ: {6} 件' -f `
+                $sizeText, `
+                $PreviewObj.TotalLines.ToString('#,##0'), `
+                $PreviewObj.InventoryEntryCount.ToString('#,##0'), `
+                $depthText, `
+                $reportLimitText, `
+                $PreviewObj.DeleteFileCount.ToString('#,##0'), `
+                $PreviewObj.DeleteDirCount.ToString('#,##0'))
+        $d.LblFileSummary.ForeColor = $d.TextColor
+
+        $d.State.SuppressEvents = $true
+        try {
+            if ($PreviewObj.MaxObservedDepth -ge 0) {
+                $d.NumMaxDepth.Maximum = [Math]::Max(99, [int]$PreviewObj.MaxObservedDepth)
+            }
+            & $d.SyncControlsFromState
+        }
+        finally {
+            $d.State.SuppressEvents = $false
+        }
+        & $d.UpdateEstimateDisplay
+        if (-not $d.State.IsRunning) {
+            $d.LblStatus.Text = '設定を確認して「Excel作成開始」を押してください。'
+        }
+    }.GetNewClosure()
+
+    $d.DisposeScanWorker = {
+        $d.ScanTimer.Stop()
+        if ($null -ne $d.State.ScanPowerShell) {
+            try { $d.State.ScanPowerShell.Dispose() } catch {}
+            $d.State.ScanPowerShell = $null
+        }
+        if ($null -ne $d.State.ScanRunspace) {
+            try { $d.State.ScanRunspace.Close() } catch {}
+            try { $d.State.ScanRunspace.Dispose() } catch {}
+            $d.State.ScanRunspace = $null
+        }
+        $d.State.ScanAsync = $null
+    }.GetNewClosure()
+
+    $d.LoadInputFile = {
+        param(
+            [string]$Path,
+            [bool]$ForceSync = $false
+        )
+        & $d.DisposeScanWorker
+        $d.State.ScanSeq++
+        $seq = $d.State.ScanSeq
+        $d.State.Preview = $null
+
+        if ([string]::IsNullOrWhiteSpace($Path)) {
+            $d.State.IsScanning = $false
+            $d.LblFileSummary.Text = 'レポート (.txt) を「参照...」で選択するか、この画面へドラッグ＆ドロップしてください。'
+            $d.LblFileSummary.ForeColor = $d.MutedText
+            & $d.UpdateEstimateDisplay
+            return
+        }
+        if (-not (Test-Path -LiteralPath $Path -PathType Leaf)) {
+            $d.State.IsScanning = $false
+            $d.LblFileSummary.Text = "ファイルが見つかりません: $Path"
+            $d.LblFileSummary.ForeColor = $d.WarnColor
+            & $d.UpdateEstimateDisplay
+            return
+        }
+        $fullPath = [System.IO.Path]::GetFullPath($Path)
+        $d.State.SuppressEvents = $true
+        try {
+            $d.TxtInput.Text = $fullPath
+            if (-not $d.State.OutputEditedManually -or [string]::IsNullOrWhiteSpace($d.TxtOutput.Text)) {
+                $dir = [System.IO.Path]::GetDirectoryName($fullPath)
+                $base = [System.IO.Path]::GetFileNameWithoutExtension($fullPath)
+                $d.TxtOutput.Text = Join-Path $dir ($base + '.xlsx')
+                $d.State.OutputEditedManually = $false
+            }
+        }
+        finally {
+            $d.State.SuppressEvents = $false
+        }
+
+        $fileInfo = New-Object System.IO.FileInfo $fullPath
+        if ($ForceSync -or $fileInfo.Length -lt 2097152) {
+            try {
+                $preview = Get-CleanupReportPreview -Path $fullPath
+                & $d.ApplyLoadedPreview $preview
+            }
+            catch {
+                $d.State.IsScanning = $false
+                $d.LblFileSummary.Text = 'ファイル読み込みエラー: ' + $_.Exception.Message
+                $d.LblFileSummary.ForeColor = $d.WarnColor
+                & $d.UpdateEstimateDisplay
+            }
+            return
+        }
+
+        # 大容量ファイルはバックグラウンド Runspace でスキャンし、UI を固めない
+        $d.State.IsScanning = $true
+        $d.State.ScanActiveSeq = $seq
+        $d.State.ScanTargetPath = $fullPath
+        $d.LblFileSummary.Text = ('大容量レポート ({0}) をスキャンしています...' -f (Format-ByteSize $fileInfo.Length))
+        $d.LblFileSummary.ForeColor = $d.Navy
+        & $d.UpdateEstimateDisplay
+
+        $rs = [runspacefactory]::CreateRunspace()
+        $rs.ApartmentState = [System.Threading.ApartmentState]::STA
+        $rs.ThreadOptions = [System.Management.Automation.Runspaces.PSThreadOptions]::ReuseThread
+        $rs.Open()
+        $ps = [powershell]::Create()
+        $ps.Runspace = $rs
+        [void]$ps.AddScript({
+            param($ScriptPath, $TargetPath)
+            Set-StrictMode -Version 2.0
+            $ErrorActionPreference = 'Stop'
+            . $ScriptPath
+            return (Get-CleanupReportPreview -Path $TargetPath)
+        }).AddArgument($d.ConverterScriptPath).AddArgument($fullPath)
+        $d.State.ScanRunspace = $rs
+        $d.State.ScanPowerShell = $ps
+        $d.State.ScanAsync = $ps.BeginInvoke()
+        $d.ScanTimer.Start()
+    }.GetNewClosure()
+
+    $scanTimer.Add_Tick({
+        if ($null -eq $d.State.ScanAsync -or (-not $d.State.ScanAsync.IsCompleted)) {
+            return
+        }
+        $seq = $d.State.ScanActiveSeq
+        $ps = $d.State.ScanPowerShell
+        $async = $d.State.ScanAsync
+        $previewObj = $null
+        $scanError = ''
+        try {
+            $res = $ps.EndInvoke($async)
+            if ($null -ne $res -and $res.Count -gt 0) {
+                $previewObj = $res[$res.Count - 1]
+            }
+            if ($ps.HadErrors -and $ps.Streams.Error.Count -gt 0) {
+                $scanError = [string]$ps.Streams.Error[0].Exception.Message
+            }
+        }
+        catch {
+            $scanError = [string]$_.Exception.Message
+        }
+        finally {
+            & $d.DisposeScanWorker
+        }
+        if ($seq -ne $d.State.ScanSeq) {
+            return
+        }
+        if (-not [string]::IsNullOrEmpty($scanError) -or $null -eq $previewObj) {
+            $d.State.IsScanning = $false
+            $d.LblFileSummary.Text = 'スキャン失敗: ' + $(if ($scanError) { $scanError } else { 'レポートを読み取れませんでした。' })
+            $d.LblFileSummary.ForeColor = $d.WarnColor
+            & $d.UpdateEstimateDisplay
+            return
+        }
+        & $d.ApplyLoadedPreview $previewObj
+    }.GetNewClosure())
+
+    $d.DisposeExportWorker = {
+        $d.ExportTimer.Stop()
+        if ($null -ne $d.State.ExportPowerShell) {
+            try {
+                if ($null -ne $d.State.ExportAsync -and $d.State.ExportAsync.IsCompleted) {
+                    [void]$d.State.ExportPowerShell.EndInvoke($d.State.ExportAsync)
+                }
+            }
+            catch {}
+            try { $d.State.ExportPowerShell.Dispose() } catch {}
+            $d.State.ExportPowerShell = $null
+        }
+        if ($null -ne $d.State.ExportRunspace) {
+            try { $d.State.ExportRunspace.Close() } catch {}
+            try { $d.State.ExportRunspace.Dispose() } catch {}
+            $d.State.ExportRunspace = $null
+        }
+        $d.State.ExportAsync = $null
+    }.GetNewClosure()
+
+    $d.StartExport = {
+        if ($d.State.IsRunning -or $d.State.IsScanning) {
+            return
+        }
+        $inputPath = $d.TxtInput.Text.Trim()
+        $outputPath = $d.TxtOutput.Text.Trim()
+        if ([string]::IsNullOrWhiteSpace($inputPath) -or -not (Test-Path -LiteralPath $inputPath -PathType Leaf)) {
+            if (-not $d.State.SuppressMessageBoxes) {
+                [System.Windows.Forms.MessageBox]::Show($d.Form, '有効な入力レポートファイル (.txt) を指定してください。', '入力エラー', [System.Windows.Forms.MessageBoxButtons]::OK, [System.Windows.Forms.MessageBoxIcon]::Warning) | Out-Null
+            }
+            return
+        }
+        if ([string]::IsNullOrWhiteSpace($outputPath)) {
+            $dir = [System.IO.Path]::GetDirectoryName([System.IO.Path]::GetFullPath($inputPath))
+            $base = [System.IO.Path]::GetFileNameWithoutExtension($inputPath)
+            $outputPath = Join-Path $dir ($base + '.xlsx')
+            $d.TxtOutput.Text = $outputPath
+        }
+        $options = & $d.GetCurrentOptions
+        if ($null -ne $d.State.LastEstimate -and $d.State.LastEstimate.Severity -eq 'Blocked') {
+            if (-not $d.State.SuppressMessageBoxes) {
+                [System.Windows.Forms.MessageBox]::Show($d.Form, $d.State.LastEstimate.Recommendation, '出力設定の確認', [System.Windows.Forms.MessageBoxButtons]::OK, [System.Windows.Forms.MessageBoxIcon]::Warning) | Out-Null
+            }
+            return
+        }
+
+        $d.State.IsRunning = $true
+        $d.BtnStart.Enabled = $false
+        $d.BtnOpenExcel.Enabled = $false
+        $d.BtnOpenFolder.Enabled = $false
+        & $d.SetEditingEnabled $false
+        $d.ProgressBar.Value = 0
+        $d.LblPercent.Text = '0%'
+        $d.LblStatus.ForeColor = $d.Navy
+        $d.LblStatus.Text = '処理を開始しています...'
+        $d.TxtLog.Clear()
+        & $d.AppendLog ('[{0}] Excel変換を開始します。予定時間: {1}' -f (Get-Date -Format 'HH:mm:ss'), $(if ($null -ne $d.State.LastEstimate) { $d.State.LastEstimate.FormattedDuration } else { '-' }))
+
+        $syncState = [hashtable]::Synchronized(@{
+                Percent         = 0
+                Status          = '処理を開始しています...'
+                CancelRequested = $false
+                Completed       = $false
+                Cancelled       = $false
+                Succeeded       = $false
+                OutputFile      = ''
+                ErrorMessage    = ''
+                Logs            = [System.Collections.Queue]::Synchronized((New-Object System.Collections.Queue))
+            })
+        $d.State.ExportSyncState = $syncState
+        $d.State.ExportEstSeconds = $(if ($null -ne $d.State.LastEstimate) { [double]$d.State.LastEstimate.TotalSeconds } else { 15.0 })
+        $d.State.ExportStopwatch = [System.Diagnostics.Stopwatch]::StartNew()
+
+        $rs = [runspacefactory]::CreateRunspace()
+        $rs.ApartmentState = [System.Threading.ApartmentState]::STA
+        $rs.ThreadOptions = [System.Management.Automation.Runspaces.PSThreadOptions]::ReuseThread
+        $rs.Open()
+        $ps = [powershell]::Create()
+        $ps.Runspace = $rs
+        [void]$ps.AddScript({
+            param($ScriptPath, $InFile, $OutFile, $ExportOpts, $Sync)
+            Set-StrictMode -Version 2.0
+            $ErrorActionPreference = 'Stop'
+            try {
+                . $ScriptPath
+                $written = Export-CleanupReportToExcel -InputFile $InFile -OutputFile $OutFile -Options $ExportOpts -ProgressState $Sync
+                $Sync['OutputFile'] = [string]$written
+                $Sync['Percent'] = 100
+                $Sync['Succeeded'] = $true
+            }
+            catch [System.OperationCanceledException] {
+                $Sync['Cancelled'] = $true
+                $Sync['Status'] = '処理を中止しました。'
+                $Sync['Logs'].Enqueue(('[{0}] ユーザーにより処理が中止されました。' -f (Get-Date -Format 'HH:mm:ss')))
+            }
+            catch {
+                $Sync['ErrorMessage'] = [string]$_.Exception.Message
+                $Sync['Status'] = 'エラーが発生しました。'
+                $Sync['Logs'].Enqueue(('[{0}] [ERROR] {1}' -f (Get-Date -Format 'HH:mm:ss'), $_.Exception.Message))
+            }
+            finally {
+                $Sync['Completed'] = $true
+            }
+        }).AddArgument($d.ConverterScriptPath).AddArgument($inputPath).AddArgument($outputPath).AddArgument($options).AddArgument($syncState)
+
+        $d.State.ExportRunspace = $rs
+        $d.State.ExportPowerShell = $ps
+        $d.State.ExportAsync = $ps.BeginInvoke()
+        $d.ExportTimer.Start()
+    }.GetNewClosure()
+
+    $exportTimer.Add_Tick({
+        $sync = $d.State.ExportSyncState
+        if ($null -eq $sync) { return }
+        $logs = $sync['Logs']
+        while ($logs.Count -gt 0) {
+            try {
+                $line = [string]$logs.Dequeue()
+                & $d.AppendLog $line
+            }
+            catch {
+                break
+            }
+        }
+        $pct = [Math]::Min(100, [Math]::Max(0, [int]$sync['Percent']))
+        $d.ProgressBar.Value = $pct
+        $d.LblPercent.Text = ('{0}%' -f $pct)
+
+        $elapsed = $d.State.ExportStopwatch.Elapsed
+        $elapsedText = Format-ElapsedClock -Elapsed $elapsed
+        if (-not [bool]$sync['Completed']) {
+            $etaText = ''
+            if ($pct -ge 5 -and $pct -lt 100 -and $elapsed.TotalSeconds -ge 1.0) {
+                $rateRem = ($elapsed.TotalSeconds * (100 - $pct)) / [double]$pct
+                $estRem = [Math]::Max(0.0, $d.State.ExportEstSeconds - $elapsed.TotalSeconds)
+                $weight = [Math]::Min(1.0, [double]$pct / 40.0)
+                $blended = ($rateRem * $weight) + ($estRem * (1.0 - $weight))
+                $etaText = ' / 残り目安 ' + (Format-DurationJa -Seconds $blended)
+            }
+            $d.LblStatus.Text = ('{0}  （経過 {1}{2}）' -f [string]$sync['Status'], $elapsedText, $etaText)
+            return
+        }
+
+        $d.State.ExportStopwatch.Stop()
+        & $d.DisposeExportWorker
+        $d.State.IsRunning = $false
+        & $d.SetEditingEnabled $true
+
+        if ([bool]$sync['Succeeded']) {
+            $d.ProgressBar.Value = 100
+            $d.LblPercent.Text = '100%'
+            $d.State.LastWrittenFile = [string]$sync['OutputFile']
+            $d.State.AnySucceeded = $true
+            $d.LblStatus.ForeColor = $d.Navy
+            $d.LblStatus.Text = ('完了しました（所要 {0}）: {1}' -f $elapsedText, $d.State.LastWrittenFile)
+            $d.BtnOpenExcel.Enabled = (Test-Path -LiteralPath $d.State.LastWrittenFile -PathType Leaf)
+            $d.BtnOpenFolder.Enabled = $d.BtnOpenExcel.Enabled
+        }
+        elseif ([bool]$sync['Cancelled']) {
+            $d.LblStatus.ForeColor = $d.AmberColor
+            $d.LblStatus.Text = ('処理を中止しました（経過 {0}）。設定を変更して再実行できます。' -f $elapsedText)
+        }
+        else {
+            $errMsg = [string]$sync['ErrorMessage']
+            $d.LblStatus.ForeColor = $d.WarnColor
+            $d.LblStatus.Text = 'エラー: ' + $errMsg
+            if (-not $d.State.SuppressMessageBoxes) {
+                [System.Windows.Forms.MessageBox]::Show($d.Form, $errMsg, '変換エラー', [System.Windows.Forms.MessageBoxButtons]::OK, [System.Windows.Forms.MessageBoxIcon]::Error) | Out-Null
+            }
+        }
+        & $d.UpdateEstimateDisplay
+    }.GetNewClosure())
+
+    # --- イベントハンドラ ---
+    $btnBrowseInput.Add_Click({
+        $dlg = New-Object System.Windows.Forms.OpenFileDialog
+        $dlg.Title = 'ログクリーンアップのレポートを選択'
+        $dlg.Filter = 'テキスト (*.txt)|*.txt|すべてのファイル (*.*)|*.*'
+        $dlg.CheckFileExists = $true
+        $dlg.Multiselect = $false
+        if (-not [string]::IsNullOrWhiteSpace($d.TxtInput.Text)) {
+            $existingDir = [System.IO.Path]::GetDirectoryName($d.TxtInput.Text)
+            if (-not [string]::IsNullOrWhiteSpace($existingDir) -and (Test-Path -LiteralPath $existingDir)) {
+                $dlg.InitialDirectory = $existingDir
+            }
+        }
+        elseif (-not [string]::IsNullOrWhiteSpace($d.ConverterRoot) -and (Test-Path -LiteralPath $d.ConverterRoot)) {
+            $dlg.InitialDirectory = $d.ConverterRoot
+        }
+        try {
+            if ($dlg.ShowDialog($d.Form) -eq [System.Windows.Forms.DialogResult]::OK) {
+                $d.State.OutputEditedManually = $false
+                & $d.LoadInputFile $dlg.FileName $false
+            }
+        }
+        finally {
+            $dlg.Dispose()
+        }
+    }.GetNewClosure())
+
+    $btnReload.Add_Click({
+        if (-not [string]::IsNullOrWhiteSpace($d.TxtInput.Text)) {
+            & $d.LoadInputFile $d.TxtInput.Text.Trim() $false
+        }
+    }.GetNewClosure())
+
+    $btnBrowseOutput.Add_Click({
+        $dlg = New-Object System.Windows.Forms.SaveFileDialog
+        $dlg.Title = 'Excel ファイルの保存先を指定'
+        $dlg.Filter = 'Excel ブック (*.xlsx)|*.xlsx'
+        $dlg.DefaultExt = 'xlsx'
+        $dlg.OverwritePrompt = $true
+        if (-not [string]::IsNullOrWhiteSpace($d.TxtOutput.Text)) {
+            $outDir = [System.IO.Path]::GetDirectoryName($d.TxtOutput.Text)
+            if (-not [string]::IsNullOrWhiteSpace($outDir) -and (Test-Path -LiteralPath $outDir)) {
+                $dlg.InitialDirectory = $outDir
+            }
+            $dlg.FileName = [System.IO.Path]::GetFileName($d.TxtOutput.Text)
+        }
+        try {
+            if ($dlg.ShowDialog($d.Form) -eq [System.Windows.Forms.DialogResult]::OK) {
+                $d.State.SuppressEvents = $true
+                try {
+                    $d.TxtOutput.Text = $dlg.FileName
+                    $d.State.OutputEditedManually = $true
+                }
+                finally {
+                    $d.State.SuppressEvents = $false
+                }
+            }
+        }
+        finally {
+            $dlg.Dispose()
+        }
+    }.GetNewClosure())
+
+    $txtOutput.Add_TextChanged({
+        if ($d.State.SuppressEvents) { return }
+        $d.State.OutputEditedManually = $true
+    }.GetNewClosure())
+
+    $form.Add_DragEnter({
+        param($sender, $e)
+        if (-not $d.State.IsRunning -and $e.Data.GetDataPresent([System.Windows.Forms.DataFormats]::FileDrop)) {
+            $e.Effect = [System.Windows.Forms.DragDropEffects]::Copy
+        }
+        else {
+            $e.Effect = [System.Windows.Forms.DragDropEffects]::None
+        }
+    }.GetNewClosure())
+
+    $form.Add_DragDrop({
+        param($sender, $e)
+        if ($d.State.IsRunning) { return }
+        $files = $e.Data.GetData([System.Windows.Forms.DataFormats]::FileDrop)
+        if ($null -ne $files -and $files.Length -gt 0) {
+            $d.State.OutputEditedManually = $false
+            & $d.LoadInputFile ([string]$files[0]) $false
+        }
+    }.GetNewClosure())
+
+    foreach ($key in @($sheetCheckBoxes.Keys)) {
+        $sheetCheckBoxes[$key].Add_CheckedChanged({
+            if ($d.State.SuppressEvents) { return }
+            $d.State.SuppressEvents = $true
+            try {
+                & $d.SyncControlsFromState
+            }
+            finally {
+                $d.State.SuppressEvents = $false
+            }
+            & $d.UpdateEstimateDisplay
+        }.GetNewClosure())
+    }
+
+    $btnSelectAllSheets.Add_Click({
+        $d.State.SuppressEvents = $true
+        try {
+            $d.ChkSkipAnalytics.Checked = $false
+            foreach ($key in @($d.SheetCheckBoxes.Keys)) {
+                $d.SheetCheckBoxes[$key].Checked = $true
+            }
+            & $d.SyncControlsFromState
+        }
+        finally {
+            $d.State.SuppressEvents = $false
+        }
+        & $d.UpdateEstimateDisplay
+    }.GetNewClosure())
+
+    $btnSelectMinimalSheets.Add_Click({
+        $d.State.SuppressEvents = $true
+        try {
+            foreach ($key in @($d.SheetCheckBoxes.Keys)) {
+                $d.SheetCheckBoxes[$key].Checked = ($key -eq 'Overview' -or $key -eq 'Services' -or $key -eq 'Disk' -or $key -eq 'Result')
+            }
+            & $d.SyncControlsFromState
+        }
+        finally {
+            $d.State.SuppressEvents = $false
+        }
+        & $d.UpdateEstimateDisplay
+    }.GetNewClosure())
+
+    $btnClearAllSheets.Add_Click({
+        $d.State.SuppressEvents = $true
+        try {
+            foreach ($key in @($d.SheetCheckBoxes.Keys)) {
+                $d.SheetCheckBoxes[$key].Checked = $false
+            }
+            & $d.SyncControlsFromState
+        }
+        finally {
+            $d.State.SuppressEvents = $false
+        }
+        & $d.UpdateEstimateDisplay
+    }.GetNewClosure())
+
+    $rbDepthUnlimited.Add_CheckedChanged({
+        if ($d.State.SuppressEvents) { return }
+        $d.State.SuppressEvents = $true
+        try {
+            $d.NumMaxDepth.Enabled = $d.RbDepthLimit.Checked
+        }
+        finally {
+            $d.State.SuppressEvents = $false
+        }
+        & $d.UpdateEstimateDisplay
+    }.GetNewClosure())
+
+    $rbDepthLimit.Add_CheckedChanged({
+        if ($d.State.SuppressEvents) { return }
+        $d.State.SuppressEvents = $true
+        try {
+            $d.NumMaxDepth.Enabled = $d.RbDepthLimit.Checked
+        }
+        finally {
+            $d.State.SuppressEvents = $false
+        }
+        & $d.UpdateEstimateDisplay
+    }.GetNewClosure())
+
+    $numMaxDepth.Add_ValueChanged({
+        if ($d.State.SuppressEvents) { return }
+        & $d.UpdateEstimateDisplay
+    }.GetNewClosure())
+
+    $chkTreeDirsOnly.Add_CheckedChanged({
+        if ($d.State.SuppressEvents) { return }
+        & $d.UpdateEstimateDisplay
+    }.GetNewClosure())
+
+    $chkSkipTree.Add_CheckedChanged({
+        if ($d.State.SuppressEvents) { return }
+        $d.State.SuppressEvents = $true
+        try {
+            $d.SheetCheckBoxes['Tree'].Checked = (-not $d.ChkSkipTree.Checked)
+            & $d.SyncControlsFromState
+        }
+        finally {
+            $d.State.SuppressEvents = $false
+        }
+        & $d.UpdateEstimateDisplay
+    }.GetNewClosure())
+
+    $chkSkipDeleteTargets.Add_CheckedChanged({
+        if ($d.State.SuppressEvents) { return }
+        $d.State.SuppressEvents = $true
+        try {
+            $includeTargets = (-not $d.ChkSkipDeleteTargets.Checked)
+            $d.SheetCheckBoxes['DeleteFiles'].Checked = $includeTargets
+            $d.SheetCheckBoxes['DeleteDirs'].Checked = $includeTargets
+            & $d.SyncControlsFromState
+        }
+        finally {
+            $d.State.SuppressEvents = $false
+        }
+        & $d.UpdateEstimateDisplay
+    }.GetNewClosure())
+
+    $chkSkipAnalytics.Add_CheckedChanged({
+        if ($d.State.SuppressEvents) { return }
+        $d.State.SuppressEvents = $true
+        try {
+            if (-not $d.ChkSkipAnalytics.Checked) {
+                $d.SheetCheckBoxes['Analysis'].Enabled = $true
+                $d.SheetCheckBoxes['Analysis'].Checked = $true
+            }
+            & $d.SyncControlsFromState
+        }
+        finally {
+            $d.State.SuppressEvents = $false
+        }
+        & $d.UpdateEstimateDisplay
+    }.GetNewClosure())
+
+    $chkSkipPageSetup.Add_CheckedChanged({
+        if ($d.State.SuppressEvents) { return }
+        & $d.UpdateEstimateDisplay
+    }.GetNewClosure())
+
+    $chkSkipCondFmt.Add_CheckedChanged({
+        if ($d.State.SuppressEvents) { return }
+        & $d.UpdateEstimateDisplay
+    }.GetNewClosure())
+
+    $btnPresetStandard.Add_Click({
+        $d.State.SuppressEvents = $true
+        try {
+            foreach ($key in @($d.SheetCheckBoxes.Keys)) {
+                $d.SheetCheckBoxes[$key].Checked = $true
+            }
+            $d.RbDepthUnlimited.Checked = $true
+            $d.ChkTreeDirsOnly.Checked = $false
+            $d.ChkSkipAnalytics.Checked = $false
+            $d.ChkSkipPageSetup.Checked = $false
+            $d.ChkSkipCondFmt.Checked = $false
+            & $d.SyncControlsFromState
+        }
+        finally {
+            $d.State.SuppressEvents = $false
+        }
+        & $d.UpdateEstimateDisplay
+    }.GetNewClosure())
+
+    $btnPresetLight.Add_Click({
+        $d.State.SuppressEvents = $true
+        try {
+            foreach ($key in @($d.SheetCheckBoxes.Keys)) {
+                $d.SheetCheckBoxes[$key].Checked = $true
+            }
+            $d.RbDepthLimit.Checked = $true
+            $d.NumMaxDepth.Value = [Math]::Min([int]$d.NumMaxDepth.Maximum, 4)
+            $d.ChkTreeDirsOnly.Checked = $false
+            $d.ChkSkipAnalytics.Checked = $false
+            $d.ChkSkipPageSetup.Checked = $true
+            $d.ChkSkipCondFmt.Checked = $false
+            & $d.SyncControlsFromState
+        }
+        finally {
+            $d.State.SuppressEvents = $false
+        }
+        & $d.UpdateEstimateDisplay
+    }.GetNewClosure())
+
+    $btnPresetFast.Add_Click({
+        $d.State.SuppressEvents = $true
+        try {
+            foreach ($key in @($d.SheetCheckBoxes.Keys)) {
+                $d.SheetCheckBoxes[$key].Checked = ($key -ne 'Tree' -and $key -ne 'Analysis')
+            }
+            $d.ChkSkipAnalytics.Checked = $true
+            $d.ChkSkipPageSetup.Checked = $true
+            $d.ChkSkipCondFmt.Checked = $true
+            & $d.SyncControlsFromState
+        }
+        finally {
+            $d.State.SuppressEvents = $false
+        }
+        & $d.UpdateEstimateDisplay
+    }.GetNewClosure())
+
+    $btnStart.Add_Click({
+        & $d.StartExport
+    }.GetNewClosure())
+
+    $btnCancel.Add_Click({
+        if ($d.State.IsRunning -and $null -ne $d.State.ExportSyncState) {
+            $d.State.ExportSyncState['CancelRequested'] = $true
+            $d.BtnCancel.Enabled = $false
+            $d.LblStatus.ForeColor = $d.AmberColor
+            $d.LblStatus.Text = '中止を要求しています... (Excel を安全に終了中)'
+            & $d.AppendLog ('[{0}] 中止要求を受け付けました。安全に終了しています...' -f (Get-Date -Format 'HH:mm:ss'))
+        }
+    }.GetNewClosure())
+
+    $btnOpenExcel.Add_Click({
+        if (-not [string]::IsNullOrWhiteSpace($d.State.LastWrittenFile) -and (Test-Path -LiteralPath $d.State.LastWrittenFile -PathType Leaf)) {
+            try {
+                Start-Process -FilePath $d.State.LastWrittenFile
+            }
+            catch {
+                if (-not $d.State.SuppressMessageBoxes) {
+                    [System.Windows.Forms.MessageBox]::Show($d.Form, ('ファイルを開けませんでした: ' + $_.Exception.Message), 'エラー', [System.Windows.Forms.MessageBoxButtons]::OK, [System.Windows.Forms.MessageBoxIcon]::Error) | Out-Null
+                }
+            }
+        }
+    }.GetNewClosure())
+
+    $btnOpenFolder.Add_Click({
+        if (-not [string]::IsNullOrWhiteSpace($d.State.LastWrittenFile) -and (Test-Path -LiteralPath $d.State.LastWrittenFile -PathType Leaf)) {
+            try {
+                Start-Process -FilePath 'explorer.exe' -ArgumentList ('/select,"{0}"' -f $d.State.LastWrittenFile)
+            }
+            catch {
+            }
+        }
+    }.GetNewClosure())
+
+    $btnClose.Add_Click({
+        $d.Form.Close()
+    }.GetNewClosure())
+
+    $form.Add_FormClosing({
+        param($sender, $e)
+        if ($d.State.IsRunning -and $null -ne $d.State.ExportSyncState) {
+            if (-not $d.State.SuppressMessageBoxes) {
+                $ans = [System.Windows.Forms.MessageBox]::Show(
+                    $d.Form,
+                    '現在 Excel ファイルを作成中です。処理を中止して閉じますか？',
+                    '確認',
+                    [System.Windows.Forms.MessageBoxButtons]::YesNo,
+                    [System.Windows.Forms.MessageBoxIcon]::Question
+                )
+                if ($ans -ne [System.Windows.Forms.DialogResult]::Yes) {
+                    $e.Cancel = $true
+                    return
+                }
+            }
+            $d.State.ExportSyncState['CancelRequested'] = $true
+            $waitSw = [System.Diagnostics.Stopwatch]::StartNew()
+            while (-not [bool]$d.State.ExportSyncState['Completed'] -and $waitSw.ElapsedMilliseconds -lt 10000) {
+                [System.Windows.Forms.Application]::DoEvents()
+                Start-Sleep -Milliseconds 50
+            }
+            & $d.DisposeExportWorker
+            $d.State.IsRunning = $false
+        }
+        & $d.DisposeScanWorker
+    }.GetNewClosure())
+
+    # --- 初期値の反映 ---
+    $d.State.SuppressEvents = $true
+    try {
+        if (-not [string]::IsNullOrWhiteSpace($InitialOutputFile)) {
+            $d.TxtOutput.Text = $InitialOutputFile
+        }
+        & $d.SyncControlsFromState
+    }
+    finally {
+        $d.State.SuppressEvents = $false
+    }
+    if (-not [string]::IsNullOrWhiteSpace($InitialInputFile)) {
+        & $d.LoadInputFile $InitialInputFile $true
+    }
+    else {
+        & $d.UpdateEstimateDisplay
+    }
+
+    $disposeAll = {
+        & $d.DisposeExportWorker
+        & $d.DisposeScanWorker
+        $d.ExportTimer.Dispose()
+        $d.ScanTimer.Dispose()
+        $d.Form.Dispose()
+        $d.BaseFont.Dispose()
+        $d.BoldFont.Dispose()
+        $d.SmallFont.Dispose()
+        $d.TitleFont.Dispose()
+        $d.BigEstFont.Dispose()
+        $d.PctFont.Dispose()
+    }.GetNewClosure()
+
+    return [pscustomobject]@{
+        Form        = $form
+        State       = $d.State
+        Controls    = [pscustomobject]@{
+            InputBox              = $txtInput
+            OutputBox             = $txtOutput
+            FileSummaryLabel      = $lblFileSummary
+            SheetCheckBoxes       = $sheetCheckBoxes
+            DepthUnlimitedRadio   = $rbDepthUnlimited
+            DepthLimitRadio       = $rbDepthLimit
+            MaxDepthNumeric       = $numMaxDepth
+            TreeDirsOnlyCheckBox  = $chkTreeDirsOnly
+            DepthPreviewLabel     = $lblDepthPreview
+            SkipTreeCheckBox      = $chkSkipTree
+            SkipDeleteTargetsBox  = $chkSkipDeleteTargets
+            SkipAnalyticsCheckBox = $chkSkipAnalytics
+            SkipPageSetupCheckBox = $chkSkipPageSetup
+            SkipCondFmtCheckBox   = $chkSkipCondFmt
+            PresetStandardButton  = $btnPresetStandard
+            PresetLightButton     = $btnPresetLight
+            PresetFastButton      = $btnPresetFast
+            SelectAllButton       = $btnSelectAllSheets
+            SelectMinimalButton   = $btnSelectMinimalSheets
+            ClearAllButton        = $btnClearAllSheets
+            EstDurationLabel      = $lblEstDuration
+            EstCountsLabel        = $lblEstCounts
+            EstAdviceLabel        = $lblEstAdvice
+            ProgressBar           = $progressBar
+            PercentLabel          = $lblPercent
+            StatusLabel           = $lblStatus
+            LogTextBox            = $txtLog
+            StartButton           = $btnStart
+            CancelButton          = $btnCancel
+            OpenExcelButton       = $btnOpenExcel
+            OpenFolderButton      = $btnOpenFolder
+            CloseButton           = $btnClose
+        }
+        GetOptions  = $d.GetCurrentOptions
+        LoadFile    = $d.LoadInputFile
+        StartExport = $d.StartExport
+        Dispose     = $disposeAll
+    }
+}
+
+function Show-CleanupReportDialog {
+    param(
+        [string]$InitialInputFile = '',
+        [string]$InitialOutputFile = '',
+        $InitialOptions = $null
+    )
+    Add-Type -AssemblyName System.Windows.Forms
+    $apartment = [System.Threading.Thread]::CurrentThread.GetApartmentState()
+    if ($apartment -ne [System.Threading.ApartmentState]::STA) {
+        throw '設定ダイアログを開けません。PowerShell を -Sta 付きで起動するか、Convert-CleanupReportToExcel.bat を使用してください。'
+    }
+    $ctx = New-CleanupReportDialog -InitialInputFile $InitialInputFile -InitialOutputFile $InitialOutputFile -InitialOptions $InitialOptions
+    try {
+        [void]$ctx.Form.ShowDialog()
+        return [pscustomobject]@{
+            Succeeded  = [bool]$ctx.State.AnySucceeded
+            OutputFile = [string]$ctx.State.LastWrittenFile
+        }
+    }
+    finally {
+        & $ctx.Dispose
+    }
+}
+
 function Show-CleanupExcelUsage {
     Write-Host @'
 使用方法:
   Convert-CleanupReportToExcel.bat
-  powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\Convert-CleanupReportToExcel.ps1 -InputFile <レポート.txt> [-OutputFile <出力.xlsx>]
+  Convert-CleanupReportToExcel.bat <レポート.txt>
+  Convert-CleanupReportToExcel.bat -NoDialog <レポート.txt>
+  powershell.exe -NoProfile -Sta -ExecutionPolicy Bypass -File .\Convert-CleanupReportToExcel.ps1 -ShowDialog [-InputFile <レポート.txt>]
+  powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\Convert-CleanupReportToExcel.ps1 -InputFile <レポート.txt> [-OutputFile <出力.xlsx>] [-TreeMaxDepth <N>] [-TreeDirsOnly] [-SkipTreeSheet] [-SkipDeleteTargetSheets] [-SkipAnalytics] [-SkipPageSetup] [-SkipConditionalFormatting] [-SkipSheets <シート名,...>]
 
-bat をダブルクリックすると、レポートのテキストを選択して Excel ブックを作ります。
-テキストファイルを bat にドロップしても変換できます。
+bat をダブルクリック（またはテキストファイルを bat にドロップ）すると設定・進捗ダイアログが開き、
+階層の深さ、処理時間予定、出力シート、スキップ工程を設定してから Excel ブックを作成できます。
+ダイアログを使わずバッチ変換する場合は -NoDialog（または NO_DIALOG=1）を指定してください。
 Tera Term からの受信は、同じフォルダの Fetch-CleanupReport.ttl を使います。
 '@
 }
@@ -3416,22 +5947,32 @@ if ($MyInvocation.InvocationName -ne '.') {
     Set-StrictMode -Version 2.0
     $ErrorActionPreference = 'Stop'
     try {
-        if ([string]::IsNullOrWhiteSpace($InputFile)) {
-            if ($PickFile) {
-                Write-Host 'レポートのテキストファイルを選択してください (ダイアログが背面に隠れている場合があります)...'
-                $InputFile = Read-CleanupReportInputFile
-                if ([string]::IsNullOrWhiteSpace($InputFile)) {
-                    Write-Host 'ファイル選択をキャンセルしました。'
-                    exit 2
+        $exportOptions = New-ExportOptions `
+            -TreeMaxDepth $TreeMaxDepth `
+            -TreeDirsOnly ([bool]$TreeDirsOnly) `
+            -SkipTreeSheet ([bool]$SkipTreeSheet) `
+            -SkipDeleteTargetSheets ([bool]$SkipDeleteTargetSheets) `
+            -SkipAnalytics ([bool]$SkipAnalytics) `
+            -SkipPageSetup ([bool]$SkipPageSetup) `
+            -SkipConditionalFormatting ([bool]$SkipConditionalFormatting) `
+            -SkipSheets $SkipSheets
+
+        if ($ShowDialog -or $PickFile) {
+            $dialogResult = Show-CleanupReportDialog -InitialInputFile $InputFile -InitialOutputFile $OutputFile -InitialOptions $exportOptions
+            if ($dialogResult.Succeeded) {
+                if (-not [string]::IsNullOrWhiteSpace($dialogResult.OutputFile)) {
+                    Write-Output $dialogResult.OutputFile
                 }
+                exit 0
             }
-            else {
-                Show-CleanupExcelUsage
-                exit 2
-            }
+            exit 2
+        }
+        if ([string]::IsNullOrWhiteSpace($InputFile)) {
+            Show-CleanupExcelUsage
+            exit 2
         }
         if ($ParseOnly) {
-            $parsed = ConvertFrom-CleanupReportText -Text (Read-Utf8TextFile -Path $InputFile)
+            $parsed = ConvertFrom-CleanupReportText -Text (Read-Utf8TextFile -Path $InputFile) -SkipAnalytics:([bool]$SkipAnalytics)
             Write-Output ('サービス行: {0}' -f $parsed.InventoryServices.Count)
             Write-Output ('構造行: {0}' -f $parsed.InventoryEntries.Count)
             Write-Output ('削除対象ファイル: {0}' -f $parsed.DeleteFiles.Count)
@@ -3439,10 +5980,14 @@ if ($MyInvocation.InvocationName -ne '.') {
             Write-Output ('警告: {0}' -f @($parsed.Warnings).Count)
             exit 0
         }
-        $written = Export-CleanupReportToExcel -InputFile $InputFile -OutputFile $OutputFile
-        Write-ConvertProgress '完了しました。'
+        $written = Export-CleanupReportToExcel -InputFile $InputFile -OutputFile $OutputFile -Options $exportOptions
+        Write-ConvertProgress -Message '完了しました。' -Percent 100
         Write-Output $written
         exit 0
+    }
+    catch [System.OperationCanceledException] {
+        Write-Host '処理を中止しました。'
+        exit 2
     }
     catch {
         [Console]::Error.WriteLine('[ERROR] ' + $_.Exception.Message)

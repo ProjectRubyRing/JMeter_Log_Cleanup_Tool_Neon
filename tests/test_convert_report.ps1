@@ -519,6 +519,316 @@ finally {
     }
 }
 
+# --- オプション・プレビュー・処理時間予定・スキップ出力・ダイアログ機能の検証 ---
+$defaultOpts = New-ExportOptions
+Assert-Equal ([int]$defaultOpts.TreeMaxDepth) -1 '既定の TreeMaxDepth は -1 (無制限)'
+Assert-True (-not [bool]$defaultOpts.TreeDirsOnly) '既定はファイルも含める'
+Assert-True (-not (Test-HasCustomExportOptions -Options $defaultOpts)) '既定オプションはカスタム扱いしない'
+
+$customOpts = New-ExportOptions -TreeMaxDepth 4 -TreeDirsOnly $true -SkipTreeSheet $false -SkipDeleteTargetSheets $true -SkipAnalytics $true -SkipPageSetup $true -SkipConditionalFormatting $true -SkipSheets @('ディスク容量', 'CurrentLinks')
+Assert-True (Test-HasCustomExportOptions -Options $customOpts) 'カスタムオプションを検出'
+Assert-True (-not [bool]$customOpts.IncludeSheets['Analysis']) 'SkipAnalytics で分析シートも無効化'
+Assert-True (-not [bool]$customOpts.IncludeSheets['DeleteFiles']) 'SkipDeleteTargetSheets で削除対象ファイルを無効化'
+Assert-True (-not [bool]$customOpts.IncludeSheets['DeleteDirs']) 'SkipDeleteTargetSheets で削除対象ディレクトリを無効化'
+Assert-True (-not [bool]$customOpts.IncludeSheets['Disk']) 'SkipSheets の日本語シート名を解釈'
+Assert-True (-not [bool]$customOpts.IncludeSheets['CurrentLinks']) 'SkipSheets のキー名を解釈'
+$summaryLines = @(Get-ExportOptionsSummaryLines -Options $customOpts)
+$summaryJoined = $summaryLines -join "`n"
+Assert-True ($summaryJoined.Contains('最大深さ 4 まで')) '出力条件サマリに最大深さが入る'
+Assert-True ($summaryJoined.Contains('ディレクトリのみ')) '出力条件サマリにディレクトリのみが入る'
+Assert-True ($summaryJoined.Contains('印刷設定')) '出力条件サマリに印刷設定スキップが入る'
+
+$badDepthThrew = $false
+try { [void](New-ExportOptions -TreeMaxDepth -2) } catch { $badDepthThrew = $true }
+Assert-True $badDepthThrew '不正な最大深さ (-2) はエラー'
+
+$badSheetThrew = $false
+try { [void](New-ExportOptions -SkipSheets @('存在しないシート')) } catch { $badSheetThrew = $true }
+Assert-True $badSheetThrew '不明なシート名指定はエラー'
+
+Assert-Equal (Format-DurationJa -Seconds 0.4 -AllowSubSecond) '1 秒未満' '1秒未満の表記'
+Assert-Equal (Format-DurationJa -Seconds 15) '約 15 秒' '秒表記'
+Assert-Equal (Format-DurationJa -Seconds 125) '約 2 分 5 秒' '分秒表記'
+Assert-Equal (Format-DurationJa -Seconds 3720) '約 1 時間 2 分' '時間分表記'
+
+$previewFile = Join-Path $env:TEMP ('cleanup-preview-' + [guid]::NewGuid().ToString('N') + '.txt')
+$previewLimitedFile = Join-Path $env:TEMP ('cleanup-preview-lim-' + [guid]::NewGuid().ToString('N') + '.txt')
+try {
+    [System.IO.File]::WriteAllText($previewFile, $fixture, $utf8)
+    [System.IO.File]::WriteAllText($previewLimitedFile, $limitedFixture, $utf8)
+    $prev = Get-CleanupReportPreview -Path $previewFile
+    Assert-Equal ([int]$prev.InventoryEntryCount) 5 'プレビューの構造行数'
+    Assert-Equal ([int]$prev.InventoryDirCount) 2 'プレビューのディレクトリ行数'
+    Assert-Equal ([int]$prev.MaxObservedDepth) 5 'プレビューの最大深さ'
+    Assert-Equal ([int]$prev.DeleteFileCount) 1 'プレビューの削除対象ファイル数'
+    Assert-Equal ([int]$prev.DeleteDirCount) 1 'プレビューの削除対象ディレクトリ数'
+    Assert-Equal ([int]$prev.CurrentLinkCount) 2 'プレビューの current リンク数'
+    Assert-Equal ([int]$prev.ServiceCount) 2 'プレビューのサービス数'
+    Assert-Equal (Get-FilteredTreeRowCount -Preview $prev -TreeMaxDepth -1 -TreeDirsOnly $false) 5 '無制限のツリー行数'
+    Assert-Equal (Get-FilteredTreeRowCount -Preview $prev -TreeMaxDepth 4 -TreeDirsOnly $false) 3 '深さ4までのツリー行数'
+    Assert-Equal (Get-FilteredTreeRowCount -Preview $prev -TreeMaxDepth 3 -TreeDirsOnly $false) 2 '深さ3までのツリー行数'
+    Assert-Equal (Get-FilteredTreeRowCount -Preview $prev -TreeMaxDepth -1 -TreeDirsOnly $true) 2 'ディレクトリのみのツリー行数'
+    Assert-Equal (Get-FilteredTreeRowCount -Preview $prev -TreeMaxDepth 0 -TreeDirsOnly $true) 1 '深さ0かつディレクトリのみは1行'
+
+    $emptyTreeEntries = Get-FilteredTreeEntries -Entries (New-Object System.Collections.Generic.List[object]) -TreeMaxDepth -1 -TreeDirsOnly $false
+    Assert-Equal $emptyTreeEntries.Count 0 '空リストの Get-FilteredTreeEntries も Count=0 のリストを返す'
+    $singleTreeEntries = Get-FilteredTreeEntries -Entries $report.InventoryEntries -TreeMaxDepth 0 -TreeDirsOnly $true
+    Assert-Equal $singleTreeEntries.Count 1 '1件の Get-FilteredTreeEntries も Count=1 のリストを返す'
+
+    $prevLim = Get-CleanupReportPreview -Path $previewLimitedFile
+    Assert-Equal $prevLim.ReportMaxDepth '3' '元レポートの max_depth ヘッダを検出'
+
+    # 大規模レポート想定での処理時間予定・警告・上限ブロックの検証
+    $hugePreview = [pscustomobject]@{
+        Path                = 'synthetic.txt'
+        FileSizeBytes       = [int64](40 * 1024 * 1024)
+        TotalLines          = 180000
+        ExecutedAt          = '2026-12-01 00:00:00 JST'
+        BaseDir             = '/mnt/logs'
+        ExecutionMode       = 'レポート出力のみ'
+        ReportMaxDepth      = $null
+        ServiceCount        = 8
+        DeleteFileCount     = 25000
+        DeleteDirCount      = 400
+        CurrentLinkCount    = 8
+        DiskLineCount       = 10
+        InventoryEntryCount = 150000
+        InventoryDirCount   = 2000
+        MaxObservedDepth    = 9
+        DepthCountsAll      = @{ 0 = 1; 1 = 2; 2 = 2; 3 = 8; 4 = 80; 5 = 1900; 6 = 48000; 7 = 100007 }
+        DepthCountsDirs     = @{ 0 = 1; 1 = 2; 2 = 2; 3 = 8; 4 = 40; 5 = 400; 6 = 800; 7 = 747 }
+    }
+    $estFull = Get-EstimatedExportDuration -Preview $hugePreview -Options (New-ExportOptions)
+    $estDepth4 = Get-EstimatedExportDuration -Preview $hugePreview -Options (New-ExportOptions -TreeMaxDepth 4 -SkipPageSetup $true)
+    $estSkipTree = Get-EstimatedExportDuration -Preview $hugePreview -Options (New-ExportOptions -SkipTreeSheet $true -SkipAnalytics $true -SkipPageSetup $true)
+    Assert-Equal $estFull.Severity 'Heavy' '大規模レポートの全出力は Heavy 判定'
+    Assert-True ($estFull.Recommendation -match 'ディレクトリ構造') '長時間警告でディレクトリ構造のスキップや制限を案内'
+    Assert-True ($estDepth4.TotalSeconds -lt $estFull.TotalSeconds) '最大深さ制限＋印刷設定スキップで予定時間が短縮'
+    Assert-True ($estSkipTree.TotalSeconds -lt $estDepth4.TotalSeconds) 'ディレクトリ構造＋分析スキップでさらに短縮'
+
+    $estZeroSheets = Get-EstimatedExportDuration -Preview $hugePreview -Options (New-ExportOptions -IncludeSheets @{
+            Overview = $false; Analysis = $false; Services = $false; Tree = $false; Disk = $false; DeleteFiles = $false; DeleteDirs = $false; CurrentLinks = $false; Result = $false
+        })
+    Assert-Equal $estZeroSheets.Severity 'Blocked' 'シート0件は Blocked'
+
+    $overLimitPreview = [pscustomobject]@{
+        Path = 'over.txt'; FileSizeBytes = [int64]1; TotalLines = 1100000; ExecutedAt = ''; BaseDir = '/mnt/logs'; ExecutionMode = ''
+        ReportMaxDepth = $null; ServiceCount = 8; DeleteFileCount = 10; DeleteDirCount = 0; CurrentLinkCount = 0; DiskLineCount = 4
+        InventoryEntryCount = 1100000; InventoryDirCount = 100; MaxObservedDepth = 6
+        DepthCountsAll = @{ 0 = 1; 3 = 8; 6 = 1099991 }; DepthCountsDirs = @{ 0 = 1; 3 = 8; 6 = 91 }
+    }
+    $estOver = Get-EstimatedExportDuration -Preview $overLimitPreview -Options (New-ExportOptions)
+    $estOverResolved = Get-EstimatedExportDuration -Preview $overLimitPreview -Options (New-ExportOptions -TreeMaxDepth 3)
+    $estOverSkipped = Get-EstimatedExportDuration -Preview $overLimitPreview -Options (New-ExportOptions -SkipTreeSheet $true)
+    Assert-Equal $estOver.Severity 'Blocked' 'Excel行数上限超過は Blocked'
+    Assert-True ($estOverResolved.Severity -ne 'Blocked') '最大深さ制限で上限超過を解消できる'
+    Assert-True ($estOverSkipped.Severity -ne 'Blocked') 'ディレクトリ構造スキップで上限超過を解消できる'
+
+    # キャンセル要求の検証
+    $cancelOut = Join-Path $env:TEMP ('cleanup-cancel-' + [guid]::NewGuid().ToString('N') + '.xlsx')
+    $cancelSync = [hashtable]::Synchronized(@{
+            Percent = 0; Status = ''; CancelRequested = $true
+            Logs = [System.Collections.Queue]::Synchronized((New-Object System.Collections.Queue))
+        })
+    $cancelledCaught = $false
+    try {
+        [void](Export-CleanupReportToExcel -InputFile $previewFile -OutputFile $cancelOut -Options (New-ExportOptions -SkipPageSetup $true) -ProgressState $cancelSync)
+    }
+    catch [System.OperationCanceledException] {
+        $cancelledCaught = $true
+    }
+    finally {
+        Remove-Item -LiteralPath $cancelOut -Force -ErrorAction SilentlyContinue
+    }
+    Assert-True $cancelledCaught 'CancelRequested=true で OperationCanceledException を送出'
+    Assert-True (-not (Test-Path -LiteralPath $cancelOut)) 'キャンセル時は xlsx を作成しない'
+
+    # カスタムオプション (階層制限 + ディレクトリのみ + 印刷設定・書式スキップ) の Excel 出力検証
+    $filteredXlsx = Join-Path $env:TEMP ('cleanup-filtered-' + [guid]::NewGuid().ToString('N') + '.xlsx')
+    $skippedXlsx = Join-Path $env:TEMP ('cleanup-skipped-' + [guid]::NewGuid().ToString('N') + '.xlsx')
+    $dialogXlsx = Join-Path $env:TEMP ('cleanup-dialog-' + [guid]::NewGuid().ToString('N') + '.xlsx')
+    $beforeCustomExcel = @(Get-Process -Name excel -ErrorAction SilentlyContinue | ForEach-Object { $_.Id })
+    $customExcel = $null
+    $wb1 = $null
+    $wb2 = $null
+    $wb3 = $null
+    $customSpawned = @()
+    try {
+        $progressTrack = [hashtable]::Synchronized(@{
+                Percent = 0; Status = ''; CancelRequested = $false
+                Logs = [System.Collections.Queue]::Synchronized((New-Object System.Collections.Queue))
+            })
+        $optsFiltered = New-ExportOptions -TreeMaxDepth 3 -TreeDirsOnly $true -SkipPageSetup $true -SkipConditionalFormatting $true
+        $writtenFiltered = Export-CleanupReportToExcel -InputFile $previewFile -OutputFile $filteredXlsx -Options $optsFiltered -ProgressState $progressTrack
+        Assert-True (Test-Path -LiteralPath $writtenFiltered) '階層制限オプション付きで xlsx を出力した'
+        Assert-Equal ([int]$progressTrack['Percent']) 100 '完了時に進捗率が 100% になる'
+        Assert-True ($progressTrack['Logs'].Count -ge 5) '進捗ログが記録されている'
+
+        $optsSkipped = New-ExportOptions -SkipTreeSheet $true -SkipAnalytics $true -SkipDeleteTargetSheets $true -SkipPageSetup $true
+        $writtenSkipped = Export-CleanupReportToExcel -InputFile $previewFile -OutputFile $skippedXlsx -Options $optsSkipped
+        Assert-True (Test-Path -LiteralPath $writtenSkipped) '工程スキップオプション付きで xlsx を出力した'
+
+        # 概要シートを除外して単一シートのみ出力する境界ケース (Activate フォールバック検証)
+        $singleSheetXlsx = Join-Path $env:TEMP ('cleanup-single-' + [guid]::NewGuid().ToString('N') + '.xlsx')
+        try {
+            $optsSingle = New-ExportOptions -SkipAnalytics $true -SkipPageSetup $true -IncludeSheets @{
+                Overview = $false; Analysis = $false; Services = $true; Tree = $false; Disk = $false; DeleteFiles = $false; DeleteDirs = $false; CurrentLinks = $false; Result = $false
+            }
+            $writtenSingle = Export-CleanupReportToExcel -InputFile $previewFile -OutputFile $singleSheetXlsx -Options $optsSingle
+            Assert-True (Test-Path -LiteralPath $writtenSingle) '概要なし単一シートのみでも xlsx を出力できる'
+        }
+        finally {
+            Remove-Item -LiteralPath $singleSheetXlsx -Force -ErrorAction SilentlyContinue
+        }
+
+        # Windows Forms ダイアログ本体 (New-CleanupReportDialog) の UI 連動・プリセット・実行・進捗表示を実検証
+        if ([System.Threading.Thread]::CurrentThread.GetApartmentState() -eq [System.Threading.ApartmentState]::STA) {
+            $ctx = New-CleanupReportDialog -InitialInputFile $previewFile -InitialOutputFile $dialogXlsx -SuppressMessageBoxes $true
+            try {
+                Assert-True $ctx.Controls.StartButton.Enabled 'ファイル読み込み後は作成開始ボタンが有効'
+                Assert-True ($ctx.Controls.EstDurationLabel.Text -ne '-') 'ダイアログに処理時間予定が表示される'
+                Assert-Equal $ctx.Controls.PercentLabel.Text '0%' '初期進捗表示は 0%'
+
+                $ctx.Controls.SkipTreeCheckBox.Checked = $true
+                Assert-True (-not $ctx.Controls.SheetCheckBoxes['Tree'].Checked) 'ディレクトリ構造スキップがシート選択と連動する'
+                Assert-True ($ctx.Controls.DepthPreviewLabel.Text -match 'スキップ') 'スキップ時は深さプレビューにスキップと表示'
+
+                $ctx.Controls.SheetCheckBoxes['Tree'].Checked = $true
+                Assert-True (-not $ctx.Controls.SkipTreeCheckBox.Checked) 'シート選択のONがスキップ解除へ逆連動する'
+
+                $ctx.Controls.SkipAnalyticsCheckBox.Checked = $true
+                Assert-True (-not $ctx.Controls.SheetCheckBoxes['Analysis'].Checked) '詳細分析スキップで分析シートがOFFになる'
+                Assert-True (-not $ctx.Controls.SheetCheckBoxes['Analysis'].Enabled) '詳細分析スキップ中は分析シートが無効化される'
+
+                $ctx.Controls.DepthLimitRadio.Checked = $true
+                $ctx.Controls.MaxDepthNumeric.Value = 3
+                $ctx.Controls.TreeDirsOnlyCheckBox.Checked = $true
+                $dlgOpts1 = & $ctx.GetOptions
+                Assert-Equal ([int]$dlgOpts1.TreeMaxDepth) 3 'ダイアログの最大深さ設定を取得できる'
+                Assert-True ([bool]$dlgOpts1.TreeDirsOnly) 'ダイアログのディレクトリのみ設定を取得できる'
+
+                $ctx.Form.WindowState = [System.Windows.Forms.FormWindowState]::Minimized
+                $ctx.Form.Show()
+                [System.Windows.Forms.Application]::DoEvents()
+
+                $ctx.Controls.PresetLightButton.PerformClick()
+                [System.Windows.Forms.Application]::DoEvents()
+                $dlgLight = & $ctx.GetOptions
+                Assert-Equal ([int]$dlgLight.TreeMaxDepth) 4 '軽量プリセットは最大深さ 4'
+                Assert-True ([bool]$dlgLight.SkipPageSetup) '軽量プリセットは印刷設定スキップ'
+
+                $ctx.Controls.ClearAllButton.PerformClick()
+                [System.Windows.Forms.Application]::DoEvents()
+                Assert-True (-not $ctx.Controls.StartButton.Enabled) '全シート解除時は作成開始ボタンが無効'
+
+                $ctx.Controls.PresetFastButton.PerformClick()
+                [System.Windows.Forms.Application]::DoEvents()
+                $dlgFast = & $ctx.GetOptions
+                Assert-True (-not [bool]$dlgFast.IncludeSheets['Tree']) '最速プリセットはディレクトリ構造をスキップ'
+                Assert-True ([bool]$dlgFast.SkipAnalytics) '最速プリセットは詳細分析をスキップ'
+                Assert-True $ctx.Controls.StartButton.Enabled '最速プリセット適用後は作成開始ボタンが有効'
+
+                # ダイアログ経由で実際にバックグラウンド STA 実行し、100% 完了まで確認
+                & $ctx.StartExport
+                $waitSw = [System.Diagnostics.Stopwatch]::StartNew()
+                while ($ctx.State.IsRunning -and $waitSw.ElapsedMilliseconds -lt 60000) {
+                    [System.Windows.Forms.Application]::DoEvents()
+                    Start-Sleep -Milliseconds 50
+                }
+                [System.Windows.Forms.Application]::DoEvents()
+                Assert-True (-not $ctx.State.IsRunning) 'ダイアログの変換処理が制限時間内に完了した'
+                Assert-True ([bool]$ctx.State.AnySucceeded) 'ダイアログの変換が成功した'
+                Assert-Equal ([int]$ctx.Controls.ProgressBar.Value) 100 'ダイアログのプログレスバーが 100 になった'
+                Assert-Equal $ctx.Controls.PercentLabel.Text '100%' 'ダイアログのパーセンテージ表示が 100% になった'
+                Assert-True $ctx.Controls.OpenExcelButton.Enabled '完了後に Excelを開くボタンが有効化される'
+                Assert-True ($ctx.Controls.LogTextBox.Text -match '100%') 'ダイアログの実行ログにパーセンテージが出力される'
+                Assert-True (Test-Path -LiteralPath $dialogXlsx) 'ダイアログから xlsx ファイルが生成された'
+            }
+            finally {
+                & $ctx.Dispose
+            }
+        }
+        else {
+            Write-Fail 'テストが STA で実行されていないためダイアログ検証を実行できませんでした'
+        }
+
+        $openBefore2 = @(Get-Process -Name excel -ErrorAction SilentlyContinue | ForEach-Object { $_.Id })
+        $customExcel = New-Object -ComObject Excel.Application
+        Start-Sleep -Milliseconds 300
+        $openAfter2 = @(Get-Process -Name excel -ErrorAction SilentlyContinue | ForEach-Object { $_.Id })
+        foreach ($id in $openAfter2) {
+            if ($openBefore2 -notcontains $id) { $customSpawned += [int]$id }
+        }
+        $customExcel.Visible = $false
+        $customExcel.DisplayAlerts = $false
+
+        $wb1 = $customExcel.Workbooks.Open($writtenFiltered)
+        $tree1 = $wb1.Worksheets.Item('ディレクトリ構造')
+        Assert-Equal ([string]$tree1.Cells.Item(2, 6).Value2) '/mnt/logs' '深さ3・ディレクトリのみの1行目はベース'
+        Assert-Equal ([string]$tree1.Cells.Item(3, 6).Value2) '/mnt/logs/front/logs/intra-web' '深さ3・ディレクトリのみの2行目はサービスディレクトリ'
+        Assert-Equal ([string]$tree1.Cells.Item(4, 6).Value2) '' '深さ3・ディレクトリのみは3行目以降なし'
+        Assert-True (-not [bool]$tree1.AutoFilterMode) '条件付き書式・オートフィルタスキップ時はオートフィルタ無し'
+        $ov1 = $wb1.Worksheets.Item('概要')
+        Assert-Equal ([double]$ov1.Range('E15').Value2) 6 'ツリー深さ制限でも概要の削除見込は全件から正確に算出'
+        $ov1Text = ''
+        for ($r = 1; $r -le 90; $r++) { $ov1Text += [string]$ov1.Cells.Item($r, 1).Value2 }
+        Assert-True ($ov1Text.Contains('Excel出力条件')) 'カスタム出力時は概要に Excel出力条件 を記録'
+        $wb1.Close($false)
+        $wb1 = $null
+
+        $wb2 = $customExcel.Workbooks.Open($writtenSkipped)
+        $names2 = @()
+        foreach ($sh in $wb2.Worksheets) { $names2 += $sh.Name }
+        Assert-Equal ($names2 -join ',') '概要,ECSサービス,ディスク容量,currentリンク,削除結果' 'スキップ指定したシートが除外されている'
+        $ov2 = $wb2.Worksheets.Item('概要')
+        Assert-Equal ([string]$ov2.Range('E15').Value2) '（分析スキップ）' '詳細分析スキップ時の概要見込表示'
+        $svc2 = $wb2.Worksheets.Item('ECSサービス')
+        Assert-Equal ([string]$svc2.Cells.Item(2, 15).Value2) '' '詳細分析スキップ時はサービス削除見込を空欄にする'
+        $wb2.Close($false)
+        $wb2 = $null
+
+        $wb3 = $customExcel.Workbooks.Open($dialogXlsx)
+        $names3 = @()
+        foreach ($sh in $wb3.Worksheets) { $names3 += $sh.Name }
+        Assert-Equal ($names3 -join ',') '概要,ECSサービス,ディスク容量,削除対象ファイル,削除対象ディレクトリ,currentリンク,削除結果' 'ダイアログ最速プリセットのシート構成'
+        $wb3.Close($false)
+        $wb3 = $null
+    }
+    catch {
+        Write-Fail ('新機能Excel/ダイアログ検証で例外: ' + $_.Exception.Message)
+    }
+    finally {
+        foreach ($wbObj in @($wb1, $wb2, $wb3)) {
+            if ($null -ne $wbObj) { try { $wbObj.Close($false) } catch {} }
+        }
+        if ($null -ne $customExcel) {
+            try { $customExcel.Quit() } catch {}
+            try { [void][System.Runtime.InteropServices.Marshal]::ReleaseComObject($customExcel) } catch {}
+        }
+        Remove-Item -LiteralPath $filteredXlsx -Force -ErrorAction SilentlyContinue
+        Remove-Item -LiteralPath $skippedXlsx -Force -ErrorAction SilentlyContinue
+        Remove-Item -LiteralPath $dialogXlsx -Force -ErrorAction SilentlyContinue
+        [GC]::Collect()
+        [GC]::WaitForPendingFinalizers()
+        Start-Sleep -Milliseconds 400
+        foreach ($id in $customSpawned) {
+            $proc = Get-Process -Id $id -ErrorAction SilentlyContinue
+            if ($null -ne $proc -and -not $proc.HasExited) {
+                Stop-Process -Id $id -Force -ErrorAction SilentlyContinue
+            }
+        }
+        foreach ($proc in @(Get-Process -Name excel -ErrorAction SilentlyContinue)) {
+            if ($beforeCustomExcel -notcontains $proc.Id) {
+                Stop-Process -Id $proc.Id -Force -ErrorAction SilentlyContinue
+            }
+        }
+    }
+}
+finally {
+    Remove-Item -LiteralPath $previewFile -Force -ErrorAction SilentlyContinue
+    Remove-Item -LiteralPath $previewLimitedFile -Force -ErrorAction SilentlyContinue
+}
+
 Write-Host ''
 Write-Host ("テスト結果サマリ: PASS={0}, FAIL={1}" -f $script:PassCount, $script:FailCount)
 if ($script:FailCount -gt 0) {

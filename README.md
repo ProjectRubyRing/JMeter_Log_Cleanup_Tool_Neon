@@ -92,10 +92,25 @@ Linux 側で出力したテキストを、Tera Term の SSH SCP で Windows へ�
 シートは、概要、分析、ECSサービス、ディレクトリ構造、ディスク容量、削除対象ファイル、削除対象ディレクトリ、currentリンク、削除結果です。概要には所見を書きます。分析には、件数の整合、データ品質、保持と削除の内訳、front と back の比較、経過日数、サイズの大きいファイルとディレクトリ、ディスク使用率、分析の限界を書きます。削除見込は、削除対象ファイルとシンボリックリンクの見かけサイズです。ディレクトリの配下を含む集計サイズは足しません。入れ子になった current のリンク先は、外側のディレクトリサイズだけを足します。経過日数は、削除基準日の日付と更新日の日付の差です。件数はレポートに含まれる全件で、標本抽出ではないため信頼区間は付けません。失敗とスキップのパスがレポートにあれば、削除結果シートに1行ずつ出します。
 
 ```powershell
+# 設定・進捗ダイアログを起動して変換
+powershell.exe -NoProfile -Sta -ExecutionPolicy Bypass -File .\Convert-CleanupReportToExcel.ps1 -ShowDialog
+
+# コマンドラインから直接変換（階層制限や工程スキップも指定可能）
 powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\Convert-CleanupReportToExcel.ps1 -InputFile C:\Temp\delete_target_list.txt
+powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\Convert-CleanupReportToExcel.ps1 -InputFile C:\Temp\delete_target_list.txt -TreeMaxDepth 4 -SkipPageSetup
+powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\Convert-CleanupReportToExcel.ps1 -InputFile C:\Temp\delete_target_list.txt -SkipTreeSheet -SkipAnalytics
 ```
 
-エクスプローラーで `Convert-CleanupReportToExcel.bat` をダブルクリックすると、レポートのテキストファイルを選んで Excel ブックを作ります。テキストファイルをこの bat にドロップしても変換できます。ウィンドウは結果を確認できるまで開いたままです。
+エクスプローラーで `Convert-CleanupReportToExcel.bat` をダブルクリック（またはレポートのテキストファイルを bat にドロップ）すると、最初に設定・進捗ダイアログが立ち上がります。ダイアログ画面では以下を設定・確認してから「Excel作成開始」で処理を実行できます。
+
+- 入力レポート（`.txt`）と出力先（`.xlsx`）の指定（画面へのドラッグ＆ドロップにも対応）
+- 出力するシートの選択（9 シート個別の ON/OFF、すべて選択・最小構成・すべて解除）
+- `ディレクトリ構造` シートの階層の深さ設定（無制限 / 最大深さ 0〜N 階層 / ディレクトリのみ出力）。分析・集計の数値は元レポート全体から計算します
+- 処理時間予定（シート別の件数・目安時間と全体の予定時間、長時間見込み時の推奨案内）
+- 特定工程のスキップ・高速化（ディレクトリ構造の出力スキップ、削除対象一覧の出力スキップ、詳細分析の集計スキップ、印刷設定のスキップ、条件付き書式・オートフィルタのスキップ、標準／軽量／最速プリセット）
+- 出力完了までの進捗バー・パーセンテージ表示（0%〜100%）、経過時間・残り時間目安、実行ログ、途中中止、完了後の Excel／フォルダを開く操作
+
+ダイアログを使わずバッチ変換する場合は `Convert-CleanupReportToExcel.bat -NoDialog <レポート.txt>`（または環境変数 `NO_DIALOG=1`）を指定します。
 
 省略時の出力先は、入力と同じフォルダの同名 `.xlsx` です。`-OutputFile` で変更できます。
 

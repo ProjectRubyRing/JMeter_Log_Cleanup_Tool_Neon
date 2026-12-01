@@ -188,6 +188,7 @@ try {
             $hadClipboard = $true
         }
         Set-Clipboard -Value (New-GitHubClipboard 'bom-crlf-blank')
+        Start-Sleep -Milliseconds 150
         $readBack = Get-Clipboard -Raw
         $fromClip = ConvertFrom-GitHubCopiedBase64 -Text $readBack
         Assert-True (Test-SameBytesLocal -Left $fromClip.Bytes -Right $original) 'クリップボード経由でもバイト一致する'
@@ -202,11 +203,12 @@ try {
         Write-Fail ('クリップボード検証で例外: ' + $_.Exception.Message)
     }
     finally {
-        if ($hadClipboard) {
+        if ($hadClipboard -and $clipboardBackup.Length -gt 0) {
             Set-Clipboard -Value $clipboardBackup
         }
         elseif ($clipboardOk) {
-            Set-Clipboard -Value ''
+            Add-Type -AssemblyName System.Windows.Forms
+            [System.Windows.Forms.Clipboard]::Clear()
         }
     }
 
@@ -215,10 +217,11 @@ try {
     $hadCorruptBackup = $false
     try {
         $corruptBackup = Get-Clipboard -Raw -ErrorAction SilentlyContinue
-        if ($corruptBackup -is [string]) {
+        if ($corruptBackup -is [string] -and $corruptBackup.Length -gt 0) {
             $hadCorruptBackup = $true
         }
         Set-Clipboard -Value 'not-base64'
+        Start-Sleep -Milliseconds 150
         $env:NO_PAUSE = '1'
         & cmd.exe /c "`"$restoreBat`""
         Assert-Equal $LASTEXITCODE 1 '壊れたクリップボードでは bat が失敗する'
@@ -231,6 +234,10 @@ try {
     finally {
         if ($hadCorruptBackup) {
             Set-Clipboard -Value $corruptBackup
+        }
+        else {
+            Add-Type -AssemblyName System.Windows.Forms
+            [System.Windows.Forms.Clipboard]::Clear()
         }
     }
 }
@@ -250,7 +257,10 @@ finally {
 Assert-Equal $LASTEXITCODE 2 '引数なしの変換スクリプトは使い方を表示して終了する'
 
 & powershell.exe -NoProfile -Mta -ExecutionPolicy Bypass -File $converter -PickFile
-Assert-Equal $LASTEXITCODE 1 'MTA ではファイル選択ダイアログを開かずに失敗する'
+Assert-Equal $LASTEXITCODE 1 'MTA では -PickFile でダイアログを開かずに失敗する'
+
+& powershell.exe -NoProfile -Mta -ExecutionPolicy Bypass -File $converter -ShowDialog
+Assert-Equal $LASTEXITCODE 1 'MTA では -ShowDialog でダイアログを開かずに失敗する'
 
 function Get-ParseErrorCount {
     param([string]$Path)
@@ -266,6 +276,9 @@ function Get-ParseErrorCount {
 Assert-Equal (Get-ParseErrorCount $converter) 0 '変換スクリプトの構文'
 Assert-Equal (Get-ParseErrorCount $restore) 0 '復元スクリプトの構文'
 
+$batText = [System.IO.File]::ReadAllText($excelBat)
+Assert-True ($batText -match '-ShowDialog') 'bat は既定で設定ダイアログを起動する'
+
 $attr = & git -C $root check-attr binary -- Fetch-CleanupReport.ttl
 Assert-True ($attr -match 'binary:\s+set') 'ttl は改行変換されない binary 属性'
 
@@ -277,9 +290,23 @@ try {
     $utf8 = New-Object System.Text.UTF8Encoding $false
     [System.IO.File]::WriteAllText($fixture, "実行日時                : 2026-11-28 10:00:00 JST`r`n対象ベースディレクトリ  : /mnt/logs`r`n", $utf8)
     $env:NO_PAUSE = '1'
-    & cmd.exe /c "`"$excelBat`" `"$fixture`""
-    Assert-Equal $LASTEXITCODE 0 'bat にテキストを渡すと変換できる'
+    & cmd.exe /c "`"$excelBat`" -NoDialog `"$fixture`""
+    Assert-Equal $LASTEXITCODE 0 'bat に -NoDialog とテキストを渡すとヘッドレス変換できる'
     Assert-True (Test-Path -LiteralPath $xlsx) 'bat が xlsx を出力した'
+
+    Remove-Item -LiteralPath $xlsx -Force -ErrorAction SilentlyContinue
+    $env:NO_DIALOG = '1'
+    try {
+        & cmd.exe /c "`"$excelBat`" `"$fixture`""
+        Assert-Equal $LASTEXITCODE 0 'NO_DIALOG=1 の bat でヘッドレス変換できる'
+        Assert-True (Test-Path -LiteralPath $xlsx) 'NO_DIALOG=1 の bat が xlsx を出力した'
+    }
+    finally {
+        Remove-Item Env:NO_DIALOG -ErrorAction SilentlyContinue
+    }
+
+    & cmd.exe /c "`"$excelBat`" -NoDialog"
+    Assert-Equal $LASTEXITCODE 2 'ファイルなしの -NoDialog は使い方を表示して終了コード 2'
 }
 finally {
     Remove-Item -LiteralPath $fixtureDir -Recurse -Force -ErrorAction SilentlyContinue
