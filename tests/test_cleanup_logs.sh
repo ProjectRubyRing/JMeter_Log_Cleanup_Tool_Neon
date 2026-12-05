@@ -1132,6 +1132,321 @@ run_test_14_concurrent_lock() {
   assert_eq "$rc" 0 "ロック解放後は実行できる"
 }
 
+# レポートの INVENTORY TSV から、E 行のパス (5 列目) を出現順に取り出す (エスケープのまま)
+inventory_paths_in_order() {
+  awk -F '\t' '/^INVENTORY_TSV_BEGIN/ { f = 1; next } /^INVENTORY_TSV_END/ { f = 0 } f && $1 == "E" { print $5 }' "$1"
+}
+
+# 指定した行が、この順で現れるか (間に別の行があってもよい)
+assert_lines_in_order() {
+  local haystack="$1" msg="$2"
+  shift 2
+  local expected prev=0 line_no
+  for expected in "$@"; do
+    line_no="$(grep -n -x -F -- "$expected" <<< "$haystack" | head -n1 | cut -d: -f1)"
+    if [[ -z "$line_no" || "$line_no" -le "$prev" ]]; then
+      fail "$msg (順序不正または欠落: $expected, 行=${line_no:-なし}, 直前=$prev)"
+      return 0
+    fi
+    prev="$line_no"
+  done
+  pass "$msg"
+}
+
+# レポートが書き終わるまで待つ (最大約 60 秒)
+wait_for_report_end() {
+  local report="$1" i
+  for (( i = 0; i < 600; i++ )); do
+    if grep -q '^INVENTORY_TSV_END$' "$report" 2>/dev/null; then
+      return 0
+    fi
+    sleep 0.1
+  done
+  return 1
+}
+
+# ==============================================================================
+# Test 15: 構造一覧の階層順・改行を含む名前・表示サイズの丸め
+# ==============================================================================
+run_test_15_tree_order_and_special_names() {
+  printf '\n=== Test 15: 構造一覧の階層順・改行を含む名前・表示サイズの丸め ===\n'
+  local base="${TEST_ROOT}/t15/logs"
+  local out_dir="${TEST_ROOT}/t15/out"
+  local svc="${base}/front/logs/intra-web"
+  local report="${out_dir}/delete_target_list.txt"
+
+  make_today_file "${svc}/app/x.log"
+  make_today_file "${svc}/app.log"
+  make_today_file "${svc}/app-old"
+  # 1520436 バイト = 1.45000076 MB。単位ごとに切り捨てて丸めると 1.4 MB になってしまう
+  mkdir -p -- "${base}/back/logs/sf-api"
+  head -c 1520436 /dev/zero > "${base}/back/logs/sf-api/big.bin"
+  # 改行を含む名前 (NUL 区切りで読む経路)
+  local lf_file="${svc}/line"$'\n'"break.log"
+  local lf_dir="${svc}/mid/run"$'\n'"x"
+  make_old_file "$lf_file" "${TWO_DAYS_AGO} 08:00:00"
+  make_old_file "${lf_dir}/old.log" "${TWO_DAYS_AGO} 08:00:00"
+  touch -d "${TWO_DAYS_AGO} 08:00:00" -- "$lf_dir"
+
+  local rc=0
+  bash "$TARGET_SCRIPT" -n -d "$base" -o "$out_dir" > /dev/null 2>&1 || rc=$?
+  assert_eq "$rc" "0" "Test15: レポート出力は exit 0"
+
+  local paths
+  paths="$(inventory_paths_in_order "$report")"
+  assert_lines_in_order "$paths" "Test15: 構造一覧は親の直後に子が続く階層順" \
+    "${svc}" "${svc}/app" "${svc}/app/x.log" "${svc}/app-old" "${svc}/app.log"
+  assert_lines_in_order "$paths" "Test15: ベースが先頭、サービスはその後" "${base}" "${base}/back" "${base}/front"
+  assert_file_contains "$report" $'back/sf-api\t存在\t1520436\t1.5 MB\t' "Test15: 1520436 バイトは 1.5 MB と表示する"
+  assert_file_contains "$report" "並び順" "Test15: 構造一覧の並び順を明記"
+
+  assert_file_contains "$report" "${svc}/line\\nbreak.log" "Test15: 改行を含むファイル名は \\n にエスケープして TSV に書く"
+  assert_file_contains "$report" "${svc}/mid/run\\nx/old.log" "Test15: 改行を含むディレクトリ配下もエスケープする"
+  assert_file_contains "$report" "削除対象ファイル総数    : 2 件" "Test15: 改行を含む名前も削除対象に数える"
+  assert_file_contains "$report" "削除対象ディレクトリ総数: 1 件" "Test15: 改行を含むディレクトリも削除対象に数える"
+
+  rc=0
+  printf 'y\n' | bash "$TARGET_SCRIPT" -d "$base" -o "$out_dir" > /dev/null 2>&1 || rc=$?
+  assert_eq "$rc" "0" "Test15: 削除実行は exit 0"
+  assert_not_exists "$lf_file" "Test15: 改行を含むファイルを削除"
+  assert_not_exists "$lf_dir" "Test15: 改行を含むディレクトリを削除"
+  assert_exists "${svc}/app/x.log" "Test15: 本日のファイルは残る"
+}
+
+# ==============================================================================
+# Test 16: 確認から削除までの間の変化を、削除の直前に確かめる
+# ==============================================================================
+run_test_16_recheck_before_delete() {
+  printf '\n=== Test 16: 削除直前の再確認 (本日更新・消失・空でなくなったディレクトリ) ===\n'
+  local base="${TEST_ROOT}/t16/logs"
+  local out_dir="${TEST_ROOT}/t16/out"
+  local svc="${base}/front/logs/intra-web"
+  local report="${out_dir}/delete_target_list.txt"
+
+  make_old_file "${svc}/touched_after_scan.log" "${TWO_DAYS_AGO} 08:00:00"
+  make_old_file "${svc}/normal_old.log" "${TWO_DAYS_AGO} 08:00:00"
+  make_old_file "${svc}/mid/gets_new_file/old.log" "${TWO_DAYS_AGO} 08:00:00"
+  make_old_file "${svc}/mid/vanishes/old.log" "${TWO_DAYS_AGO} 08:00:00"
+  touch -d "${TWO_DAYS_AGO} 08:00:00" -- "${svc}/mid/gets_new_file" "${svc}/mid/vanishes"
+
+  local rc=0 out
+  out="$( {
+      # レポートを書き終えて確認待ちになってから、スキャン後の変化を起こして y を送る
+      wait_for_report_end "$report" || true
+      touch -- "${svc}/touched_after_scan.log"
+      printf 'new\n' > "${svc}/mid/gets_new_file/new_today.log"
+      rm -f -- "${svc}/mid/vanishes/old.log"
+      printf 'y\n'
+    } | bash "$TARGET_SCRIPT" -d "$base" -o "$out_dir" 2>&1 )" || rc=$?
+
+  assert_eq "$rc" "0" "Test16: スキップだけなら exit 0"
+  assert_exists "${svc}/touched_after_scan.log" "Test16: スキャン後に本日更新されたファイルは削除しない"
+  assert_not_exists "${svc}/normal_old.log" "Test16: 変化していない古いファイルは削除する"
+  assert_exists "${svc}/mid/gets_new_file/new_today.log" "Test16: 新しく増えたファイルは残る"
+  assert_not_exists "${svc}/mid/gets_new_file/old.log" "Test16: 同じディレクトリの古いファイルは削除する"
+  assert_exists "${svc}/mid/gets_new_file" "Test16: 空でなくなったディレクトリは残す"
+  assert_not_exists "${svc}/mid/vanishes" "Test16: 空のままのディレクトリは削除する"
+
+  assert_file_contains "$report" $'F\tスキップ\t'"${svc}/touched_after_scan.log"$'\tスキャン後に更新' "Test16: 本日更新のスキップ理由を書く"
+  assert_file_contains "$report" $'F\tスキップ\t'"${svc}/mid/vanishes/old.log"$'\t既に存在しません' "Test16: 消えていたファイルの理由を書く"
+  assert_file_contains "$report" $'D\tスキップ\t'"${svc}/mid/gets_new_file"$'\t空ではない' "Test16: 空でないディレクトリの理由を書く"
+  assert_file_contains "$report" "削除済みファイル数      : 2 件 (スキップ: 2 件, 失敗: 0 件)" "Test16: ファイルの件数"
+  assert_file_contains "$report" "削除済みディレクトリ数  : 1 件 (スキップ: 1 件, 失敗: 0 件)" "Test16: ディレクトリの件数"
+  assert_file_contains "$report" "ステータス: 削除を実行しました (一部は未削除: 失敗 0 件, スキップ 3 件" "Test16: 実行ステータスに未削除の内訳を書く"
+  assert_contains "$out" "ファイルをスキップしました: ${svc}/touched_after_scan.log" "Test16: 画面にもスキップを表示"
+  assert_not_contains "$out" "削除に失敗しました" "Test16: スキップを失敗として表示しない"
+}
+
+# ==============================================================================
+# Test 17: 確認待ちで中断されたら [削除実行結果] に中断を記録する
+# ==============================================================================
+run_test_17_interrupt_records_status() {
+  printf '\n=== Test 17: 中断 (SIGTERM) の記録 ===\n'
+  local base="${TEST_ROOT}/t17/logs"
+  local out_dir="${TEST_ROOT}/t17/out"
+  local svc="${base}/front/logs/intra-web"
+  local report="${out_dir}/delete_target_list.txt"
+  local fifo="${TEST_ROOT}/t17/stdin.fifo"
+  make_old_file "${svc}/old.log" "${TWO_DAYS_AGO} 08:00:00"
+  mkfifo -- "$fifo"
+
+  bash "$TARGET_SCRIPT" -d "$base" -o "$out_dir" < "$fifo" > "${TEST_ROOT}/t17/screen.txt" 2>&1 &
+  local pid=$!
+  local wfd
+  # 書き込み側を開いておくと、スクリプトの read は EOF にならず確認待ちで止まる
+  exec {wfd}>"$fifo"
+  wait_for_report_end "$report" || true
+  sleep 0.5
+  kill -TERM "$pid" 2>/dev/null || true
+  local rc=0
+  wait "$pid" || rc=$?
+  exec {wfd}>&-
+
+  assert_eq "$rc" "143" "Test17: SIGTERM では exit 143"
+  assert_exists "${svc}/old.log" "Test17: 確認待ちで中断したら削除しない"
+  assert_file_contains "$report" "ステータス: 中断 (削除前にシグナル SIGTERM を受信しました。削除は実行していません)" "Test17: 中断をレポートに記録"
+  assert_file_contains "${TEST_ROOT}/t17/screen.txt" "シグナル SIGTERM を受信したため終了します" "Test17: 画面にも中断を表示"
+
+  rc=0
+  bash "$TARGET_SCRIPT" -n -d "$base" -o "$out_dir" > /dev/null 2>&1 || rc=$?
+  assert_eq "$rc" "0" "Test17: 中断後もロックは解放されている"
+  local leftovers
+  leftovers="$(find "${TMPDIR:-/tmp}" -maxdepth 1 -name 'cleanup_logs.*' -newer "$fifo" -type d 2>/dev/null | wc -l)"
+  assert_eq "$leftovers" "0" "Test17: 一時ディレクトリを残さない"
+}
+
+# ==============================================================================
+# Test 18: flock が無いとき (mkdir ロック)。他の実行のロックを消さない
+# ==============================================================================
+run_test_18_mkdir_lock_fallback() {
+  printf '\n=== Test 18: mkdir によるロック (flock なし) ===\n'
+  local base="${TEST_ROOT}/t18/logs"
+  local out_dir="${TEST_ROOT}/t18/out"
+  local fakebin="${TEST_ROOT}/t18/bin"
+  mkdir -p -- "$base" "$out_dir" "$fakebin"
+  local cmd cmd_path
+  for cmd in bash sh env find xargs sort tr wc cut paste cat cp mktemp readlink dirname basename \
+    date df du sha256sum cksum rm rmdir mkdir sleep head; do
+    cmd_path="$(command -v "$cmd")"
+    ln -s -- "$cmd_path" "${fakebin}/${cmd}"
+  done
+
+  local base_real hash lock_dir
+  base_real="$(readlink -f -- "$base")"
+  hash="$(printf '%s' "$base_real" | sha256sum | awk '{print $1}')"
+  if [[ -d /var/lock && -w /var/lock ]]; then
+    lock_dir="/var/lock/cleanup_logs.${hash}.lock.dir"
+  else
+    lock_dir="${out_dir}/.cleanup_logs.${hash}.lock.dir"
+  fi
+  rm -rf -- "$lock_dir"
+
+  # 生きている別プロセスのロック
+  mkdir -- "$lock_dir"
+  printf '%s\n' "$$" > "${lock_dir}/pid"
+  local rc=0 text
+  text="$(PATH="$fakebin" bash "$TARGET_SCRIPT" -n -d "$base" -o "$out_dir" 2>&1)" || rc=$?
+  assert_eq "$rc" "1" "Test18: 他の実行中は exit 1"
+  assert_contains "$text" "別の実行が進行中です" "Test18: 同時実行を拒否する"
+  assert_exists "${lock_dir}/pid" "Test18: 拒否したとき他の実行のロックを消さない"
+
+  # 終了済みプロセスのロックは回収する
+  local stale_pid
+  sleep 0 &
+  stale_pid=$!
+  wait "$stale_pid" || true
+  printf '%s\n' "$stale_pid" > "${lock_dir}/pid"
+  rc=0
+  PATH="$fakebin" bash "$TARGET_SCRIPT" -n -d "$base" -o "$out_dir" > /dev/null 2>&1 || rc=$?
+  assert_eq "$rc" "0" "Test18: 古いロックを回収して実行できる"
+  assert_not_exists "$lock_dir" "Test18: 実行後に自分のロックを外す"
+  rm -rf -- "$lock_dir"
+}
+
+# ==============================================================================
+# Test 19: ベースがシンボリックリンクのとき実パスを記録する
+# ==============================================================================
+run_test_19_base_real_path() {
+  printf '\n=== Test 19: ベースの実パス ===\n'
+  local real="${TEST_ROOT}/t19/real_logs"
+  local link="${TEST_ROOT}/t19/link_logs"
+  local out_dir="${TEST_ROOT}/t19/out"
+  local report="${out_dir}/delete_target_list.txt"
+  mkdir -p -- "${real}/front/logs/intra-web"
+  ln -s -- "$real" "$link"
+  local real_resolved
+  real_resolved="$(readlink -f -- "$real")"
+
+  bash "$TARGET_SCRIPT" -n -d "$link" -o "$out_dir" > /dev/null 2>&1
+  assert_file_contains "$report" "ベースの実パス          : ${real_resolved}" "Test19: 実パスを見出しに書く"
+  assert_file_contains "$report" $'H\tbase_dir_real\t'"${real_resolved}" "Test19: 実パスを TSV の見出しに書く"
+
+  bash "$TARGET_SCRIPT" -n -d "$real" -o "$out_dir" > /dev/null 2>&1
+  assert_file_not_contains "$report" "ベースの実パス" "Test19: 実パスと同じなら書かない"
+}
+
+# ==============================================================================
+# Test 20: current のリンク先の末尾に / があっても中間リンクを守る
+# ==============================================================================
+run_test_20_trailing_slash_chain() {
+  printf '\n=== Test 20: 末尾 / 付きの多段 current ===\n'
+  local base="${TEST_ROOT}/t20/logs"
+  local out_dir="${TEST_ROOT}/t20/out"
+  local svc="${base}/front/logs/intra-web"
+  make_old_file "${svc}/mid/actual/a.log" "${TWO_DAYS_AGO} 08:00:00"
+  make_old_symlink "actual" "${svc}/mid/latest"
+  make_old_symlink "latest/" "${svc}/mid/current"
+  make_old_file "${svc}/mid/obsolete/b.log" "${TWO_DAYS_AGO} 08:00:00"
+
+  local rc=0
+  printf 'y\n' | bash "$TARGET_SCRIPT" -d "$base" -o "$out_dir" > /dev/null 2>&1 || rc=$?
+  assert_eq "$rc" "0" "Test20: exit 0"
+  assert_exists "${svc}/mid/latest" "Test20: 中間リンク latest は削除しない"
+  assert_exists "${svc}/mid/actual/a.log" "Test20: 最終リンク先は削除しない"
+  assert_exists "${svc}/mid/current" "Test20: current は削除しない"
+  assert_not_exists "${svc}/mid/obsolete" "Test20: 無関係な古いディレクトリは削除する"
+}
+
+# ==============================================================================
+# Test 21: まとめて削除するときの区切り (2000 件) をまたいでも正しく削除する
+# ==============================================================================
+run_test_21_batch_delete() {
+  printf '\n=== Test 21: 大量削除 (区切りをまたぐ件数) ===\n'
+  local base="${TEST_ROOT}/t21/logs"
+  local out_dir="${TEST_ROOT}/t21/out"
+  local svc="${base}/front/logs/intra-web"
+  local report="${out_dir}/delete_target_list.txt"
+  mkdir -p -- "${svc}/bulk" "${svc}/mid/chain" "${svc}/mid/deep/a/b/c"
+  local i
+  for (( i = 1; i <= 2500; i++ )); do
+    : > "${svc}/bulk/f_${i}.log"
+  done
+  for (( i = 1; i <= 2100; i++ )); do
+    mkdir -- "${svc}/mid/chain/d_${i}"
+  done
+  find "${svc}/bulk" "${svc}/mid" -mindepth 1 -exec touch -d "${TWO_DAYS_AGO} 08:00:00" -- {} +
+
+  local rc=0
+  printf 'y\n' | bash "$TARGET_SCRIPT" -d "$base" -o "$out_dir" > /dev/null 2>&1 || rc=$?
+  assert_eq "$rc" "0" "Test21: exit 0"
+  assert_file_contains "$report" "削除対象ファイル総数    : 2500 件" "Test21: ファイル 2500 件が対象"
+  assert_file_contains "$report" "削除対象ディレクトリ総数: 2105 件" "Test21: ディレクトリ 2105 件が対象"
+  assert_file_contains "$report" "削除済みファイル数      : 2500 件 (スキップ: 0 件, 失敗: 0 件)" "Test21: ファイルをすべて削除"
+  assert_file_contains "$report" "削除済みディレクトリ数  : 2105 件 (スキップ: 0 件, 失敗: 0 件)" "Test21: 子から親の順にすべて削除"
+  assert_file_contains "$report" "ステータス: 削除を実行しました" "Test21: 実行ステータスを書く"
+  assert_exists "${svc}/bulk" "Test21: mid 以外のディレクトリは残す"
+  assert_exists "${svc}/mid" "Test21: mid 自体は残す"
+  assert_not_exists "${svc}/mid/chain" "Test21: 空になった親も削除"
+  assert_not_exists "${svc}/mid/deep" "Test21: 入れ子の空ディレクトリも削除"
+  local remaining
+  remaining="$(find "${svc}/bulk" -type f | wc -l)"
+  assert_eq "$remaining" "0" "Test21: 古いファイルは残っていない"
+}
+
+# ==============================================================================
+# Test 22: 読めない mid 配下のディレクトリは、空とみなして削除対象にしない
+# ==============================================================================
+run_test_22_unreadable_dir_not_empty() {
+  printf '\n=== Test 22: 読めないディレクトリ ===\n'
+  if (( EUID == 0 )); then
+    pass "Test22: root では読み取り権限の検証を省略"
+    return 0
+  fi
+  local base="${TEST_ROOT}/t22/logs"
+  local out_dir="${TEST_ROOT}/t22/out"
+  local svc="${base}/front/logs/intra-web"
+  local report="${out_dir}/delete_target_list.txt"
+  make_old_file "${svc}/mid/locked_dir/inner.log" "${TWO_DAYS_AGO} 08:00:00"
+  touch -d "${TWO_DAYS_AGO} 08:00:00" -- "${svc}/mid/locked_dir"
+  chmod 000 -- "${svc}/mid/locked_dir"
+  local rc=0
+  bash "$TARGET_SCRIPT" -n -d "$base" -o "$out_dir" > /dev/null 2>&1 || rc=$?
+  chmod 755 -- "${svc}/mid/locked_dir"
+  assert_eq "$rc" "0" "Test22: exit 0"
+  assert_delete_section_not_contains "$report" "${svc}/mid/locked_dir" "Test22: 中身が分からないディレクトリは削除対象にしない"
+  assert_file_contains "$report" "mid 配下のログ検索中にエラーが発生しました" "Test22: 読めなかったことはスキャン警告に書く"
+}
+
 # ==============================================================================
 # テスト実行
 # ==============================================================================
@@ -1149,6 +1464,14 @@ run_test_11_protection_scope
 run_test_12_inventory_depth
 run_test_13_refuse_script_output
 run_test_14_concurrent_lock
+run_test_15_tree_order_and_special_names
+run_test_16_recheck_before_delete
+run_test_17_interrupt_records_status
+run_test_18_mkdir_lock_fallback
+run_test_19_base_real_path
+run_test_20_trailing_slash_chain
+run_test_21_batch_delete
+run_test_22_unreadable_dir_not_empty
 
 printf '\n================================================================================\n'
 printf 'テスト結果サマリ: PASS=%d, FAIL=%d\n' "$PASS_COUNT" "$FAIL_COUNT"

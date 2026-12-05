@@ -130,10 +130,518 @@ function Initialize-ReportPalette {
 
 Initialize-ReportPalette
 
+# ------------------------------------------------------------------------------
+# 件数に比例する処理の高速化
+# Windows PowerShell 5.1 では関数呼び出し 1 回に数十マイクロ秒かかり、[pscustomobject] は
+# 1 件あたり約 1.8 KB を使う。構造行 (数十万〜百万行) の読み取りとシート行の作成は、
+# C# の小さな補助クラスで行う。Add-Type が使えない環境では、同じ結果を返す
+# PowerShell クラス (CleanupReportFastPs) に切り替える (遅いが結果は同じ)。
+# C# のソースに日本語は入れない (表示文字列は PowerShell 側から渡す)。
+# ------------------------------------------------------------------------------
+$script:ReportFastSource = @'
+using System;
+using System.Collections.Generic;
+using System.Globalization;
+using System.Text;
+using System.Text.RegularExpressions;
+
+public sealed class CleanupInventoryEntryV1
+{
+    public string Tier { get; set; }
+    public string Service { get; set; }
+    public string Kind { get; set; }
+    public string Path { get; set; }
+    public string LinkTarget { get; set; }
+    public long OwnBytes { get; set; }
+    public long AggBytes { get; set; }
+    public string Mtime { get; set; }
+    public int Depth { get; set; }
+}
+
+public static class CleanupReportFastV1
+{
+    private static readonly string[] Units = new string[] { "B", "KB", "MB", "GB", "TB", "PB" };
+    private static readonly Regex ServicePattern = new Regex("/(front|back)/logs/([^/]+)(/|$)", RegexOptions.IgnoreCase | RegexOptions.CultureInvariant);
+
+    // 0: OK, 1: too few columns, 2: number parse error
+    public static int AddEntryLine(string line, List<object> target)
+    {
+        if (line == null || target == null) { return 1; }
+        string[] f = line.Split('\t');
+        if (f.Length < 10) { return 1; }
+        long own;
+        long agg;
+        int depth;
+        if (!long.TryParse(f[6], NumberStyles.Integer, CultureInfo.InvariantCulture, out own) ||
+            !long.TryParse(f[7], NumberStyles.Integer, CultureInfo.InvariantCulture, out agg) ||
+            !int.TryParse(f[9], NumberStyles.Integer, CultureInfo.InvariantCulture, out depth))
+        {
+            return 2;
+        }
+        CleanupInventoryEntryV1 e = new CleanupInventoryEntryV1();
+        e.Tier = UnescapeTsv(f[1]);
+        e.Service = UnescapeTsv(f[2]);
+        e.Kind = UnescapeTsv(f[3]);
+        e.Path = UnescapeTsv(f[4]);
+        e.LinkTarget = UnescapeTsv(f[5]);
+        e.OwnBytes = own;
+        e.AggBytes = agg;
+        e.Mtime = UnescapeTsv(f[8]);
+        e.Depth = depth;
+        target.Add(e);
+        return 0;
+    }
+
+    public static string UnescapeTsv(string value)
+    {
+        if (string.IsNullOrEmpty(value)) { return string.Empty; }
+        if (value.IndexOf('\\') < 0) { return value; }
+        StringBuilder sb = new StringBuilder(value.Length);
+        for (int i = 0; i < value.Length; i++)
+        {
+            char ch = value[i];
+            if (ch == '\\' && i + 1 < value.Length)
+            {
+                char next = value[i + 1];
+                switch (next)
+                {
+                    case '\\': sb.Append('\\'); break;
+                    case 't': sb.Append('\t'); break;
+                    case 'n': sb.Append('\n'); break;
+                    case 'r': sb.Append('\r'); break;
+                    default: sb.Append('\\'); sb.Append(next); break;
+                }
+                i++;
+            }
+            else
+            {
+                sb.Append(ch);
+            }
+        }
+        return sb.ToString();
+    }
+
+    // cleanup_logs.sh の human_bytes と同じ丸め (表示単位で 1 回だけ四捨五入)
+    public static string FormatByteSize(long n)
+    {
+        if (n < 0) { return string.Empty; }
+        if (n < 1024) { return n.ToString(CultureInfo.InvariantCulture) + " B"; }
+        int i = 1;
+        long d = 1024;
+        while (i < 5 && n / d >= 1024) { d *= 1024; i++; }
+        long tenths = (n / d) * 10 + ((n % d) * 10 + d / 2) / d;
+        if (tenths >= 10240 && i < 5)
+        {
+            d *= 1024;
+            i++;
+            tenths = (n / d) * 10 + ((n % d) * 10 + d / 2) / d;
+        }
+        return (tenths / 10).ToString(CultureInfo.InvariantCulture) + "." + (tenths % 10).ToString(CultureInfo.InvariantCulture) + " " + Units[i];
+    }
+
+    public static string ToExcelText(string text)
+    {
+        if (string.IsNullOrEmpty(text)) { return string.Empty; }
+        char lead = text[0];
+        if (lead == '=' || lead == '+' || lead == '-' || lead == '@' || lead == '\'') { return "'" + text; }
+        return text;
+    }
+
+    // "yyyy-MM-dd HH:mm:ss" -> Excel serial date (double). null when not parseable.
+    public static object ToExcelDate(string text)
+    {
+        DateTime parsed;
+        if (!string.IsNullOrEmpty(text) && DateTime.TryParseExact(text, "yyyy-MM-dd HH:mm:ss", CultureInfo.InvariantCulture, DateTimeStyles.None, out parsed))
+        {
+            return parsed.ToOADate();
+        }
+        return null;
+    }
+
+    public static string GetLeaf(string path)
+    {
+        if (string.IsNullOrEmpty(path)) { return string.Empty; }
+        string trim = path.TrimEnd('/');
+        int index = trim.LastIndexOf('/');
+        return index < 0 ? trim : trim.Substring(index + 1);
+    }
+
+    public static string[] TierServiceFromPath(string path)
+    {
+        if (!string.IsNullOrEmpty(path))
+        {
+            Match m = ServicePattern.Match(path);
+            if (m.Success) { return new string[] { m.Groups[1].Value, m.Groups[2].Value }; }
+        }
+        return new string[] { "-", "-" };
+    }
+
+    private static bool KeepTreeEntry(CleanupInventoryEntryV1 e, int maxDepth, bool dirsOnly)
+    {
+        if (e == null) { return false; }
+        if (maxDepth >= 0 && e.Depth > maxDepth) { return false; }
+        if (dirsOnly && e.Kind != "D") { return false; }
+        return true;
+    }
+
+    public static int CountTreeRows(List<object> entries, int maxDepth, bool dirsOnly)
+    {
+        int count = 0;
+        if (entries == null) { return 0; }
+        for (int i = 0; i < entries.Count; i++)
+        {
+            if (KeepTreeEntry(entries[i] as CleanupInventoryEntryV1, maxDepth, dirsOnly)) { count++; }
+        }
+        return count;
+    }
+
+    // labels: 0 dir, 1 file, 2 symlink, 3 other, 4 outside of services
+    public static int FillTreeChunk(List<object> entries, int start, int maxDepth, bool dirsOnly, object[,] chunk, string[] labels, out int next)
+    {
+        int capacity = chunk.GetLength(0);
+        int r = 0;
+        int i = start;
+        for (; i < entries.Count && r < capacity; i++)
+        {
+            CleanupInventoryEntryV1 e = entries[i] as CleanupInventoryEntryV1;
+            if (!KeepTreeEntry(e, maxDepth, dirsOnly)) { continue; }
+            long size = e.Kind == "D" ? e.AggBytes : e.OwnBytes;
+            string kindLabel = e.Kind == "D" ? labels[0] : (e.Kind == "F" ? labels[1] : (e.Kind == "L" ? labels[2] : labels[3]));
+            string service = e.Service == "-" ? labels[4] : e.Service;
+            string leaf = GetLeaf(e.Path);
+            string tree = e.Depth > 0 ? new string(' ', e.Depth * 2) + leaf : leaf;
+            chunk[r, 0] = (double)e.Depth;
+            chunk[r, 1] = ToExcelText(kindLabel);
+            chunk[r, 2] = ToExcelText(e.Tier);
+            chunk[r, 3] = ToExcelText(service);
+            chunk[r, 4] = ToExcelText(tree);
+            chunk[r, 5] = ToExcelText(e.Path);
+            chunk[r, 6] = (double)size;
+            chunk[r, 7] = FormatByteSize(size);
+            object date = ToExcelDate(e.Mtime);
+            chunk[r, 8] = date != null ? date : (object)ToExcelText(e.Mtime);
+            chunk[r, 9] = ToExcelText(e.LinkTarget);
+            r++;
+        }
+        next = i;
+        return r;
+    }
+
+    // labels: 0 outside of services, 1 size unknown note
+    // totals: [0] own bytes of rows found in the index, [1] rows found, [2] rows not found
+    // missingRows receives the 0-based row numbers (from the first data row) of rows not found
+    public static int FillTargetChunk(List<string> paths, int start, Dictionary<string, object> index, bool directorySize, bool inventoryPresent,
+        object[,] chunk, string[] labels, long[] totals, List<int> missingRows, out int next)
+    {
+        int capacity = chunk.GetLength(0);
+        int r = 0;
+        int i = start;
+        for (; i < paths.Count && r < capacity; i++)
+        {
+            string path = paths[i];
+            object found;
+            CleanupInventoryEntryV1 e = null;
+            if (path != null && index.TryGetValue(path, out found)) { e = found as CleanupInventoryEntryV1; }
+            string tier = "-";
+            string service = labels[0];
+            string mtime = string.Empty;
+            string note = string.Empty;
+            object sizeCell = string.Empty;
+            string sizeText = string.Empty;
+            if (e != null)
+            {
+                tier = e.Tier;
+                service = e.Service == "-" ? labels[0] : e.Service;
+                mtime = e.Mtime;
+                long bytes = (directorySize || e.Kind == "D") ? e.AggBytes : e.OwnBytes;
+                sizeCell = (double)bytes;
+                sizeText = FormatByteSize(bytes);
+                totals[0] += e.OwnBytes;
+                totals[1]++;
+            }
+            else
+            {
+                string[] ts = TierServiceFromPath(path);
+                tier = ts[0];
+                if (ts[1] != "-") { service = ts[1]; }
+                if (inventoryPresent)
+                {
+                    note = labels[1];
+                    missingRows.Add(i);
+                }
+                totals[2]++;
+            }
+            chunk[r, 0] = ToExcelText(path);
+            chunk[r, 1] = ToExcelText(tier);
+            chunk[r, 2] = ToExcelText(service);
+            chunk[r, 3] = sizeCell;
+            chunk[r, 4] = sizeText;
+            object date = ToExcelDate(mtime);
+            chunk[r, 5] = date != null ? date : (object)ToExcelText(mtime);
+            chunk[r, 6] = ToExcelText(note);
+            r++;
+        }
+        next = i;
+        return r;
+    }
+}
+'@
+
+# Add-Type が使えない環境向け。CleanupReportFastV1 と同じ結果を返す。
+class CleanupInventoryEntryPs {
+    [string]$Tier
+    [string]$Service
+    [string]$Kind
+    [string]$Path
+    [string]$LinkTarget
+    [long]$OwnBytes
+    [long]$AggBytes
+    [string]$Mtime
+    [int]$Depth
+}
+
+class CleanupReportFastPs {
+    static [int] AddEntryLine([string]$line, [System.Collections.Generic.List[object]]$target) {
+        if ($null -eq $line -or $null -eq $target) { return 1 }
+        $f = $line.Split([char]9)
+        if ($f.Length -lt 10) { return 1 }
+        $own = [long]0
+        $agg = [long]0
+        $depth = 0
+        $inv = [System.Globalization.CultureInfo]::InvariantCulture
+        $style = [System.Globalization.NumberStyles]::Integer
+        if (-not ([long]::TryParse($f[6], $style, $inv, [ref]$own) -and [long]::TryParse($f[7], $style, $inv, [ref]$agg) -and [int]::TryParse($f[9], $style, $inv, [ref]$depth))) {
+            return 2
+        }
+        $e = [CleanupInventoryEntryPs]::new()
+        $e.Tier = [CleanupReportFastPs]::UnescapeTsv($f[1])
+        $e.Service = [CleanupReportFastPs]::UnescapeTsv($f[2])
+        $e.Kind = [CleanupReportFastPs]::UnescapeTsv($f[3])
+        $e.Path = [CleanupReportFastPs]::UnescapeTsv($f[4])
+        $e.LinkTarget = [CleanupReportFastPs]::UnescapeTsv($f[5])
+        $e.OwnBytes = $own
+        $e.AggBytes = $agg
+        $e.Mtime = [CleanupReportFastPs]::UnescapeTsv($f[8])
+        $e.Depth = $depth
+        $target.Add($e)
+        return 0
+    }
+
+    static [string] UnescapeTsv([string]$value) {
+        if ([string]::IsNullOrEmpty($value)) { return '' }
+        if ($value.IndexOf([char]92) -lt 0) { return $value }
+        $sb = New-Object System.Text.StringBuilder
+        for ($i = 0; $i -lt $value.Length; $i++) {
+            $ch = $value[$i]
+            if ($ch -eq [char]92 -and ($i + 1) -lt $value.Length) {
+                $next = $value[$i + 1]
+                if ($next -ceq [char]92) { [void]$sb.Append([char]92) }
+                elseif ($next -ceq 't') { [void]$sb.Append([char]9) }
+                elseif ($next -ceq 'n') { [void]$sb.Append([char]10) }
+                elseif ($next -ceq 'r') { [void]$sb.Append([char]13) }
+                else { [void]$sb.Append([char]92); [void]$sb.Append($next) }
+                $i++
+            }
+            else {
+                [void]$sb.Append($ch)
+            }
+        }
+        return $sb.ToString()
+    }
+
+    static [string] FormatByteSize([long]$n) {
+        if ($n -lt 0) { return '' }
+        if ($n -lt 1024) { return ([string]$n + ' B') }
+        $units = @('B', 'KB', 'MB', 'GB', 'TB', 'PB')
+        $i = 1
+        $d = [long]1024
+        $r = [long]0
+        $unused = [long]0
+        while ($i -lt 5 -and [Math]::DivRem($n, $d, [ref]$r) -ge 1024) {
+            $d = [long]($d * 1024)
+            $i++
+        }
+        $q = [Math]::DivRem($n, $d, [ref]$r)
+        $tenths = [long]($q * 10) + [Math]::DivRem([long]($r * 10 + ($d -shr 1)), $d, [ref]$unused)
+        if ($tenths -ge 10240 -and $i -lt 5) {
+            $d = [long]($d * 1024)
+            $i++
+            $q = [Math]::DivRem($n, $d, [ref]$r)
+            $tenths = [long]($q * 10) + [Math]::DivRem([long]($r * 10 + ($d -shr 1)), $d, [ref]$unused)
+        }
+        $whole = [Math]::DivRem([long]$tenths, [long]10, [ref]$r)
+        return [string]::Format([System.Globalization.CultureInfo]::InvariantCulture, '{0}.{1} {2}', $whole, $r, $units[$i])
+    }
+
+    static [string] ToExcelText([string]$text) {
+        if ([string]::IsNullOrEmpty($text)) { return '' }
+        $lead = $text[0]
+        if ($lead -eq '=' -or $lead -eq '+' -or $lead -eq '-' -or $lead -eq '@' -or $lead -eq "'") { return "'" + $text }
+        return $text
+    }
+
+    static [object] ToExcelDate([string]$text) {
+        $parsed = [datetime]::MinValue
+        if (-not [string]::IsNullOrEmpty($text) -and [datetime]::TryParseExact($text, 'yyyy-MM-dd HH:mm:ss', [System.Globalization.CultureInfo]::InvariantCulture, [System.Globalization.DateTimeStyles]::None, [ref]$parsed)) {
+            return $parsed.ToOADate()
+        }
+        return $null
+    }
+
+    static [string] GetLeaf([string]$path) {
+        if ([string]::IsNullOrEmpty($path)) { return '' }
+        $trim = $path.TrimEnd('/')
+        $index = $trim.LastIndexOf('/')
+        if ($index -lt 0) { return $trim }
+        return $trim.Substring($index + 1)
+    }
+
+    static [string[]] TierServiceFromPath([string]$path) {
+        if (-not [string]::IsNullOrEmpty($path)) {
+            $m = [regex]::Match($path, '/(front|back)/logs/([^/]+)(/|$)', 'IgnoreCase, CultureInvariant')
+            if ($m.Success) { return @($m.Groups[1].Value, $m.Groups[2].Value) }
+        }
+        return @('-', '-')
+    }
+
+    static [bool] KeepTreeEntry([object]$e, [int]$maxDepth, [bool]$dirsOnly) {
+        if ($null -eq $e) { return $false }
+        if ($maxDepth -ge 0 -and [int]$e.Depth -gt $maxDepth) { return $false }
+        if ($dirsOnly -and [string]$e.Kind -cne 'D') { return $false }
+        return $true
+    }
+
+    static [int] CountTreeRows([System.Collections.Generic.List[object]]$entries, [int]$maxDepth, [bool]$dirsOnly) {
+        if ($null -eq $entries) { return 0 }
+        $count = 0
+        foreach ($e in $entries) {
+            if ([CleanupReportFastPs]::KeepTreeEntry($e, $maxDepth, $dirsOnly)) { $count++ }
+        }
+        return $count
+    }
+
+    static [int] FillTreeChunk([System.Collections.Generic.List[object]]$entries, [int]$start, [int]$maxDepth, [bool]$dirsOnly, [object[,]]$chunk, [string[]]$labels, [ref]$next) {
+        $capacity = $chunk.GetLength(0)
+        $r = 0
+        $i = $start
+        for (; $i -lt $entries.Count -and $r -lt $capacity; $i++) {
+            $e = $entries[$i]
+            if (-not [CleanupReportFastPs]::KeepTreeEntry($e, $maxDepth, $dirsOnly)) { continue }
+            $kind = [string]$e.Kind
+            $size = [long]$e.OwnBytes
+            if ($kind -ceq 'D') { $size = [long]$e.AggBytes }
+            $kindLabel = $labels[3]
+            if ($kind -ceq 'D') { $kindLabel = $labels[0] } elseif ($kind -ceq 'F') { $kindLabel = $labels[1] } elseif ($kind -ceq 'L') { $kindLabel = $labels[2] }
+            $service = [string]$e.Service
+            if ($service -ceq '-') { $service = $labels[4] }
+            $leaf = [CleanupReportFastPs]::GetLeaf([string]$e.Path)
+            $tree = $leaf
+            if ([int]$e.Depth -gt 0) { $tree = (New-Object string ([char]32, ([int]$e.Depth * 2))) + $leaf }
+            $chunk[$r, 0] = [double]$e.Depth
+            $chunk[$r, 1] = [CleanupReportFastPs]::ToExcelText($kindLabel)
+            $chunk[$r, 2] = [CleanupReportFastPs]::ToExcelText([string]$e.Tier)
+            $chunk[$r, 3] = [CleanupReportFastPs]::ToExcelText($service)
+            $chunk[$r, 4] = [CleanupReportFastPs]::ToExcelText($tree)
+            $chunk[$r, 5] = [CleanupReportFastPs]::ToExcelText([string]$e.Path)
+            $chunk[$r, 6] = [double]$size
+            $chunk[$r, 7] = [CleanupReportFastPs]::FormatByteSize($size)
+            $date = [CleanupReportFastPs]::ToExcelDate([string]$e.Mtime)
+            if ($null -ne $date) { $chunk[$r, 8] = $date } else { $chunk[$r, 8] = [CleanupReportFastPs]::ToExcelText([string]$e.Mtime) }
+            $chunk[$r, 9] = [CleanupReportFastPs]::ToExcelText([string]$e.LinkTarget)
+            $r++
+        }
+        $next.Value = $i
+        return $r
+    }
+
+    static [int] FillTargetChunk([System.Collections.Generic.List[string]]$paths, [int]$start, [System.Collections.Generic.Dictionary[string, object]]$index, [bool]$directorySize, [bool]$inventoryPresent,
+        [object[,]]$chunk, [string[]]$labels, [long[]]$totals, [System.Collections.Generic.List[int]]$missingRows, [ref]$next) {
+        $capacity = $chunk.GetLength(0)
+        $r = 0
+        $i = $start
+        for (; $i -lt $paths.Count -and $r -lt $capacity; $i++) {
+            $path = $paths[$i]
+            $found = $null
+            $e = $null
+            if ($null -ne $path -and $index.TryGetValue($path, [ref]$found)) { $e = $found }
+            $tier = '-'
+            $service = $labels[0]
+            $mtime = ''
+            $note = ''
+            $sizeCell = ''
+            $sizeText = ''
+            if ($null -ne $e) {
+                $tier = [string]$e.Tier
+                if ([string]$e.Service -cne '-') { $service = [string]$e.Service }
+                $mtime = [string]$e.Mtime
+                $bytes = [long]$e.OwnBytes
+                if ($directorySize -or [string]$e.Kind -ceq 'D') { $bytes = [long]$e.AggBytes }
+                $sizeCell = [double]$bytes
+                $sizeText = [CleanupReportFastPs]::FormatByteSize($bytes)
+                $totals[0] += [long]$e.OwnBytes
+                $totals[1]++
+            }
+            else {
+                $ts = [CleanupReportFastPs]::TierServiceFromPath($path)
+                $tier = $ts[0]
+                if ($ts[1] -cne '-') { $service = $ts[1] }
+                if ($inventoryPresent) {
+                    $note = $labels[1]
+                    $missingRows.Add($i)
+                }
+                $totals[2]++
+            }
+            $chunk[$r, 0] = [CleanupReportFastPs]::ToExcelText($path)
+            $chunk[$r, 1] = [CleanupReportFastPs]::ToExcelText($tier)
+            $chunk[$r, 2] = [CleanupReportFastPs]::ToExcelText($service)
+            $chunk[$r, 3] = $sizeCell
+            $chunk[$r, 4] = $sizeText
+            $date = [CleanupReportFastPs]::ToExcelDate($mtime)
+            if ($null -ne $date) { $chunk[$r, 5] = $date } else { $chunk[$r, 5] = [CleanupReportFastPs]::ToExcelText($mtime) }
+            $chunk[$r, 6] = [CleanupReportFastPs]::ToExcelText($note)
+            $r++
+        }
+        $next.Value = $i
+        return $r
+    }
+}
+
+# 使う実装を決める。型は文字列で参照する (クラスを含むスクリプトでは、型リテラルが
+# 解析時に解決されるため、Add-Type 前の型名を直接書けない)。
+function Initialize-ReportFast {
+    param([switch]$ForcePowerShell)
+    $script:ReportFast = [CleanupReportFastPs]
+    $script:ReportFastCompiled = $false
+    if ($ForcePowerShell) {
+        return
+    }
+    try {
+        $type = 'CleanupReportFastV1' -as [type]
+        if ($null -eq $type) {
+            Add-Type -TypeDefinition $script:ReportFastSource -Language CSharp -ErrorAction Stop
+            $type = 'CleanupReportFastV1' -as [type]
+        }
+        if ($null -ne $type) {
+            $script:ReportFast = $type
+            $script:ReportFastCompiled = $true
+        }
+    }
+    catch {
+        $script:ReportFast = [CleanupReportFastPs]
+        $script:ReportFastCompiled = $false
+    }
+}
+
+Initialize-ReportFast
+
 function ConvertFrom-TsvEscaped {
     param([string]$Value)
     if ([string]::IsNullOrEmpty($Value)) {
         return ''
+    }
+    # ほとんどの値はエスケープを含まない。1 文字ずつのループを避ける
+    if ($Value.IndexOf([char]92) -lt 0) {
+        return $Value
     }
     $sb = New-Object System.Text.StringBuilder
     for ($i = 0; $i -lt $Value.Length; $i++) {
@@ -185,32 +693,33 @@ function Format-ByteSize {
     if ($n -lt 0) {
         return ''
     }
-    $units = @('B', 'KB', 'MB', 'GB', 'TB', 'PB')
     if ($n -lt 1024) {
         return ([string]$n + ' B')
     }
-    # cleanup_logs.sh の human_bytes と同じ。小数1桁で 1024.0 になったら次の単位へ繰り上げる。
-    # 1024 の倍数は double でも正確なので、割る前に余りを引く。
-    $whole = [int64]$n
-    $i = 0
-    while ($i -lt 5) {
-        $rem = [int64]($whole % 1024)
-        # double の / を int64 へキャストすると 0.5 が偶数丸めになる。整数除算と同じく 0 方向へ切り捨てる。
-        $whole = [int64][math]::Floor(($whole - $rem) / 1024.0)
+    # cleanup_logs.sh の human_bytes と同じ。表示する単位で、元のバイト数から 1 回で
+    # 小数第 1 位へ四捨五入する (単位ごとに切り捨ててから丸めると 0.1 ずれることがある)。
+    # 1024.0 になったら次の単位へ繰り上げる。double を使わず整数だけで計算する。
+    $i = 1
+    $d = [int64]1024
+    $r = [int64]0
+    $unused = [int64]0
+    while ($i -lt 5 -and [Math]::DivRem($n, $d, [ref]$r) -ge 1024) {
+        $d = [int64]($d * 1024)
         $i++
-        $frac = [int64][math]::Floor(($rem * 10 + 512) / 1024.0)
-        if ($frac -ge 10) {
-            $whole = $whole + [int64]1
-            $frac = [int64]0
-        }
-        if ($whole -ge 1024 -and $i -lt 5) {
-            continue
-        }
-        $culture = [System.Globalization.CultureInfo]::InvariantCulture
-        return [string]::Format($culture, '{0}.{1} {2}', $whole, $frac, $units[$i])
     }
-    return ''
+    $q = [Math]::DivRem($n, $d, [ref]$r)
+    $tenths = [int64]($q * 10) + [Math]::DivRem([int64]($r * 10 + ($d -shr 1)), $d, [ref]$unused)
+    if ($tenths -ge 10240 -and $i -lt 5) {
+        $d = [int64]($d * 1024)
+        $i++
+        $q = [Math]::DivRem($n, $d, [ref]$r)
+        $tenths = [int64]($q * 10) + [Math]::DivRem([int64]($r * 10 + ($d -shr 1)), $d, [ref]$unused)
+    }
+    $whole = [Math]::DivRem([int64]$tenths, [int64]10, [ref]$r)
+    return [string]::Format([System.Globalization.CultureInfo]::InvariantCulture, '{0}.{1} {2}', $whole, $r, $script:ByteUnits[$i])
 }
+
+$script:ByteUnits = @('B', 'KB', 'MB', 'GB', 'TB', 'PB')
 
 function ConvertTo-ExcelText {
     param($Value)
@@ -220,12 +729,27 @@ function ConvertTo-ExcelText {
     $text = [string]$Value
     if ($text.Length -gt 0) {
         $lead = $text[0]
-        if ($lead -eq '=' -or $lead -eq '+' -or $lead -eq '-' -or $lead -eq '@') {
+        # 先頭の ' は Excel が接頭辞として消すため、もう 1 つ付けて文字どおり残す
+        if ($lead -eq '=' -or $lead -eq '+' -or $lead -eq '-' -or $lead -eq '@' -or $lead -eq "'") {
             return "'" + $text
         }
     }
     return $text
 }
+
+# パスを鍵にする集合と辞書。Linux のパスは大文字と小文字を区別するため、
+# 大文字小文字を区別しない PowerShell のハッシュテーブルでは別のファイルが衝突する。
+function New-OrdinalSet {
+    return , (New-Object 'System.Collections.Generic.HashSet[string]' ([System.StringComparer]::Ordinal))
+}
+
+function New-OrdinalMap {
+    return , (New-Object 'System.Collections.Generic.Dictionary[string,object]' ([System.StringComparer]::Ordinal))
+}
+
+# 更新日時の列の表示形式。値は Excel の日時 (シリアル値) として書く (ToExcelDate)。
+# 文字列のまま書くと Excel が勝手に日時へ変換し、秒が消えたり ##### 表示になったりする。
+$script:ExcelDateTimeFormat = 'yyyy-mm-dd hh:mm:ss'
 
 function Get-UnixLeaf {
     param([string]$Path)
@@ -250,22 +774,12 @@ function Get-TierServiceFromPath {
     return $result
 }
 
-function Get-KindLabel {
-    param([string]$Kind)
-    switch ($Kind) {
-        'D' { return 'ディレクトリ' }
-        'F' { return 'ファイル' }
-        'L' { return 'シンボリックリンク' }
-        default { return 'その他' }
-    }
-}
-
 function Test-CautionText {
     param([string]$Text)
     if ([string]::IsNullOrEmpty($Text)) {
         return $false
     }
-    return [bool]($Text -match '注意|警告|失敗|スキップ|キャンセル|ディレクトリなし|循環|存在しません|解決不可|取得失敗|サイズ情報なし')
+    return [bool]($Text -match '注意|警告|失敗|スキップ|キャンセル|中断|ディレクトリなし|循環|存在しません|解決不可|取得失敗|サイズ情報なし')
 }
 
 function ConvertTo-Int64OrNull {
@@ -367,37 +881,24 @@ function Add-InventoryRecord {
                 })
         }
         'E' {
-            if ($fields.Count -lt 10) {
+            # 通常は ConvertFrom-CleanupReportText が直接読む。どの経路でも同じ型の行にする
+            $status = $script:ReportFast::AddEntryLine($Line, $Report.InventoryEntries)
+            if ($status -eq 1) {
                 [void]$Report.ParseNotes.Add('構造行の列数が不足しているため読み飛ばしました。')
-                return
             }
-            $own = ConvertTo-Int64OrNull $fields[6]
-            $agg = ConvertTo-Int64OrNull $fields[7]
-            $depth = ConvertTo-Int64OrNull $fields[9]
-            if ($null -eq $own -or $null -eq $agg -or $null -eq $depth) {
+            elseif ($status -eq 2) {
                 [void]$Report.ParseNotes.Add("構造行の数値を読めませんでした: $($fields[4])")
-                return
             }
-            [void]$Report.InventoryEntries.Add([pscustomobject]@{
-                    Tier       = $fields[1]
-                    Service    = $fields[2]
-                    Kind       = $fields[3]
-                    Path       = $fields[4]
-                    LinkTarget = $fields[5]
-                    OwnBytes   = $own
-                    AggBytes   = $agg
-                    Mtime      = $fields[8]
-                    Depth      = [int]$depth
-                })
         }
     }
 }
 
 function New-CleanupReport {
     $deletion = [pscustomobject]@{
-        Present      = $false
-        FinishedAt   = ''
-        Status       = ''
+        Present        = $false
+        FinishedAt     = ''
+        InterruptedAt  = ''
+        Status         = ''
         FilesDeleted = $null
         FilesSkipped = $null
         FilesFailed  = $null
@@ -439,9 +940,11 @@ function Add-PreambleLine {
     if ($Line -match '^=+$') {
         return
     }
-    if ($Line -match '^(.+?)\s{2,}:\s*(.*)$') {
-        $label = $Matches[1].Trim()
-        $value = $Matches[2]
+    # 「削除対象ディレクトリ総数: 3 件」のように、表示幅をそろえた結果コロンの前に
+    # 空白が無い見出しもある。行頭が空白の行は前の見出しの続きとして扱う。
+    if ($Line -match '^(?<label>[^\s:][^:]*?)\s*:\s*(?<value>.*)$') {
+        $label = $Matches['label'].Trim()
+        $value = $Matches['value']
         if ($Report.Headers.Contains($label)) {
             $Report.Headers[$label] = [string]$Report.Headers[$label] + "`n" + $value
         }
@@ -510,19 +1013,6 @@ function Add-ServiceSummaryLine {
         })
 }
 
-function Add-PathListLine {
-    param($List, [string]$Line)
-    if ($null -eq $Line) {
-        return
-    }
-    # パス末尾の空白はファイル名の一部になり得る。CR だけ外す。
-    $trim = $Line.TrimEnd([char]13)
-    if ($trim.Length -eq 0 -or $trim -eq '(なし)' -or $trim -match '^=+$') {
-        return
-    }
-    [void]$List.Add($trim)
-}
-
 function Add-ScanDetailLine {
     param($Report, [string]$Line)
     if ([string]::IsNullOrWhiteSpace($Line)) {
@@ -562,10 +1052,16 @@ function Add-DeleteIssueLine {
         [void]$Report.ParseNotes.Add('削除失敗・スキップ詳細の列数が不足しているため読み飛ばしました。')
         return
     }
+    # 4 列目 (理由) は新しい形式だけにある
+    $reason = ''
+    if ($fields.Count -ge 4) {
+        $reason = [string]$fields[3]
+    }
     [void]$Report.DeleteIssues.Add([pscustomobject]@{
             Kind   = [string]$fields[0]
             Status = [string]$fields[1]
             Path   = [string]$fields[2]
+            Reason = $reason
         })
 }
 
@@ -580,6 +1076,10 @@ function Add-DeletionResultLine {
     $Report.Deletion.Present = $true
     if ($Line -match '^削除完了日時\s*:\s*(.*)$') {
         $Report.Deletion.FinishedAt = $Matches[1].Trim()
+        return
+    }
+    if ($Line -match '^中断日時\s*:\s*(.*)$') {
+        $Report.Deletion.InterruptedAt = $Matches[1].Trim()
         return
     }
     if ($Line -match '^ステータス:\s*(.*)$') {
@@ -621,19 +1121,19 @@ function Add-CleanupWarnings {
     foreach ($note in $Report.ProtectionNotes) {
         [void]$list.Add("保護範囲: $note")
     }
-    $seenMissing = @{}
+    $seenMissing = New-OrdinalSet
     foreach ($svc in $Report.ServiceSummaries) {
         if ($svc.IsTotal) {
             continue
         }
         if ($svc.Note -match 'ディレクトリなし') {
-            $seenMissing[$svc.Path] = $true
-            [void]$list.Add("ディレクトリなし: $($svc.Path)")
+            if ($seenMissing.Add([string]$svc.Path)) {
+                [void]$list.Add("ディレクトリなし: $($svc.Path)")
+            }
         }
     }
     foreach ($inv in $Report.InventoryServices) {
-        if ((-not $inv.Exists) -and (-not $seenMissing.ContainsKey($inv.Path))) {
-            $seenMissing[$inv.Path] = $true
+        if ((-not $inv.Exists) -and $seenMissing.Add([string]$inv.Path)) {
             [void]$list.Add("ディレクトリなし: $($inv.Path)")
         }
     }
@@ -656,7 +1156,8 @@ function Add-CleanupWarnings {
         if ($null -ne $deletion.DirsSkipped -and $deletion.DirsSkipped -gt 0) {
             [void]$list.Add("ディレクトリ削除のスキップ: $($deletion.DirsSkipped) 件")
         }
-        if ($deletion.Status -match 'キャンセル|失敗') {
+        # 失敗とスキップは上で件数として出している。ここは削除が最後まで行われなかった場合だけ
+        if ($deletion.Status -match 'キャンセル|中断') {
             [void]$list.Add("削除ステータス: $($deletion.Status)")
         }
     }
@@ -1108,15 +1609,18 @@ function Get-EstimatedExportDuration {
         (-not [bool]$Options.IncludeSheets['DeleteDirs'])
     )
 
-    $parseSec = 0.2 + ($totalLines * $(if ($skipInventory) { 0.000004 } else { 0.000028 }))
+    # 係数は 6 万行の構造・4 万件の削除対象を含むレポートの実測 (全シートで約 32 秒) に合わせている。
+    # 解析: 約 10 マイクロ秒/行、分析: 約 40 マイクロ秒/構造行、構造シート: 約 0.1 ミリ秒/行。
+    $parseSec = 0.3 + ($totalLines * $(if ($skipInventory) { 0.000005 } else { 0.00001 }))
     $analyticsSec = 0.0
     if (-not [bool]$Options.SkipAnalytics) {
-        $analyticsSec = 0.15 + ($invCount * 0.000065) + (($deleteFileCount + $deleteDirCount) * 0.000035)
+        $analyticsSec = 0.2 + ($invCount * 0.00004) + (($deleteFileCount + $deleteDirCount) * 0.00002)
     }
-    $startupSec = 2.4
-    $pageSetupPerSheet = $(if ([bool]$Options.SkipPageSetup) { 0.0 } else { 1.7 })
-    $treeRowFactor = $(if ([bool]$Options.SkipConditionalFormatting) { 0.00065 } else { 0.00095 })
-    $targetRowFactor = $(if ([bool]$Options.SkipConditionalFormatting) { 0.00055 } else { 0.00075 })
+    $startupSec = 3.0
+    # 印刷設定は最後にまとめて反映する (PrintCommunication を止めている)
+    $pageSetupPerSheet = $(if ([bool]$Options.SkipPageSetup) { 0.0 } else { 0.6 })
+    $treeRowFactor = $(if ([bool]$Options.SkipConditionalFormatting) { 0.00008 } else { 0.0001 })
+    $targetRowFactor = $(if ([bool]$Options.SkipConditionalFormatting) { 0.00005 } else { 0.00007 })
 
     $treeRowCount = Get-FilteredTreeRowCount -Preview $Preview -TreeMaxDepth ([int]$Options.TreeMaxDepth) -TreeDirsOnly ([bool]$Options.TreeDirsOnly)
     $sheetEstimates = [ordered]@{}
@@ -1131,15 +1635,15 @@ function Get-EstimatedExportDuration {
         $baseSec = 0.35
         $rowSec = 0.0
         switch ($def.Key) {
-            'Overview' { $rows = 45; $baseSec = 0.55 }
-            'Analysis' { $rows = 70; $baseSec = 0.90 }
-            'Services' { $rows = [Math]::Max(1, $serviceCount + 1); $baseSec = 0.45 }
-            'Tree' { $rows = $treeRowCount; $baseSec = 0.35; $rowSec = $rows * $treeRowFactor }
-            'Disk' { $rows = [Math]::Max(1, $diskLineCount); $baseSec = 0.30; $rowSec = $rows * 0.0004 }
-            'DeleteFiles' { $rows = $deleteFileCount; $baseSec = 0.35; $rowSec = $rows * $targetRowFactor }
-            'DeleteDirs' { $rows = $deleteDirCount; $baseSec = 0.35; $rowSec = $rows * $targetRowFactor }
-            'CurrentLinks' { $rows = $linkCount; $baseSec = 0.30; $rowSec = $rows * 0.0005 }
-            'Result' { $rows = 12; $baseSec = 0.30 }
+            'Overview' { $rows = 45; $baseSec = 2.5 }
+            'Analysis' { $rows = 70; $baseSec = 2.5 }
+            'Services' { $rows = [Math]::Max(1, $serviceCount + 1); $baseSec = 1.0 }
+            'Tree' { $rows = $treeRowCount; $baseSec = 0.6; $rowSec = $rows * $treeRowFactor }
+            'Disk' { $rows = [Math]::Max(1, $diskLineCount); $baseSec = 0.4; $rowSec = $rows * 0.0005 }
+            'DeleteFiles' { $rows = $deleteFileCount; $baseSec = 0.5; $rowSec = $rows * $targetRowFactor }
+            'DeleteDirs' { $rows = $deleteDirCount; $baseSec = 0.5; $rowSec = $rows * $targetRowFactor }
+            'CurrentLinks' { $rows = $linkCount; $baseSec = 0.4; $rowSec = $rows * 0.0005 }
+            'Result' { $rows = 12; $baseSec = 0.5 }
         }
         $exceeds = $false
         $sec = 0.0
@@ -1168,28 +1672,34 @@ function Get-EstimatedExportDuration {
         [void]$blockedReasons.Add('出力するシートを1つ以上選択してください。')
     }
 
-    $saveSec = 0.6 + ($totalWrittenRows * 0.00014)
+    $saveSec = 0.6 + ($totalWrittenRows * 0.000008)
     $totalSec = $parseSec + $analyticsSec + $startupSec + $sheetsTotalSec + $saveSec
     if ($enabledSheetCount -eq 0) {
         $totalSec = 0.0
     }
+    if (-not $script:ReportFastCompiled) {
+        # 補助クラスを使えない環境では、行ごとの処理が PowerShell だけになり数倍遅い
+        $totalSec = $totalSec * 3.0
+    }
 
     $severity = 'Normal'
     $recommendation = '通常の処理時間です。このまま「Excel作成開始」を実行できます。'
+    $treeHeavy = ($sheetEstimates['Tree'].Enabled -and $treeRowCount -ge 500000)
+    $treeLarge = ($sheetEstimates['Tree'].Enabled -and $treeRowCount -ge 100000)
     if ($blockedReasons.Count -gt 0) {
         $severity = 'Blocked'
         $recommendation = ($blockedReasons -join ' ')
     }
-    elseif ($totalSec -ge 120.0 -or ($sheetEstimates['Tree'].Enabled -and $treeRowCount -ge 30000)) {
+    elseif ($totalSec -ge 180.0 -or $treeHeavy) {
         $severity = 'Heavy'
         $tips = New-Object System.Collections.Generic.List[string]
-        if ($sheetEstimates['Tree'].Enabled -and $treeRowCount -ge 5000) {
+        if ($sheetEstimates['Tree'].Enabled -and $treeRowCount -ge 50000) {
             [void]$tips.Add('「ディレクトリ構造の出力をスキップ」または最大深さの制限')
         }
-        if ($sheetEstimates['DeleteFiles'].Enabled -and $deleteFileCount -ge 20000) {
+        if ($sheetEstimates['DeleteFiles'].Enabled -and $deleteFileCount -ge 200000) {
             [void]$tips.Add('「削除対象一覧の出力をスキップ」')
         }
-        if (-not [bool]$Options.SkipAnalytics -and $invCount -ge 30000) {
+        if (-not [bool]$Options.SkipAnalytics -and $invCount -ge 300000) {
             [void]$tips.Add('「詳細分析の集計をスキップ」')
         }
         if (-not [bool]$Options.SkipPageSetup) {
@@ -1198,12 +1708,12 @@ function Get-EstimatedExportDuration {
         if ($tips.Count -eq 0) {
             [void]$tips.Add('軽量または最速プリセットの利用')
         }
-        $recommendation = '処理が非常に長くなる見込みです。' + ($tips -join '、') + 'を推奨します。'
+        $recommendation = '処理が非常に長くなるか、できたブックが Excel で重くなる見込みです。' + ($tips -join '、') + 'を推奨します。'
     }
-    elseif ($totalSec -ge 30.0 -or ($sheetEstimates['Tree'].Enabled -and $treeRowCount -ge 10000)) {
+    elseif ($totalSec -ge 60.0 -or $treeLarge) {
         $severity = 'Warning'
         $tips = New-Object System.Collections.Generic.List[string]
-        if ($sheetEstimates['Tree'].Enabled -and $treeRowCount -ge 5000) {
+        if ($sheetEstimates['Tree'].Enabled -and $treeRowCount -ge 50000) {
             [void]$tips.Add('最大深さの制限やディレクトリ構造のスキップ')
         }
         if (-not [bool]$Options.SkipPageSetup) {
@@ -1213,6 +1723,9 @@ function Get-EstimatedExportDuration {
             [void]$tips.Add('不要シートの除外')
         }
         $recommendation = 'やや時間がかかる見込みです。短縮したい場合は ' + ($tips -join '・') + 'をご検討ください。'
+        if ($treeLarge) {
+            $recommendation += '構造の行が多いため、できたブックを Excel で開くときも重くなります。'
+        }
     }
 
     return [pscustomobject]@{
@@ -1235,6 +1748,8 @@ function Get-EstimatedExportDuration {
 function ConvertFrom-CleanupReportText {
     param(
         [string]$Text,
+        # 指定するとファイルを 1 行ずつ読む (大きなレポートでも全体を配列にしない)
+        [string]$Path,
         [switch]$ShowProgress,
         [switch]$SkipAnalytics,
         [switch]$SkipInventoryEntries,
@@ -1243,73 +1758,151 @@ function ConvertFrom-CleanupReportText {
         [int]$ProgressEndPercent = 15
     )
     Set-StrictMode -Version 2.0
-    $normalized = $Text -replace "`r`n", "`n" -replace "`r", "`n"
-    $lines = $normalized -split "`n", -1
     $report = New-CleanupReport
+    $fast = $script:ReportFast
     $section = 'preamble'
     $inInventory = $false
+    $inventorySeen = $false
+    $inventoryClosed = $false
     $lastLabel = ''
-    $lineTotal = $lines.Count
     $lineNo = 0
-    $nextReport = 5000
+    $entryLines = 0
+    $badEntryColumns = 0
+    $badEntryNumbers = 0
+    $tab = [char]9
+    $reportProgress = ($ShowProgress -or $null -ne $ProgressState)
     $parseEnd = $ProgressEndPercent
     if (-not $SkipAnalytics -and $ProgressEndPercent -gt ($ProgressStartPercent + 2)) {
         $parseEnd = $ProgressStartPercent + [int][Math]::Floor(($ProgressEndPercent - $ProgressStartPercent) * 0.65)
     }
-    if ($ShowProgress -or $null -ne $ProgressState) {
-        Write-ConvertProgress -Message ('レポートを解析しています... (全 {0} 行)' -f $lineTotal) -Percent $ProgressStartPercent -ProgressState $ProgressState
+
+    # ReadLine は CRLF・LF・単独の CR をどれも改行として扱う (従来の正規化と同じ)
+    $stream = $null
+    $totalUnits = [int64]0
+    $sizeText = ''
+    if (-not [string]::IsNullOrEmpty($Path)) {
+        $utf8 = New-Object System.Text.UTF8Encoding $false
+        $reader = New-Object System.IO.StreamReader ($Path, $utf8, $true, 65536)
+        $stream = $reader.BaseStream
+        $totalUnits = [int64]$stream.Length
+        $sizeText = Format-ByteSize $totalUnits
     }
-    foreach ($line in $lines) {
-        $lineNo++
-        if (($lineNo % 2000) -eq 0) {
-            Assert-NotCancelled -ProgressState $ProgressState
+    else {
+        if ($null -eq $Text) {
+            $Text = ''
         }
-        if (($ShowProgress -or $null -ne $ProgressState) -and $lineNo -ge $nextReport) {
-            $ratio = [double]$lineNo / [double][Math]::Max(1, $lineTotal)
-            $pct = $ProgressStartPercent + [int][Math]::Floor(($parseEnd - $ProgressStartPercent) * $ratio)
-            Write-ConvertProgress -Message ('レポート解析中: {0} / {1} 行 ({2}%)' -f $lineNo.ToString('#,##0'), $lineTotal.ToString('#,##0'), [int](100 * $ratio)) -Percent $pct -ProgressState $ProgressState
-            $nextReport += 5000
-        }
-        if ($line -eq 'INVENTORY_TSV_BEGIN') {
-            $inInventory = $true
-            continue
-        }
-        if ($line -eq 'INVENTORY_TSV_END') {
-            $inInventory = $false
-            continue
-        }
-        if ($inInventory) {
-            if (-not [string]::IsNullOrWhiteSpace($line) -and -not $line.StartsWith('#')) {
-                if ($SkipInventoryEntries -and $line.StartsWith("E`t")) {
-                    $lastTab = $line.LastIndexOf([char]9)
-                    if ($lastTab -lt 0 -or $line.Substring($lastTab + 1) -ne '0') {
-                        continue
+        $reader = New-Object System.IO.StringReader ($Text)
+        $totalUnits = [int64]$Text.Length
+        $sizeText = ('{0} 文字' -f $Text.Length.ToString('#,##0'))
+    }
+    $consumed = [int64]0
+    if ($reportProgress) {
+        Write-ConvertProgress -Message ('レポートを解析しています... ({0})' -f $sizeText) -Percent $ProgressStartPercent -ProgressState $ProgressState
+    }
+    try {
+        while ($null -ne ($line = $reader.ReadLine())) {
+            $lineNo++
+            if ($null -eq $stream) {
+                $consumed += $line.Length + 1
+            }
+            if (($lineNo % 4096) -eq 0) {
+                Assert-NotCancelled -ProgressState $ProgressState
+                if ($reportProgress -and ($lineNo % 32768) -eq 0) {
+                    $done = $consumed
+                    if ($null -ne $stream) {
+                        $done = [int64]$stream.Position
+                    }
+                    $ratio = [Math]::Min(1.0, [double]$done / [double][Math]::Max([int64]1, $totalUnits))
+                    $pct = $ProgressStartPercent + [int][Math]::Floor(($parseEnd - $ProgressStartPercent) * $ratio)
+                    Write-ConvertProgress -Message ('レポート解析中: {0} 行 ({1}%)' -f $lineNo.ToString('#,##0'), [int](100 * $ratio)) -Percent $pct -ProgressState $ProgressState
+                }
+            }
+            if ($inInventory) {
+                # 構造行 (E) が大半を占める。1 行ごとの関数呼び出しを避ける
+                if ($line.Length -gt 1 -and $line[0] -ceq 'E' -and $line[1] -eq $tab) {
+                    $entryLines++
+                    if ($SkipInventoryEntries) {
+                        $lastTab = $line.LastIndexOf($tab)
+                        if ($lastTab -lt 0 -or $line.Substring($lastTab + 1) -ne '0') {
+                            continue
+                        }
+                    }
+                    $status = $fast::AddEntryLine($line, $report.InventoryEntries)
+                    if ($status -eq 1) {
+                        $badEntryColumns++
+                    }
+                    elseif ($status -eq 2) {
+                        $badEntryNumbers++
+                    }
+                    continue
+                }
+                if ($line -ceq 'INVENTORY_TSV_END') {
+                    $inInventory = $false
+                    $inventoryClosed = $true
+                    continue
+                }
+                if ($line.Length -gt 0 -and $line[0] -ne '#' -and -not [string]::IsNullOrWhiteSpace($line)) {
+                    Add-InventoryRecord -Report $report -Line $line
+                }
+                continue
+            }
+            if ($line -ceq 'INVENTORY_TSV_BEGIN') {
+                $inInventory = $true
+                $inventorySeen = $true
+                continue
+            }
+            if ($line.Length -gt 2 -and $line[0] -eq '[' -and $line -match '^\[(.+)\]\s*$') {
+                $section = Get-ReportSectionName $Matches[1]
+                continue
+            }
+            switch ($section) {
+                'files' {
+                    # パス末尾の空白は名前の一部になり得るため削らない
+                    if ($line.Length -gt 0 -and $line -cne '(なし)' -and $line.TrimStart('=').Length -gt 0) {
+                        [void]$report.DeleteFiles.Add($line)
                     }
                 }
-                Add-InventoryRecord -Report $report -Line $line
+                'dirs' {
+                    if ($line.Length -gt 0 -and $line -cne '(なし)' -and $line.TrimStart('=').Length -gt 0) {
+                        [void]$report.DeleteDirs.Add($line)
+                    }
+                }
+                'preamble' { Add-PreambleLine -Report $report -Line $line -LastLabel ([ref]$lastLabel) }
+                'current' { Add-CurrentLinkLine -Report $report -Line $line }
+                'services' { Add-ServiceSummaryLine -Report $report -Line $line }
+                'diskbefore' { if (-not [string]::IsNullOrWhiteSpace($line)) { [void]$report.DiskBefore.Add($line) } }
+                'diskafter' { if (-not [string]::IsNullOrWhiteSpace($line)) { [void]$report.DiskAfter.Add($line) } }
+                'result' { Add-DeletionResultLine -Report $report -Line $line }
+                'scandetails' { Add-ScanDetailLine -Report $report -Line $line }
+                'protection' { Add-ProtectionNoteLine -Report $report -Line $line }
+                'deleteissues' { Add-DeleteIssueLine -Report $report -Line $line }
+                default { }
             }
-            continue
-        }
-        if ($line -match '^\[(.+)\]\s*$') {
-            $section = Get-ReportSectionName $Matches[1]
-            continue
-        }
-        switch ($section) {
-            'preamble' { Add-PreambleLine -Report $report -Line $line -LastLabel ([ref]$lastLabel) }
-            'current' { Add-CurrentLinkLine -Report $report -Line $line }
-            'services' { Add-ServiceSummaryLine -Report $report -Line $line }
-            'diskbefore' { if (-not [string]::IsNullOrWhiteSpace($line)) { [void]$report.DiskBefore.Add($line) } }
-            'diskafter' { if (-not [string]::IsNullOrWhiteSpace($line)) { [void]$report.DiskAfter.Add($line) } }
-            'files' { Add-PathListLine -List $report.DeleteFiles -Line $line }
-            'dirs' { Add-PathListLine -List $report.DeleteDirs -Line $line }
-            'result' { Add-DeletionResultLine -Report $report -Line $line }
-            'scandetails' { Add-ScanDetailLine -Report $report -Line $line }
-            'protection' { Add-ProtectionNoteLine -Report $report -Line $line }
-            'deleteissues' { Add-DeleteIssueLine -Report $report -Line $line }
-            default { }
         }
     }
+    finally {
+        $reader.Dispose()
+    }
     Assert-NotCancelled -ProgressState $ProgressState
+    if ($badEntryColumns -gt 0) {
+        [void]$report.ParseNotes.Add("構造行のうち $badEntryColumns 行は列数が不足しているため読み飛ばしました。")
+    }
+    if ($badEntryNumbers -gt 0) {
+        [void]$report.ParseNotes.Add("構造行のうち $badEntryNumbers 行はサイズや深さの数値を読めないため読み飛ばしました。")
+    }
+    # 転送が途中で止まったテキストを、そのまま正しい集計として扱わない
+    if (-not $inventorySeen -and $report.Headers.Contains('削除対象ファイル総数')) {
+        [void]$report.ParseNotes.Add('構造一覧 (INVENTORY_TSV) がありません。古い形式のレポートか、転送が途中で切れている可能性があります。サイズに基づく分析はできません。')
+    }
+    elseif ($inventorySeen -and -not $inventoryClosed) {
+        [void]$report.ParseNotes.Add('レポートが途中で切れている可能性があります (INVENTORY_TSV_END がありません)。転送が完了しているか確認し、必要ならテキストを取り直してください。')
+    }
+    elseif ($report.InventoryHeaders.ContainsKey('entry_count')) {
+        $declaredEntries = ConvertTo-Int64OrNull $report.InventoryHeaders['entry_count']
+        if ($null -ne $declaredEntries -and [int64]$declaredEntries -ne [int64]$entryLines) {
+            [void]$report.ParseNotes.Add("構造行の件数がレポートの記載 ($declaredEntries 件) と一致しません (読み取り $entryLines 件)。レポートが壊れているか、途中で切れている可能性があります。")
+        }
+    }
     $depthLimit = Get-InventoryDepthLimit $report
     if ($null -ne $depthLimit) {
         [void]$report.ParseNotes.Add("構造一覧の行は深さ $depthLimit までです。ディレクトリサイズは配下のファイルとシンボリックリンクの見かけサイズの合計ですが、構造に基づく件数、削除見込のサイズ、保持の内訳、ファイルの上位・年齢の分析は、深さ $depthLimit までの行だけが対象です。削除対象一覧は深さ制限されていません。")
@@ -1352,11 +1945,55 @@ function ConvertFrom-CleanupReportText {
 
 function Get-InventoryIndex {
     param($Report)
-    $index = @{}
+    # パスは大文字と小文字を区別する (Error.log と error.log は別のファイル)
+    $index = New-OrdinalMap
     foreach ($entry in $Report.InventoryEntries) {
-        $index[$entry.Path] = $entry
+        $index[[string]$entry.Path] = $entry
     }
-    return $index
+    return , $index
+}
+
+# レポートのベースディレクトリ (論理パスと実パス)。current のリンク先は実パスで記録される
+function Get-ReportBaseDirs {
+    param($Report)
+    $logical = ''
+    if ($Report.InventoryHeaders.ContainsKey('base_dir')) {
+        $logical = [string]$Report.InventoryHeaders['base_dir']
+    }
+    elseif ($Report.Headers.Contains('対象ベースディレクトリ')) {
+        $logical = ([string]$Report.Headers['対象ベースディレクトリ']).Trim()
+    }
+    $real = ''
+    if ($Report.InventoryHeaders.ContainsKey('base_dir_real')) {
+        $real = [string]$Report.InventoryHeaders['base_dir_real']
+    }
+    elseif ($Report.Headers.Contains('ベースの実パス')) {
+        $real = ([string]$Report.Headers['ベースの実パス']).Trim()
+    }
+    return [pscustomobject]@{ Logical = $logical; Real = $real }
+}
+
+# ベースがシンボリックリンクのとき、実パスで書かれたパスを構造一覧と同じ論理パスへ直す
+function ConvertTo-LogicalReportPath {
+    param([string]$Path, [string]$BaseReal, [string]$BaseLogical)
+    if ([string]::IsNullOrEmpty($Path) -or [string]::IsNullOrEmpty($BaseReal) -or [string]::IsNullOrEmpty($BaseLogical)) {
+        return $Path
+    }
+    $realTrim = $BaseReal.TrimEnd('/')
+    $logicalTrim = $BaseLogical.TrimEnd('/')
+    if ($realTrim.Length -eq 0 -or $realTrim -ceq $logicalTrim) {
+        return $Path
+    }
+    if ($Path -ceq $realTrim) {
+        if ($logicalTrim.Length -eq 0) {
+            return '/'
+        }
+        return $logicalTrim
+    }
+    if ($Path.StartsWith($realTrim + '/', [System.StringComparison]::Ordinal)) {
+        return $logicalTrim + $Path.Substring($realTrim.Length)
+    }
+    return $Path
 }
 
 function Get-SnapshotBytes {
@@ -1385,7 +2022,7 @@ function Get-SnapshotBytes {
 
 function Get-MergedServiceRows {
     param($Report)
-    $summaryByPath = @{}
+    $summaryByPath = New-OrdinalMap
     $orderedSummary = New-Object System.Collections.Generic.List[object]
     foreach ($summary in $Report.ServiceSummaries) {
         if ($summary.IsTotal) {
@@ -1495,7 +2132,7 @@ function Write-CellMatrix {
     if ($rowCount -le 0 -or $columnCount -le 0) {
         return
     }
-    $chunkSize = 500
+    $chunkSize = Get-ChunkRowCount -Columns $columnCount
     for ($offset = 0; $offset -lt $rowCount; $offset += $chunkSize) {
         Assert-NotCancelled -ProgressState $ProgressState
         $len = [Math]::Min($chunkSize, $rowCount - $offset)
@@ -1519,16 +2156,130 @@ function Write-CellMatrix {
         $lastRow = $firstRow + $len - 1
         try {
             $targetRange = $Sheet.Range($Sheet.Cells.Item($firstRow, $StartColumn), $Sheet.Cells.Item($lastRow, $StartColumn + $columnCount - 1))
-            $targetRange.Value2 = $chunk
+            # [object[,]] で PSObject の包みを外して渡す。Windows PowerShell 5.1 の COM バインダーは、
+            # 先に関数の戻り値 (PSObject で包まれた文字列) を Value2 へ入れると、その後の「包まれた値」を
+            # 文字列へ変換しようとして InvalidCastException になる。そうなると 1 セルずつの書き込みに
+            # 切り替わり、大きな表では何十分もかかっていた。
+            $targetRange.Value2 = [object[,]]$chunk
         }
         catch {
-            # COM 配列代入が失敗する環境・長大文字列ではセル単位のフォールバックへ切り替える
+            # COM 配列代入が失敗する環境・長大文字列ではセル単位のフォールバックへ切り替える。
+            # 遅くなるので、起きたことを最後に進捗ログへ書く
+            Register-CellWriteFallback -Message $_.Exception.Message
             Write-CellMatrixCellByCell -Sheet $Sheet -StartRow $StartRow -StartColumn $StartColumn `
                 -Matrix $Matrix -RowOffset $offset -RowLength $len -ColumnCount $columnCount
         }
         if ($null -ne $ProgressCallback) {
             & $ProgressCallback ($offset + $len) $rowCount
         }
+    }
+}
+
+# 1 回の COM 呼び出しで渡す行数。セル数で約 2 万になるようにする (COM の往復回数を減らす)
+function Get-ChunkRowCount {
+    param([int]$Columns)
+    if ($Columns -le 0) {
+        return 2000
+    }
+    return [int][Math]::Max(200, [Math]::Min(5000, [Math]::Floor(20000 / $Columns)))
+}
+
+# 2 次元配列の先頭 Rows 行を、指定行から書く。足りない行は配列の末尾を使わない。
+function Write-SheetChunk {
+    param(
+        $Sheet,
+        [int]$StartRow,
+        $Chunk,
+        [int]$Rows,
+        [int]$Columns
+    )
+    if ($Rows -le 0) {
+        return
+    }
+    $data = $Chunk
+    if ($Rows -lt $Chunk.GetLength(0)) {
+        $data = New-Object 'object[,]' $Rows, $Columns
+        # 2 次元配列は行優先で並ぶので、先頭から Rows*Columns 要素を写せばよい
+        [Array]::Copy($Chunk, $data, $Rows * $Columns)
+    }
+    try {
+        $target = $Sheet.Range($Sheet.Cells.Item($StartRow, 1), $Sheet.Cells.Item($StartRow + $Rows - 1, $Columns))
+        # PSObject の包みを外す (Write-CellMatrix の説明を参照)
+        $target.Value2 = [object[,]]$data
+    }
+    catch {
+        # COM 配列代入が失敗する環境・長大文字列ではセル単位のフォールバックへ切り替える
+        Register-CellWriteFallback -Message $_.Exception.Message
+        Write-CellMatrixCellByCell -Sheet $Sheet -StartRow ($StartRow) -StartColumn 1 -Matrix $data -RowOffset 0 -RowLength $Rows -ColumnCount $Columns
+    }
+}
+
+# 一括書き込みの失敗 (1 セルずつに切り替えた回数と最初の理由)
+$script:CellWriteFallbackCount = 0
+$script:CellWriteFallbackMessage = ''
+function Register-CellWriteFallback {
+    param([string]$Message)
+    $script:CellWriteFallbackCount++
+    if ([string]::IsNullOrEmpty($script:CellWriteFallbackMessage)) {
+        $script:CellWriteFallbackMessage = $Message
+    }
+}
+
+# 列ごとの表示形式。文字列の列は書き込む前に文字列形式 (@) にしておく。
+# 一般形式のまま書くと、Excel が「2026-11-27 01:00:00」を日時に、「20.0%」を 0.2 に、
+# 「00123」を 123 に変えてしまう。日時の列は年月日と時刻を秒まで表示する。
+function Set-ColumnFormats {
+    param(
+        $Sheet,
+        [int]$FirstRow,
+        [int]$LastRow,
+        [int]$ColumnCount,
+        [int[]]$NumericColumns = @(),
+        [int[]]$DateColumns = @()
+    )
+    if ($LastRow -lt $FirstRow -or $ColumnCount -le 0) {
+        return
+    }
+    for ($column = 1; $column -le $ColumnCount; $column++) {
+        $range = $Sheet.Range($Sheet.Cells.Item($FirstRow, $column), $Sheet.Cells.Item($LastRow, $column))
+        if (@($DateColumns) -contains $column) {
+            $range.NumberFormat = $script:ExcelDateTimeFormat
+        }
+        elseif (@($NumericColumns) -contains $column) {
+            $range.NumberFormat = '#,##0'
+        }
+        else {
+            $range.NumberFormat = '@'
+        }
+    }
+}
+
+# 注意すべき行の文字色を、連続する行ごとにまとめて設定する (1 セルずつ COM を呼ばない)
+function Set-CautionRuns {
+    param(
+        $Sheet,
+        [int]$Column,
+        [int]$FirstDataRow,
+        $Flags
+    )
+    if ($Column -le 0 -or $null -eq $Flags) {
+        return
+    }
+    $count = @($Flags).Count
+    $row = 0
+    while ($row -lt $count) {
+        if (-not $Flags[$row]) {
+            $row++
+            continue
+        }
+        $start = $row
+        while ($row -lt $count -and $Flags[$row]) {
+            $row++
+        }
+        $range = $Sheet.Range($Sheet.Cells.Item($FirstDataRow + $start, $Column), $Sheet.Cells.Item($FirstDataRow + $row - 1, $Column))
+        $range.Font.Name = $script:FontName
+        $range.Font.Color = $script:ColorWarn
+        $range.Font.Bold = $true
     }
 }
 
@@ -1685,24 +2436,12 @@ function Add-MonotoneFormats {
     }
 }
 
-function Write-DataTable {
+# 表形式シートの見出し行 (1 行目)
+function Initialize-DataTableHeader {
     param(
-        $Excel,
         $Sheet,
         [string[]]$Headers,
-        [System.Collections.Generic.List[object]]$Rows,
-        [int[]]$NumericColumns,
-        [int]$CautionColumn,
-        [bool[]]$CautionFlags,
-        [int]$KindColumn,
-        [string]$EmptyText,
-        [hashtable]$Widths,
-        [int]$TabColor,
-        [string]$PrintTitle,
-        [bool]$SkipPageSetup = $false,
-        [bool]$SkipConditionalFormatting = $false,
-        $ProgressState = $null,
-        [scriptblock]$ProgressCallback = $null
+        $ProgressState = $null
     )
     $columnCount = $Headers.Count
     $Sheet.Cells.Font.Name = $script:FontName
@@ -1722,55 +2461,110 @@ function Write-DataTable {
     $headerRange.WrapText = $true
     Set-ThinBorder -Range $headerRange -Color $script:ColorAccent
     $Sheet.Rows.Item(1).RowHeight = 24
+}
+
+# 列幅を決めた後に見出し行の高さを内容に合わせる (折り返した見出しが切れないように)
+function Update-HeaderRowHeight {
+    param($Sheet, [double]$MinHeight = 24)
+    try {
+        $row = $Sheet.Rows.Item(1)
+        [void]$row.AutoFit()
+        if ([double]$row.RowHeight -lt $MinHeight) {
+            $row.RowHeight = $MinHeight
+        }
+    }
+    catch {
+    }
+}
+
+# データが 0 行のときの 1 行の説明
+function Write-DataTableEmpty {
+    param($Sheet, [int]$ColumnCount, [string]$EmptyText)
+    $Sheet.Cells.Item(2, 1).NumberFormat = '@'
+    $Sheet.Cells.Item(2, 1).Value2 = ConvertTo-ExcelText $EmptyText
+    $emptyRange = $Sheet.Range($Sheet.Cells.Item(2, 1), $Sheet.Cells.Item(2, $ColumnCount))
+    $emptyRange.Merge() | Out-Null
+    Set-RangeFont -Range $emptyRange -Size 10 -Color $script:ColorText -Bold $false -Italic $true
+    $emptyRange.Interior.Color = $script:ColorAlt
+    $emptyRange.VerticalAlignment = -4108
+    Set-ThinBorder -Range $emptyRange -Color $script:ColorLine
+    $Sheet.Rows.Item(2).RowHeight = 20
+}
+
+# データ行を書いた後の書式 (罫線、数値の右寄せ、注意の色、条件付き書式、オートフィルタ)
+function Complete-DataTableBody {
+    param(
+        $Excel,
+        $Sheet,
+        [int]$ColumnCount,
+        [int]$LastDataRow,
+        [int[]]$NumericColumns,
+        [int]$CautionColumn,
+        $CautionFlags,
+        [int]$KindColumn,
+        [bool]$SkipConditionalFormatting = $false
+    )
+    $dataRange = $Sheet.Range($Sheet.Cells.Item(2, 1), $Sheet.Cells.Item($LastDataRow, $ColumnCount))
+    Set-RangeFont -Range $dataRange -Size 10 -Color $script:ColorText -Bold $false
+    $dataRange.VerticalAlignment = -4108
+    $dataRange.HorizontalAlignment = -4131
+    Set-ThinBorder -Range $dataRange -Color $script:ColorLine
+    $Sheet.Rows.Item('2:' + $LastDataRow).RowHeight = 18
+    foreach ($numericColumn in @($NumericColumns)) {
+        $numberRange = $Sheet.Range($Sheet.Cells.Item(2, $numericColumn), $Sheet.Cells.Item($LastDataRow, $numericColumn))
+        $numberRange.HorizontalAlignment = -4152
+    }
+    Set-CautionRuns -Sheet $Sheet -Column $CautionColumn -FirstDataRow 2 -Flags $CautionFlags
+    if (-not $SkipConditionalFormatting) {
+        Add-MonotoneFormats -Excel $Excel -Range $dataRange -KindColumn $KindColumn -FirstDataRow 2
+        $filterRange = $Sheet.Range($Sheet.Cells.Item(1, 1), $Sheet.Cells.Item($LastDataRow, $ColumnCount))
+        $filterRange.AutoFilter() | Out-Null
+    }
+}
+
+function Write-DataTable {
+    param(
+        $Excel,
+        $Sheet,
+        [string[]]$Headers,
+        [System.Collections.Generic.List[object]]$Rows,
+        [int[]]$NumericColumns,
+        [int]$CautionColumn,
+        [bool[]]$CautionFlags,
+        [int]$KindColumn,
+        [string]$EmptyText,
+        [hashtable]$Widths,
+        [int]$TabColor,
+        [string]$PrintTitle,
+        [bool]$SkipPageSetup = $false,
+        [bool]$SkipConditionalFormatting = $false,
+        $ProgressState = $null,
+        [scriptblock]$ProgressCallback = $null,
+        # 日時 (シリアル値) として書く列。年月日と時刻を秒まで表示する
+        [int[]]$DateColumns = @()
+    )
+    $columnCount = $Headers.Count
+    Initialize-DataTableHeader -Sheet $Sheet -Headers $Headers -ProgressState $ProgressState
 
     $lastDataRow = 1
     if ($Rows.Count -eq 0) {
-        $Sheet.Cells.Item(2, 1).Value2 = ConvertTo-ExcelText $EmptyText
-        $emptyRange = $Sheet.Range($Sheet.Cells.Item(2, 1), $Sheet.Cells.Item(2, $columnCount))
-        $emptyRange.Merge() | Out-Null
-        Set-RangeFont -Range $emptyRange -Size 10 -Color $script:ColorText -Bold $false -Italic $true
-        $emptyRange.Interior.Color = $script:ColorAlt
-        $emptyRange.VerticalAlignment = -4108
-        Set-ThinBorder -Range $emptyRange -Color $script:ColorLine
-        $Sheet.Rows.Item(2).RowHeight = 20
+        Write-DataTableEmpty -Sheet $Sheet -ColumnCount $columnCount -EmptyText $EmptyText
         $lastDataRow = 2
     }
     else {
+        $lastDataRow = 1 + $Rows.Count
+        Set-ColumnFormats -Sheet $Sheet -FirstRow 2 -LastRow $lastDataRow -ColumnCount $columnCount -NumericColumns $NumericColumns -DateColumns $DateColumns
         $matrix = New-CellMatrix -Rows $Rows -Columns $columnCount
         Write-CellMatrix -Sheet $Sheet -StartRow 2 -StartColumn 1 -Matrix $matrix -ProgressState $ProgressState -ProgressCallback $ProgressCallback
         Assert-NotCancelled -ProgressState $ProgressState
-        $lastDataRow = 1 + $Rows.Count
-        $dataRange = $Sheet.Range($Sheet.Cells.Item(2, 1), $Sheet.Cells.Item($lastDataRow, $columnCount))
-        Set-RangeFont -Range $dataRange -Size 10 -Color $script:ColorText -Bold $false
-        $dataRange.VerticalAlignment = -4108
-        $dataRange.HorizontalAlignment = -4131
-        Set-ThinBorder -Range $dataRange -Color $script:ColorLine
-        $Sheet.Rows.Item('2:' + $lastDataRow).RowHeight = 18
-
-        foreach ($numericColumn in $NumericColumns) {
-            $numberRange = $Sheet.Range($Sheet.Cells.Item(2, $numericColumn), $Sheet.Cells.Item($lastDataRow, $numericColumn))
-            $numberRange.NumberFormat = '#,##0'
-            $numberRange.HorizontalAlignment = -4152
-        }
-        if ($CautionColumn -gt 0 -and $null -ne $CautionFlags) {
-            for ($row = 0; $row -lt $CautionFlags.Length; $row++) {
-                if ($CautionFlags[$row]) {
-                    $cell = $Sheet.Cells.Item(2 + $row, $CautionColumn)
-                    $cell.Font.Name = $script:FontName
-                    $cell.Font.Color = $script:ColorWarn
-                    $cell.Font.Bold = $true
-                }
-            }
-        }
-        if (-not $SkipConditionalFormatting) {
-            Add-MonotoneFormats -Excel $Excel -Range $dataRange -KindColumn $KindColumn -FirstDataRow 2
-            $filterRange = $Sheet.Range($Sheet.Cells.Item(1, 1), $Sheet.Cells.Item($lastDataRow, $columnCount))
-            $filterRange.AutoFilter() | Out-Null
-        }
+        Complete-DataTableBody -Excel $Excel -Sheet $Sheet -ColumnCount $columnCount -LastDataRow $lastDataRow `
+            -NumericColumns $NumericColumns -CautionColumn $CautionColumn -CautionFlags $CautionFlags `
+            -KindColumn $KindColumn -SkipConditionalFormatting $SkipConditionalFormatting
     }
 
     Assert-NotCancelled -ProgressState $ProgressState
     Set-PreferredWidths -Sheet $Sheet -ColumnCount $columnCount -Preferred $Widths
+    Update-HeaderRowHeight -Sheet $Sheet
     Set-SheetChrome -Excel $Excel -Sheet $Sheet -HeaderTitle $PrintTitle -HeaderRows 1 -TabColor $TabColor -SkipPageSetup $SkipPageSetup
     return $lastDataRow
 }
@@ -2030,26 +2824,23 @@ function Get-CurrentTargetPath {
 
 function Get-OuterProtectedTargets {
     param($Report, $Index)
+    # current のリンク先は実パス (readlink -m) で記録される。ベースがシンボリックリンクだと
+    # 構造一覧 (論理パス) と食い違うため、ベースの実パスの部分を論理パスへ直してから照合する
+    $bases = Get-ReportBaseDirs $Report
     $raw = New-Object System.Collections.Generic.List[string]
+    $seenTargets = New-OrdinalSet
     foreach ($link in $Report.CurrentLinks) {
         if ($link.Warning) {
             continue
         }
-        $target = Get-CurrentTargetPath $link
+        $target = ConvertTo-LogicalReportPath -Path (Get-CurrentTargetPath $link) -BaseReal $bases.Real -BaseLogical $bases.Logical
         if ([string]::IsNullOrEmpty($target)) {
             continue
         }
         if (-not $Index.ContainsKey($target)) {
             continue
         }
-        $seen = $false
-        foreach ($existing in $raw) {
-            if ($existing -eq $target) {
-                $seen = $true
-                break
-            }
-        }
-        if (-not $seen) {
+        if ($seenTargets.Add($target)) {
             [void]$raw.Add($target)
         }
     }
@@ -2078,118 +2869,6 @@ function Get-OuterProtectedTargets {
         Targets = $outer
         Skipped = $skipped
     }
-}
-
-function Get-RetentionBreakdown {
-    param($Report, $Cutoff, $DeleteFileSet, $OuterTargets)
-    $result = [pscustomobject]@{
-        CandidateCount    = 0
-        CandidateBytes    = [int64]0
-        FreshCount        = 0
-        FreshBytes        = [int64]0
-        ProtectedOldCount = 0
-        ProtectedOldBytes = [int64]0
-        OutsideCount      = 0
-        OutsideBytes      = [int64]0
-        UnexplainedCount  = 0
-        UnexplainedBytes  = [int64]0
-        UnknownCount      = 0
-        UnknownBytes      = [int64]0
-    }
-    $serviceRoots = New-Object System.Collections.Generic.List[string]
-    foreach ($svc in $Report.InventoryServices) {
-        if ($svc.Exists -and -not [string]::IsNullOrEmpty([string]$svc.Path)) {
-            [void]$serviceRoots.Add([string]$svc.Path)
-        }
-    }
-    if ($serviceRoots.Count -eq 0) {
-        foreach ($summary in $Report.ServiceSummaries) {
-            if ($summary.IsTotal) {
-                continue
-            }
-            if ($summary.Note -match 'ディレクトリなし') {
-                continue
-            }
-            if (-not [string]::IsNullOrEmpty([string]$summary.Path)) {
-                [void]$serviceRoots.Add([string]$summary.Path)
-            }
-        }
-    }
-    $linkPaths = @{}
-    foreach ($link in $Report.CurrentLinks) {
-        $linkPaths[[string]$link.Link] = $true
-    }
-    foreach ($entry in $Report.InventoryEntries) {
-        if ($entry.Kind -ne 'F' -and $entry.Kind -ne 'L') {
-            continue
-        }
-        $path = [string]$entry.Path
-        $bytes = [int64]$entry.OwnBytes
-        $inDelete = $DeleteFileSet.ContainsKey($path)
-        $underService = $false
-        foreach ($root in $serviceRoots) {
-            if (Test-UnixPathWithin -Child $path -Parent $root) {
-                $underService = $true
-                break
-            }
-        }
-        $underProtected = $false
-        foreach ($target in $OuterTargets) {
-            if (Test-UnixPathWithin -Child $path -Parent $target) {
-                $underProtected = $true
-                break
-            }
-        }
-        if ($linkPaths.ContainsKey($path)) {
-            $underProtected = $true
-        }
-        if ($inDelete) {
-            $result.CandidateCount = [int]$result.CandidateCount + 1
-            $result.CandidateBytes = Add-Int64 ([int64]$result.CandidateBytes) $bytes
-            continue
-        }
-        $mtime = $null
-        if ($null -ne $Cutoff) {
-            $mtime = ConvertTo-DateOrNull ([string]$entry.Mtime)
-        }
-        $days = $null
-        if ($null -ne $Cutoff -and $null -ne $mtime) {
-            $days = $Cutoff.Date.Subtract($mtime.Date).Days
-        }
-        if ($underProtected) {
-            if ($null -eq $days) {
-                $result.UnknownCount = [int]$result.UnknownCount + 1
-                $result.UnknownBytes = Add-Int64 ([int64]$result.UnknownBytes) $bytes
-            }
-            elseif ([int]$days -le 0) {
-                $result.FreshCount = [int]$result.FreshCount + 1
-                $result.FreshBytes = Add-Int64 ([int64]$result.FreshBytes) $bytes
-            }
-            else {
-                $result.ProtectedOldCount = [int]$result.ProtectedOldCount + 1
-                $result.ProtectedOldBytes = Add-Int64 ([int64]$result.ProtectedOldBytes) $bytes
-            }
-            continue
-        }
-        if (-not $underService) {
-            $result.OutsideCount = [int]$result.OutsideCount + 1
-            $result.OutsideBytes = Add-Int64 ([int64]$result.OutsideBytes) $bytes
-            continue
-        }
-        if ($null -eq $days) {
-            $result.UnknownCount = [int]$result.UnknownCount + 1
-            $result.UnknownBytes = Add-Int64 ([int64]$result.UnknownBytes) $bytes
-        }
-        elseif ([int]$days -le 0) {
-            $result.FreshCount = [int]$result.FreshCount + 1
-            $result.FreshBytes = Add-Int64 ([int64]$result.FreshBytes) $bytes
-        }
-        else {
-            $result.UnexplainedCount = [int]$result.UnexplainedCount + 1
-            $result.UnexplainedBytes = Add-Int64 ([int64]$result.UnexplainedBytes) $bytes
-        }
-    }
-    return $result
 }
 
 function Get-TierRollup {
@@ -2231,22 +2910,51 @@ function Get-TierRollup {
     return $rows
 }
 
+# 上位 N 件 (サイズの大きい順、同じサイズはパスの序数順) へ候補を入れる。
+# 呼び出し側で「上位に入りうる」と分かったときだけ呼ぶので、件数が多くても呼び出しは少ない。
+function Add-TopCandidate {
+    param(
+        [System.Collections.Generic.List[object]]$List,
+        $Entry,
+        [int64]$Bytes,
+        [int]$Max
+    )
+    $path = [string]$Entry.Path
+    $position = $List.Count
+    for ($i = 0; $i -lt $List.Count; $i++) {
+        $other = $List[$i]
+        if ($Bytes -gt [int64]$other.Bytes -or ($Bytes -eq [int64]$other.Bytes -and [string]::CompareOrdinal($path, [string]$other.Path) -lt 0)) {
+            $position = $i
+            break
+        }
+    }
+    if ($position -ge $Max) {
+        return
+    }
+    $List.Insert($position, [pscustomobject]@{ Bytes = $Bytes; Path = $path; Entry = $Entry })
+    if ($List.Count -gt $Max) {
+        $List.RemoveAt($List.Count - 1)
+    }
+}
+
 function Get-QualityNotes {
-    param($Report, $Index, $OuterTargets)
+    param(
+        $Report,
+        $Index,
+        $OuterTargets,
+        # 構造行を走査したときの、サービスのパスごとの件数 (ファイル, ディレクトリ, リンク, その他)
+        $ServiceKindCounts
+    )
     $notes = New-Object System.Collections.Generic.List[string]
     foreach ($pair in @(
             @{ Name = '削除対象ファイル'; Items = $Report.DeleteFiles },
             @{ Name = '削除対象ディレクトリ'; Items = $Report.DeleteDirs }
         )) {
-        $seen = @{}
+        $seen = New-OrdinalSet
         $dups = 0
         foreach ($path in $pair.Items) {
-            $text = [string]$path
-            if ($seen.ContainsKey($text)) {
+            if (-not $seen.Add([string]$path)) {
                 $dups++
-            }
-            else {
-                $seen[$text] = $true
             }
         }
         if ($dups -gt 0) {
@@ -2264,13 +2972,13 @@ function Get-QualityNotes {
         }
         $path = [string]$svc.Path
         $label = "$($svc.Tier)/$($svc.Service)"
-        if (-not $Index.ContainsKey($path)) {
+        $entry = $null
+        if (-not $Index.TryGetValue($path, [ref]$entry)) {
             if (-not $serviceBelowLimit) {
                 [void]$notes.Add("サービス $label のパスが構造一覧にありません。")
             }
             continue
         }
-        $entry = $Index[$path]
         if ([int64]$entry.AggBytes -ne [int64]$svc.Bytes) {
             [void]$notes.Add("サービス $label のサイズは $($svc.Bytes) バイトですが、同じパスの構造行は $($entry.AggBytes) バイトです。")
         }
@@ -2278,41 +2986,72 @@ function Get-QualityNotes {
         $dirs = 0
         $links = 0
         $others = 0
-        foreach ($item in $Report.InventoryEntries) {
-            if (-not (Test-UnixPathWithin -Child ([string]$item.Path) -Parent $path)) {
-                continue
-            }
-            switch ([string]$item.Kind) {
-                'F' { $files++ }
-                'D' { $dirs++ }
-                'L' { $links++ }
-                default { $others++ }
-            }
+        $counts = $null
+        if ($null -ne $ServiceKindCounts -and $ServiceKindCounts.TryGetValue($path.TrimEnd('/'), [ref]$counts)) {
+            $files = [int]$counts[0]
+            $dirs = [int]$counts[1]
+            $links = [int]$counts[2]
+            $others = [int]$counts[3]
         }
         if ($files -ne [int]$svc.Files -or $dirs -ne [int]$svc.Dirs -or $links -ne [int]$svc.Links -or $others -ne [int]$svc.Others) {
             [void]$notes.Add("サービス $label の件数（ファイル $($svc.Files)、ディレクトリ $($svc.Dirs)、リンク $($svc.Links)、その他 $($svc.Others)）と、構造行（ファイル $files、ディレクトリ $dirs、リンク $links、その他 $others）が一致しません。")
         }
     }
+
+    # サービス別の削除対象ファイル数 (画面の集計) と、削除対象一覧の件数
+    $summaryRoots = New-Object System.Collections.Generic.List[string]
+    $summaryRootSet = New-OrdinalSet
     foreach ($summary in $Report.ServiceSummaries) {
         if ($summary.IsTotal) {
             continue
         }
-        $count = 0
-        foreach ($path in $Report.DeleteFiles) {
-            if (Test-UnixPathWithin -Child ([string]$path) -Parent ([string]$summary.Path)) {
-                $count++
-            }
-        }
-        if ($count -ne [int]$summary.TotalFiles) {
-            [void]$notes.Add("サービス $([string]$summary.Path) の削除対象ファイルは集計が $($summary.TotalFiles) 件、一覧が $count 件です。")
+        $root = ([string]$summary.Path).TrimEnd('/')
+        if ($summaryRootSet.Add($root)) {
+            [void]$summaryRoots.Add($root)
         }
     }
-    foreach ($list in @($Report.DeleteFiles, $Report.DeleteDirs)) {
-        foreach ($path in $list) {
-            foreach ($target in $OuterTargets) {
-                if (Test-UnixPathWithin -Child ([string]$path) -Parent ([string]$target)) {
-                    [void]$notes.Add("削除対象 $path は、current の保護先 $target の配下です。削除条件と矛盾します。")
+    if ($summaryRoots.Count -gt 0) {
+        $prefixes = New-Object 'string[]' $summaryRoots.Count
+        $deleteCounts = New-Object 'int[]' $summaryRoots.Count
+        for ($i = 0; $i -lt $summaryRoots.Count; $i++) {
+            $prefixes[$i] = $summaryRoots[$i] + '/'
+        }
+        foreach ($path in $Report.DeleteFiles) {
+            $text = [string]$path
+            for ($i = 0; $i -lt $prefixes.Length; $i++) {
+                if ($text.StartsWith($prefixes[$i], [System.StringComparison]::Ordinal) -or $text -ceq $summaryRoots[$i]) {
+                    $deleteCounts[$i]++
                     break
+                }
+            }
+        }
+        foreach ($summary in $Report.ServiceSummaries) {
+            if ($summary.IsTotal) {
+                continue
+            }
+            $count = $deleteCounts[$summaryRoots.IndexOf(([string]$summary.Path).TrimEnd('/'))]
+            if ($count -ne [int]$summary.TotalFiles) {
+                [void]$notes.Add("サービス $([string]$summary.Path) の削除対象ファイルは集計が $($summary.TotalFiles) 件、一覧が $count 件です。")
+            }
+        }
+    }
+
+    # current の保護先の配下にある削除対象は、削除条件と矛盾する
+    $targets = @($OuterTargets)
+    if ($targets.Count -gt 0) {
+        $targetPrefixes = New-Object 'string[]' $targets.Count
+        for ($i = 0; $i -lt $targets.Count; $i++) {
+            $t = ([string]$targets[$i]).TrimEnd('/')
+            $targetPrefixes[$i] = $t + '/'
+        }
+        foreach ($list in @($Report.DeleteFiles, $Report.DeleteDirs)) {
+            foreach ($path in $list) {
+                $text = [string]$path
+                for ($i = 0; $i -lt $targets.Count; $i++) {
+                    if ($text.StartsWith($targetPrefixes[$i], [System.StringComparison]::Ordinal) -or $text -ceq ([string]$targets[$i]).TrimEnd('/')) {
+                        [void]$notes.Add("削除対象 $text は、current の保護先 $($targets[$i]) の配下です。削除条件と矛盾します。")
+                        break
+                    }
                 }
             }
         }
@@ -2324,14 +3063,16 @@ function Get-CleanupAnalytics {
     param($Report)
     $index = Get-InventoryIndex $Report
     $byService = @{}
-    $deleteFileSet = @{}
+    $deleteFileSet = New-OrdinalSet
     foreach ($path in $Report.DeleteFiles) {
-        $deleteFileSet[[string]$path] = $true
+        [void]$deleteFileSet.Add([string]$path)
     }
-    $deleteDirSet = @{}
+    $deleteDirSet = New-OrdinalSet
     foreach ($path in $Report.DeleteDirs) {
-        $deleteDirSet[[string]$path] = $true
+        [void]$deleteDirSet.Add([string]$path)
     }
+    # Get-AnalyticsServiceKey と同じ判定 (-match と同じく大文字小文字を区別しない)
+    $servicePattern = New-Object System.Text.RegularExpressions.Regex ('/(front|back)/logs/([^/]+)', [System.Text.RegularExpressions.RegexOptions]'IgnoreCase, CultureInvariant')
 
     $reclaimFileBytes = [int64]0
     $reclaimFileKnown = 0
@@ -2339,24 +3080,28 @@ function Get-CleanupAnalytics {
     foreach ($path in $Report.DeleteFiles) {
         $pathText = [string]$path
         $entry = $null
-        if ($index.ContainsKey($pathText)) { $entry = $index[$pathText] }
-        $tier = '-'
-        $service = '-'
-        if ($null -ne $entry) {
-            $tier = [string]$entry.Tier
-            $service = [string]$entry.Service
+        $found = $index.TryGetValue($pathText, [ref]$entry)
+        $key = '-'
+        if ($found -and -not [string]::IsNullOrEmpty([string]$entry.Tier) -and -not [string]::IsNullOrEmpty([string]$entry.Service) -and [string]$entry.Tier -ne '-' -and [string]$entry.Service -ne '-') {
+            $key = [string]$entry.Tier + '/' + [string]$entry.Service
         }
-        $key = Get-AnalyticsServiceKey -Tier $tier -Service $service -Path $pathText
-        if (-not $byService.ContainsKey($key)) {
-            $byService[$key] = New-ServiceStat
+        else {
+            $match = $servicePattern.Match($pathText)
+            if ($match.Success) {
+                $key = $match.Groups[1].Value + '/' + $match.Groups[2].Value
+            }
         }
         $stat = $byService[$key]
+        if ($null -eq $stat) {
+            $stat = New-ServiceStat
+            $byService[$key] = $stat
+        }
         $stat.FileCount = [int]$stat.FileCount + 1
-        if ($null -ne $entry) {
+        if ($found) {
             $own = [int64]$entry.OwnBytes
-            $reclaimFileBytes = Add-Int64 $reclaimFileBytes $own
+            $reclaimFileBytes += $own
             $reclaimFileKnown++
-            $stat.FileBytes = Add-Int64 ([int64]$stat.FileBytes) $own
+            $stat.FileBytes = [int64]$stat.FileBytes + $own
         }
         else {
             $reclaimFileMissing++
@@ -2369,24 +3114,28 @@ function Get-CleanupAnalytics {
     foreach ($path in $Report.DeleteDirs) {
         $pathText = [string]$path
         $entry = $null
-        if ($index.ContainsKey($pathText)) { $entry = $index[$pathText] }
-        $tier = '-'
-        $service = '-'
-        if ($null -ne $entry) {
-            $tier = [string]$entry.Tier
-            $service = [string]$entry.Service
+        $found = $index.TryGetValue($pathText, [ref]$entry)
+        $key = '-'
+        if ($found -and -not [string]::IsNullOrEmpty([string]$entry.Tier) -and -not [string]::IsNullOrEmpty([string]$entry.Service) -and [string]$entry.Tier -ne '-' -and [string]$entry.Service -ne '-') {
+            $key = [string]$entry.Tier + '/' + [string]$entry.Service
         }
-        $key = Get-AnalyticsServiceKey -Tier $tier -Service $service -Path $pathText
-        if (-not $byService.ContainsKey($key)) {
-            $byService[$key] = New-ServiceStat
+        else {
+            $match = $servicePattern.Match($pathText)
+            if ($match.Success) {
+                $key = $match.Groups[1].Value + '/' + $match.Groups[2].Value
+            }
         }
         $stat = $byService[$key]
+        if ($null -eq $stat) {
+            $stat = New-ServiceStat
+            $byService[$key] = $stat
+        }
         $stat.DirCount = [int]$stat.DirCount + 1
-        if ($null -ne $entry) {
+        if ($found) {
             # 配下の集計サイズはファイルと二重になる。ディレクトリ自身だけを足す。
             $own = [int64]$entry.OwnBytes
-            $reclaimDirBytes = Add-Int64 $reclaimDirBytes $own
-            $stat.DirBytes = Add-Int64 ([int64]$stat.DirBytes) $own
+            $reclaimDirBytes += $own
+            $stat.DirBytes = [int64]$stat.DirBytes + $own
         }
         else {
             $reclaimDirMissing++
@@ -2410,7 +3159,7 @@ function Get-CleanupAnalytics {
         elseif ([int64]$svc.Bytes -gt [int64]$largestService.Bytes) {
             $replace = $true
         }
-        elseif ([int64]$svc.Bytes -eq [int64]$largestService.Bytes -and [string]$svc.Path -lt [string]$largestService.Path) {
+        elseif ([int64]$svc.Bytes -eq [int64]$largestService.Bytes -and [string]::CompareOrdinal([string]$svc.Path, [string]$largestService.Path) -lt 0) {
             $replace = $true
         }
         if ($replace) { $largestService = $svc }
@@ -2426,58 +3175,6 @@ function Get-CleanupAnalytics {
             Key   = (Get-AnalyticsServiceKey -Tier $largestService.Tier -Service $largestService.Service -Path $largestService.Path)
             Bytes = [int64]$largestService.Bytes
             Path  = [string]$largestService.Path
-        }
-    }
-
-    $fileItems = New-Object System.Collections.Generic.List[object]
-    $dirItems = New-Object System.Collections.Generic.List[object]
-    foreach ($entry in $Report.InventoryEntries) {
-        if ($entry.Kind -eq 'F') { [void]$fileItems.Add($entry) }
-        elseif ($entry.Kind -eq 'D' -and [int]$entry.Depth -gt 0) { [void]$dirItems.Add($entry) }
-    }
-    $sortedFiles = @($fileItems | Sort-Object -Property @{ Expression = { [int64]$_.OwnBytes }; Descending = $true }, @{ Expression = { [string]$_.Path }; Descending = $false })
-    $sortedDirs = @($dirItems | Sort-Object -Property @{ Expression = { [int64]$_.AggBytes }; Descending = $true }, @{ Expression = { [string]$_.Path }; Descending = $false })
-    $topFiles = New-Object System.Collections.Generic.List[object]
-    $takenFiles = 0
-    foreach ($entry in $sortedFiles) {
-        if ($null -eq $entry) { continue }
-        if ($takenFiles -ge 20) { break }
-        [void]$topFiles.Add([pscustomobject]@{
-                Path     = [string]$entry.Path
-                Bytes    = [int64]$entry.OwnBytes
-                Mtime    = [string]$entry.Mtime
-                IsDelete = [bool]$deleteFileSet.ContainsKey([string]$entry.Path)
-            })
-        $takenFiles++
-    }
-    $topDirs = New-Object System.Collections.Generic.List[object]
-    $takenDirs = 0
-    foreach ($entry in $sortedDirs) {
-        if ($null -eq $entry) { continue }
-        if ($takenDirs -ge 20) { break }
-        [void]$topDirs.Add([pscustomobject]@{
-                Path     = [string]$entry.Path
-                Bytes    = [int64]$entry.AggBytes
-                Depth    = [int]$entry.Depth
-                IsDelete = [bool]$deleteDirSet.ContainsKey([string]$entry.Path)
-            })
-        $takenDirs++
-    }
-    $largestFile = $null
-    if ($topFiles.Count -gt 0) { $largestFile = $topFiles[0] }
-    $oldestFile = $null
-    foreach ($entry in $Report.InventoryEntries) {
-        if ($entry.Kind -ne 'F') { continue }
-        $when = ConvertTo-DateOrNull ([string]$entry.Mtime)
-        if ($null -eq $when) { continue }
-        $candidate = [pscustomobject]@{
-            Path  = [string]$entry.Path
-            Mtime = [string]$entry.Mtime
-            When  = $when
-            Bytes = [int64]$entry.OwnBytes
-        }
-        if ($null -eq $oldestFile -or $candidate.When -lt $oldestFile.When -or ($candidate.When -eq $oldestFile.When -and $candidate.Path -lt $oldestFile.Path)) {
-            $oldestFile = $candidate
         }
     }
 
@@ -2499,22 +3196,226 @@ function Get-CleanupAnalytics {
         $ageMap[$name] = $row
         [void]$ageRows.Add($row)
     }
+
+    # current のリンク先 (入れ子は外側だけ)。保持の内訳とデータ品質で使う
+    $outerProtected = Get-OuterProtectedTargets -Report $Report -Index $index
+    $targets = @($outerProtected.Targets)
+    $targetCount = $targets.Count
+    $targetTrim = New-Object 'string[]' $targetCount
+    $targetPrefixes = New-Object 'string[]' $targetCount
+    for ($i = 0; $i -lt $targetCount; $i++) {
+        $targetTrim[$i] = ([string]$targets[$i]).TrimEnd('/')
+        $targetPrefixes[$i] = $targetTrim[$i] + '/'
+    }
+    $linkPathSet = New-OrdinalSet
+    foreach ($link in $Report.CurrentLinks) {
+        [void]$linkPathSet.Add([string]$link.Link)
+    }
+
+    # サービスのディレクトリ (構造上の所属と保持の内訳に使う)
+    $roots = New-Object System.Collections.Generic.List[string]
+    $rootSet = New-OrdinalSet
+    foreach ($svc in $Report.InventoryServices) {
+        if ($svc.Exists -and -not [string]::IsNullOrEmpty([string]$svc.Path)) {
+            $root = ([string]$svc.Path).TrimEnd('/')
+            if ($rootSet.Add($root)) { [void]$roots.Add($root) }
+        }
+    }
+    if ($roots.Count -eq 0) {
+        foreach ($summary in $Report.ServiceSummaries) {
+            if ($summary.IsTotal -or $summary.Note -match 'ディレクトリなし' -or [string]::IsNullOrEmpty([string]$summary.Path)) {
+                continue
+            }
+            $root = ([string]$summary.Path).TrimEnd('/')
+            if ($rootSet.Add($root)) { [void]$roots.Add($root) }
+        }
+    }
+    $rootCount = $roots.Count
+    $rootPrefixes = New-Object 'string[]' $rootCount
+    $rootKindCounts = New-Object 'object[]' $rootCount
+    for ($i = 0; $i -lt $rootCount; $i++) {
+        $rootPrefixes[$i] = $roots[$i] + '/'
+        $rootKindCounts[$i] = New-Object 'int[]' 4
+    }
+
+    $depthLimit = Get-InventoryDepthLimit $Report
+    $computeRetention = ($null -eq $depthLimit)
+    $candidateCount = 0; $candidateBytes = [int64]0
+    $freshCount = 0; $freshBytes = [int64]0
+    $protectedOldCount = 0; $protectedOldBytes = [int64]0
+    $outsideCount = 0; $outsideBytes = [int64]0
+    $unexplainedCount = 0; $unexplainedBytes = [int64]0
+    $unknownCount = 0; $unknownBytes = [int64]0
+
+    $topFileList = New-Object System.Collections.Generic.List[object]
+    $topDirList = New-Object System.Collections.Generic.List[object]
+    $topFileMin = [int64]-1
+    $topFileMinPath = ''
+    $topDirMin = [int64]-1
+    $topDirMinPath = ''
+    $oldestEntry = $null
+    $oldestKey = ''
+    $oldestWhen = $null
+    $dateCache = New-OrdinalMap
+    $ordinal = [System.StringComparison]::Ordinal
+
+    # 構造行を 1 回だけ走査し、所属サービスの件数、上位、最古、経過日数、保持の内訳をまとめて求める。
+    # 行数が多いため、この中では関数を呼ばない (候補が上位に入るときと、新しい日付の初回だけ呼ぶ)。
     foreach ($entry in $Report.InventoryEntries) {
-        if ($entry.Kind -ne 'F' -and $entry.Kind -ne 'L') { continue }
-        $bucket = '更新日時不明'
-        if ($null -ne $cutoff) {
-            $mtime = ConvertTo-DateOrNull ([string]$entry.Mtime)
-            if ($null -ne $mtime) {
-                $days = $cutoff.Date.Subtract($mtime.Date).Days
-                $bucket = Get-AgeBucketName -Days $days
+        $kind = [string]$entry.Kind
+        $path = [string]$entry.Path
+        $rootIndex = -1
+        for ($ri = 0; $ri -lt $rootCount; $ri++) {
+            if ($path.StartsWith($rootPrefixes[$ri], $ordinal) -or $path -ceq $roots[$ri]) {
+                $rootIndex = $ri
+                break
             }
         }
-        $row = $ageMap[$bucket]
-        $row.FileCount = [int]$row.FileCount + 1
-        $row.Bytes = Add-Int64 ([int64]$row.Bytes) ([int64]$entry.OwnBytes)
-        if ($deleteFileSet.ContainsKey([string]$entry.Path)) {
-            $row.DeleteCount = [int]$row.DeleteCount + 1
-            $row.DeleteBytes = Add-Int64 ([int64]$row.DeleteBytes) ([int64]$entry.OwnBytes)
+        if ($rootIndex -ge 0) {
+            $kindCounts = $rootKindCounts[$rootIndex]
+            if ($kind -ceq 'F') { $kindCounts[0]++ }
+            elseif ($kind -ceq 'D') { $kindCounts[1]++ }
+            elseif ($kind -ceq 'L') { $kindCounts[2]++ }
+            else { $kindCounts[3]++ }
+        }
+        if ($kind -ceq 'D') {
+            if ([int]$entry.Depth -gt 0) {
+                $agg = [int64]$entry.AggBytes
+                if ($topDirList.Count -lt 20 -or $agg -gt $topDirMin -or ($agg -eq $topDirMin -and [string]::CompareOrdinal($path, $topDirMinPath) -lt 0)) {
+                    Add-TopCandidate -List $topDirList -Entry $entry -Bytes $agg -Max 20
+                    if ($topDirList.Count -ge 20) {
+                        $topDirMin = [int64]$topDirList[19].Bytes
+                        $topDirMinPath = [string]$topDirList[19].Path
+                    }
+                }
+            }
+            continue
+        }
+        $isFile = ($kind -ceq 'F')
+        if (-not $isFile -and $kind -cne 'L') {
+            continue
+        }
+        $own = [int64]$entry.OwnBytes
+        $mtime = [string]$entry.Mtime
+        $dateKey = $mtime
+        if ($mtime.Length -ge 10 -and $mtime[4] -eq '-' -and $mtime[7] -eq '-') {
+            $dateKey = $mtime.Substring(0, 10)
+        }
+        $info = $null
+        if (-not $dateCache.TryGetValue($dateKey, [ref]$info)) {
+            $when = ConvertTo-DateOrNull $dateKey
+            $days = $null
+            if ($null -ne $cutoff -and $null -ne $when) {
+                $days = $cutoff.Date.Subtract($when.Date).Days
+            }
+            $info = [pscustomobject]@{
+                When = $when
+                Days = $days
+                Row  = $ageMap[(Get-AgeBucketName -Days $days)]
+            }
+            $dateCache[$dateKey] = $info
+        }
+
+        if ($isFile) {
+            if ($topFileList.Count -lt 20 -or $own -gt $topFileMin -or ($own -eq $topFileMin -and [string]::CompareOrdinal($path, $topFileMinPath) -lt 0)) {
+                Add-TopCandidate -List $topFileList -Entry $entry -Bytes $own -Max 20
+                if ($topFileList.Count -ge 20) {
+                    $topFileMin = [int64]$topFileList[19].Bytes
+                    $topFileMinPath = [string]$topFileList[19].Path
+                }
+            }
+            # 「YYYY-MM-DD HH:MM:SS」は文字列の順と時刻の順が一致する。同時刻はパスの序数順
+            if ($null -ne $info.When) {
+                $cmp = 1
+                if ($null -ne $oldestEntry) {
+                    $cmp = [string]::CompareOrdinal($mtime, $oldestKey)
+                    if ($cmp -eq 0) {
+                        $cmp = [string]::CompareOrdinal($oldestEntry.Path, $path)
+                    }
+                    else {
+                        $cmp = -$cmp
+                    }
+                }
+                if ($null -eq $oldestEntry -or $cmp -gt 0) {
+                    $oldestEntry = $entry
+                    $oldestKey = $mtime
+                    $oldestWhen = $info.When
+                }
+            }
+        }
+
+        $ageRow = $info.Row
+        $ageRow.FileCount = [int]$ageRow.FileCount + 1
+        $ageRow.Bytes = [int64]$ageRow.Bytes + $own
+        $inDelete = $deleteFileSet.Contains($path)
+        if ($inDelete) {
+            $ageRow.DeleteCount = [int]$ageRow.DeleteCount + 1
+            $ageRow.DeleteBytes = [int64]$ageRow.DeleteBytes + $own
+        }
+
+        if (-not $computeRetention) {
+            continue
+        }
+        if ($inDelete) {
+            $candidateCount++
+            $candidateBytes += $own
+            continue
+        }
+        $underProtected = $linkPathSet.Contains($path)
+        if (-not $underProtected) {
+            for ($ti = 0; $ti -lt $targetCount; $ti++) {
+                if ($path.StartsWith($targetPrefixes[$ti], $ordinal) -or $path -ceq $targetTrim[$ti]) {
+                    $underProtected = $true
+                    break
+                }
+            }
+        }
+        $days = $info.Days
+        if ($underProtected) {
+            if ($null -eq $days) { $unknownCount++; $unknownBytes += $own }
+            elseif ([int]$days -le 0) { $freshCount++; $freshBytes += $own }
+            else { $protectedOldCount++; $protectedOldBytes += $own }
+            continue
+        }
+        if ($rootIndex -lt 0) {
+            $outsideCount++
+            $outsideBytes += $own
+            continue
+        }
+        if ($null -eq $days) { $unknownCount++; $unknownBytes += $own }
+        elseif ([int]$days -le 0) { $freshCount++; $freshBytes += $own }
+        else { $unexplainedCount++; $unexplainedBytes += $own }
+    }
+
+    $topFiles = New-Object System.Collections.Generic.List[object]
+    foreach ($item in $topFileList) {
+        $e = $item.Entry
+        [void]$topFiles.Add([pscustomobject]@{
+                Path     = [string]$e.Path
+                Bytes    = [int64]$e.OwnBytes
+                Mtime    = [string]$e.Mtime
+                IsDelete = [bool]$deleteFileSet.Contains([string]$e.Path)
+            })
+    }
+    $topDirs = New-Object System.Collections.Generic.List[object]
+    foreach ($item in $topDirList) {
+        $e = $item.Entry
+        [void]$topDirs.Add([pscustomobject]@{
+                Path     = [string]$e.Path
+                Bytes    = [int64]$e.AggBytes
+                Depth    = [int]$e.Depth
+                IsDelete = [bool]$deleteDirSet.Contains([string]$e.Path)
+            })
+    }
+    $largestFile = $null
+    if ($topFiles.Count -gt 0) { $largestFile = $topFiles[0] }
+    $oldestFile = $null
+    if ($null -ne $oldestEntry) {
+        $oldestFile = [pscustomobject]@{
+            Path  = [string]$oldestEntry.Path
+            Mtime = [string]$oldestEntry.Mtime
+            When  = $oldestWhen
+            Bytes = [int64]$oldestEntry.OwnBytes
         }
     }
     $heaviest = $null
@@ -2524,18 +3425,19 @@ function Get-CleanupAnalytics {
         }
     }
 
-    $blocked = @{}
+    $blocked = New-OrdinalSet
     $failedFileBytes = [int64]0
     $failedFileKnown = 0
     $failedFileMissing = 0
     foreach ($issue in $Report.DeleteIssues) {
         $issuePath = [string]$issue.Path
         if ([string]$issue.Status -eq '失敗' -or [string]$issue.Status -eq 'スキップ') {
-            $blocked[$issuePath] = $true
+            [void]$blocked.Add($issuePath)
         }
         if ([string]$issue.Kind -eq 'F' -and [string]$issue.Status -eq '失敗') {
-            if ($index.ContainsKey($issuePath)) {
-                $failedFileBytes = Add-Int64 $failedFileBytes ([int64]$index[$issuePath].OwnBytes)
+            $entry = $null
+            if ($index.TryGetValue($issuePath, [ref]$entry)) {
+                $failedFileBytes += [int64]$entry.OwnBytes
                 $failedFileKnown++
             }
             else {
@@ -2554,46 +3456,55 @@ function Get-CleanupAnalytics {
     $freedComplete = $false
     if ($canAttribute) {
         $freedComplete = $true
-        foreach ($path in $Report.DeleteFiles) {
-            $pathText = [string]$path
-            if ($blocked.ContainsKey($pathText)) { continue }
-            if ($index.ContainsKey($pathText)) {
-                $freedBytes = Add-Int64 $freedBytes ([int64]$index[$pathText].OwnBytes)
-            }
-            else {
-                $freedComplete = $false
-            }
-        }
-        foreach ($path in $Report.DeleteDirs) {
-            $pathText = [string]$path
-            if ($blocked.ContainsKey($pathText)) { continue }
-            if ($index.ContainsKey($pathText)) {
-                $freedBytes = Add-Int64 $freedBytes ([int64]$index[$pathText].OwnBytes)
-            }
-            else {
-                $freedComplete = $false
+        foreach ($list in @($Report.DeleteFiles, $Report.DeleteDirs)) {
+            foreach ($path in $list) {
+                $pathText = [string]$path
+                if ($blocked.Contains($pathText)) { continue }
+                $entry = $null
+                if ($index.TryGetValue($pathText, [ref]$entry)) {
+                    $freedBytes += [int64]$entry.OwnBytes
+                }
+                else {
+                    $freedComplete = $false
+                }
             }
         }
     }
 
-    $outerProtected = Get-OuterProtectedTargets -Report $Report -Index $index
     $protectedBytes = $null
     $protectedSum = [int64]0
-    foreach ($target in $outerProtected.Targets) {
-        if ($index.ContainsKey([string]$target)) {
-            $protectedSum = Add-Int64 $protectedSum ([int64]$index[[string]$target].AggBytes)
+    foreach ($target in $targets) {
+        $entry = $null
+        if ($index.TryGetValue([string]$target, [ref]$entry)) {
+            $protectedSum += [int64]$entry.AggBytes
         }
     }
-    if ($outerProtected.Targets.Count -gt 0) {
+    if ($targetCount -gt 0) {
         $protectedBytes = $protectedSum
     }
-    $depthLimit = Get-InventoryDepthLimit $Report
     $retention = $null
-    if ($null -eq $depthLimit) {
-        $retention = Get-RetentionBreakdown -Report $Report -Cutoff $cutoff -DeleteFileSet $deleteFileSet -OuterTargets $outerProtected.Targets
+    if ($computeRetention) {
+        $retention = [pscustomobject]@{
+            CandidateCount    = $candidateCount
+            CandidateBytes    = $candidateBytes
+            FreshCount        = $freshCount
+            FreshBytes        = $freshBytes
+            ProtectedOldCount = $protectedOldCount
+            ProtectedOldBytes = $protectedOldBytes
+            OutsideCount      = $outsideCount
+            OutsideBytes      = $outsideBytes
+            UnexplainedCount  = $unexplainedCount
+            UnexplainedBytes  = $unexplainedBytes
+            UnknownCount      = $unknownCount
+            UnknownBytes      = $unknownBytes
+        }
+    }
+    $serviceKindCounts = New-OrdinalMap
+    for ($i = 0; $i -lt $rootCount; $i++) {
+        $serviceKindCounts[$roots[$i]] = $rootKindCounts[$i]
     }
     $tierRows = Get-TierRollup -Report $Report -ByService $byService -DepthLimited ($null -ne $depthLimit)
-    $qualityNotes = @(Get-QualityNotes -Report $Report -Index $index -OuterTargets $outerProtected.Targets)
+    $qualityNotes = @(Get-QualityNotes -Report $Report -Index $index -OuterTargets $targets -ServiceKindCounts $serviceKindCounts)
     $topReclaim = $null
     foreach ($key in @($byService.Keys)) {
         $stat = $byService[$key]
@@ -2605,7 +3516,7 @@ function Get-CleanupAnalytics {
         elseif ($reclaimBytes -gt [int64]$topReclaim.Bytes) {
             $replaceTop = $true
         }
-        elseif ($reclaimBytes -eq [int64]$topReclaim.Bytes -and [string]$key -lt [string]$topReclaim.Key) {
+        elseif ($reclaimBytes -eq [int64]$topReclaim.Bytes -and [string]::CompareOrdinal([string]$key, [string]$topReclaim.Key) -lt 0) {
             $replaceTop = $true
         }
         if ($replaceTop) {
@@ -2676,36 +3587,36 @@ function Get-CleanupAnalytics {
     }
 
     return [pscustomobject]@{
-        ByService           = $byService
-        ReclaimFileBytes    = $reclaimFileBytes
-        ReclaimFileKnown    = $reclaimFileKnown
-        ReclaimFileMissing  = $reclaimFileMissing
-        ReclaimDirBytes     = $reclaimDirBytes
-        ReclaimDirCount     = [int]$Report.DeleteDirs.Count
-        ReclaimDirMissing   = $reclaimDirMissing
-        SnapshotBytes       = $snapshot
-        DeletionExecuted    = $deletionExecuted
-        CanAttributeFreed   = $canAttribute
-        FreedBytes          = $freedBytes
-        FreedComplete       = $freedComplete
-        FailedFileBytes     = $failedFileBytes
-        FailedFileKnown     = $failedFileKnown
-        FailedFileMissing   = $failedFileMissing
-        LargestService      = $largestServiceOut
-        ServiceSumBytes     = $serviceSum
-        ServiceBytesDiffer  = $serviceDiffer
-        LargestFile         = $largestFile
-        OldestFile          = $oldestFile
-        HeaviestAge         = $heaviest
-        AgeRows             = $ageRows
-        TopFiles            = $topFiles
-        TopDirs             = $topDirs
-        DfUsePercent        = $dfPercent
-        DfAvail             = $dfAvail
-        DfMount             = $dfMount
-        DuBefore            = [string]$diskBefore.DuText
-        DuAfter             = [string]$diskAfter.DuText
-        DuAfterFailed       = [bool]$diskAfter.Failed
+        ByService              = $byService
+        ReclaimFileBytes       = $reclaimFileBytes
+        ReclaimFileKnown       = $reclaimFileKnown
+        ReclaimFileMissing     = $reclaimFileMissing
+        ReclaimDirBytes        = $reclaimDirBytes
+        ReclaimDirCount        = [int]$Report.DeleteDirs.Count
+        ReclaimDirMissing      = $reclaimDirMissing
+        SnapshotBytes          = $snapshot
+        DeletionExecuted       = $deletionExecuted
+        CanAttributeFreed      = $canAttribute
+        FreedBytes             = $freedBytes
+        FreedComplete          = $freedComplete
+        FailedFileBytes        = $failedFileBytes
+        FailedFileKnown        = $failedFileKnown
+        FailedFileMissing      = $failedFileMissing
+        LargestService         = $largestServiceOut
+        ServiceSumBytes        = $serviceSum
+        ServiceBytesDiffer     = $serviceDiffer
+        LargestFile            = $largestFile
+        OldestFile             = $oldestFile
+        HeaviestAge            = $heaviest
+        AgeRows                = $ageRows
+        TopFiles               = $topFiles
+        TopDirs                = $topDirs
+        DfUsePercent           = $dfPercent
+        DfAvail                = $dfAvail
+        DfMount                = $dfMount
+        DuBefore               = [string]$diskBefore.DuText
+        DuAfter                = [string]$diskAfter.DuText
+        DuAfterFailed          = [bool]$diskAfter.Failed
         ProtectedBytes         = $protectedBytes
         ProtectedNestedSkipped = [int]$outerProtected.Skipped
         Retention              = $retention
@@ -2734,6 +3645,14 @@ function New-CleanupFindings {
     }
     if ($status -match 'キャンセル') {
         [void]$lines.Add('削除はキャンセルされ、ファイルは消していません。')
+    }
+    elseif ($status -match '中断') {
+        if ($status -match '削除の途中') {
+            [void]$lines.Add('削除の途中で中断されました。一部のファイルまたはディレクトリは削除済みです。下の件数は中断までの結果です。もう一度実行すると、残りを対象に改めて一覧を作ります。')
+        }
+        else {
+            [void]$lines.Add('削除を始める前に中断されました。ファイルは消していません。')
+        }
     }
     elseif ($mode -match 'レポート出力のみ' -or $status -match 'レポート出力のみ') {
         [void]$lines.Add('このレポートは一覧の出力だけです。削除は実行していません。')
@@ -3011,18 +3930,16 @@ function Write-OverviewSheet {
         if ([string]::IsNullOrWhiteSpace($raw)) {
             $raw = '（なし）'
         }
+        # 「0」なども文字列のまま左寄せでそろえる
+        $valueRange.NumberFormat = '@'
         $valueRange.Value2 = ConvertTo-ExcelText $raw
         Set-RangeFont -Range $valueRange -Size 10 -Color $script:ColorText -Bold $false
         $valueRange.WrapText = $true
         $valueRange.VerticalAlignment = -4108
         $block = $Sheet.Range($Sheet.Cells.Item($row, 1), $Sheet.Cells.Item($row, 5))
         Set-ThinBorder -Range $block -Color $script:ColorLine
-        if ($labels[$index] -eq '除外ルール') {
-            $Sheet.Rows.Item($row).RowHeight = 36
-        }
-        else {
-            $Sheet.Rows.Item($row).RowHeight = 20
-        }
+        # 値の欄は B:E の結合 (24+28+18+24)
+        $Sheet.Rows.Item($row).RowHeight = Get-WrappedRowHeight -Text $raw -WidthUnits 94 -MinHeight 20
         if ($labels[$index] -eq 'スキャン警告件数') {
             $count = Get-HeaderInt $Report.Headers 'スキャン警告件数'
             if ($null -ne $count -and $count -gt 0) {
@@ -3179,11 +4096,13 @@ function Write-OverviewSheet {
             $row = 19 + $index
             $range = $Sheet.Range($Sheet.Cells.Item($row, 1), $Sheet.Cells.Item($row, 8))
             $range.Merge() | Out-Null
+            $range.NumberFormat = '@'
             $range.Value2 = ConvertTo-ExcelText $warningItems[$index]
             Set-RangeFont -Range $range -Size 10 -Color $script:ColorWarn -Bold $true
             $range.WrapText = $true
             $range.VerticalAlignment = -4108
-            $Sheet.Rows.Item($row).RowHeight = 20
+            # 結合セルは高さが自動調整されないため、A:H の幅 (172) から行数を見積もる。太字は少し広く数える
+            $Sheet.Rows.Item($row).RowHeight = Get-WrappedRowHeight -Text ([string]$warningItems[$index]) -WidthUnits 160 -MinHeight 20
         }
         $legendRow = 20 + $warningItems.Count
     }
@@ -3224,11 +4143,12 @@ function Write-OverviewSheet {
             $row = $findingStart + 1 + $index
             $range = $Sheet.Range($Sheet.Cells.Item($row, 1), $Sheet.Cells.Item($row, 8))
             $range.Merge() | Out-Null
+            $range.NumberFormat = '@'
             $range.Value2 = ConvertTo-ExcelText $findings[$index]
             Set-RangeFont -Range $range -Size 10 -Color $script:ColorText -Bold $false
             $range.WrapText = $true
             $range.VerticalAlignment = -4108
-            $Sheet.Rows.Item($row).RowHeight = 36
+            $Sheet.Rows.Item($row).RowHeight = Get-WrappedRowHeight -Text ([string]$findings[$index]) -WidthUnits 168 -MinHeight 20
             $lastFindingRow = $row
         }
     }
@@ -3248,11 +4168,12 @@ function Write-OverviewSheet {
                 $row = $optStart + 1 + $index
                 $range = $Sheet.Range($Sheet.Cells.Item($row, 1), $Sheet.Cells.Item($row, 8))
                 $range.Merge() | Out-Null
+                $range.NumberFormat = '@'
                 $range.Value2 = ConvertTo-ExcelText $optionLines[$index]
                 Set-RangeFont -Range $range -Size 10 -Color $script:ColorText -Bold $false
                 $range.WrapText = $true
                 $range.VerticalAlignment = -4108
-                $Sheet.Rows.Item($row).RowHeight = 24
+                $Sheet.Rows.Item($row).RowHeight = Get-WrappedRowHeight -Text ([string]$optionLines[$index]) -WidthUnits 168 -MinHeight 20
             }
         }
     }
@@ -3278,9 +4199,9 @@ function Write-ServiceSheet {
     $headers = @(
         'Tier', 'ECSサービス', '対象パス', '状態',
         '削除前ディレクトリサイズ(バイト)', '表示サイズ',
-        'ファイル数', 'ディレクトリ数', 'シンボリックリンク数', 'その他',
-        '削除対象ファイル合計', 'mid以外', 'mid配下', '空ディレクトリ',
-        '削除見込サイズ(バイト)', '表示', '割合'
+        'ファイル数', 'ディレクトリ数', 'シンボリックリンク数', 'その他の数',
+        '削除対象ファイル数', '削除対象ファイル (mid以外)', '削除対象ファイル (mid配下)', '削除対象ディレクトリ数',
+        '削除見込サイズ(バイト)', '削除見込の表示サイズ', '削除見込の割合'
     )
     $rows = New-Object System.Collections.Generic.List[object]
     $flags = New-Object System.Collections.Generic.List[bool]
@@ -3391,12 +4312,14 @@ function Write-ServiceSheet {
     $last = Write-DataTable -Excel $Excel -Sheet $Sheet -Headers $headers -Rows $rows `
         -NumericColumns @(5, 7, 8, 9, 10, 11, 12, 13, 14, 15) -CautionColumn 4 -CautionFlags $flags.ToArray() `
         -KindColumn 0 -EmptyText 'ECSサービスの情報はありません。' `
-        -Widths @{ 1 = 12; 2 = 16; 3 = 72; 4 = 18; 5 = 24; 6 = 16; 7 = 12; 8 = 16; 9 = 20; 10 = 12; 11 = 20; 12 = 12; 13 = 12; 14 = 16; 15 = 22; 16 = 14; 17 = 16 } `
+        -Widths @{ 1 = 12; 2 = 16; 3 = 72; 4 = 18; 5 = 24; 6 = 16; 7 = 12; 8 = 16; 9 = 20; 10 = 12; 11 = 18; 12 = 18; 13 = 18; 14 = 18; 15 = 22; 16 = 18; 17 = 16 } `
         -TabColor $script:ColorAccent -PrintTitle 'ECSサービス' `
         -SkipPageSetup $skipPageSetup -SkipConditionalFormatting $skipCondFmt `
         -ProgressState $ProgressState -ProgressCallback $ProgressCallback
     if ($rows.Count -gt 0) {
         $totalRow = $last + 1
+        # 合計行もデータ行と同じ表示形式にする (割合の「20.0%」を数値へ変えない)
+        Set-ColumnFormats -Sheet $Sheet -FirstRow $totalRow -LastRow $totalRow -ColumnCount $headers.Count -NumericColumns @(5, 7, 8, 9, 10, 11, 12, 13, 14, 15)
         $Sheet.Cells.Item($totalRow, 1).Value2 = '合計'
         if ($hasSize) {
             $Sheet.Cells.Item($totalRow, 5).Value2 = [double]$totals[0]
@@ -3473,44 +4396,45 @@ function Write-TreeSheet {
         $skipPageSetup = [bool]$Options.SkipPageSetup
         $skipCondFmt = [bool]$Options.SkipConditionalFormatting
     }
-    $headers = @('深さ', '種別', 'Tier', 'ECSサービス', 'ツリー', 'パス', '削除前サイズ(バイト)', '表示サイズ', '更新日時', 'リンク先')
-    $rows = New-Object System.Collections.Generic.List[object]
-    $entries = Get-FilteredTreeEntries -Entries $Report.InventoryEntries -TreeMaxDepth $treeMaxDepth -TreeDirsOnly $treeDirsOnly
-    $processed = 0
-    foreach ($entry in $entries) {
-        $processed++
-        if (($processed % 2000) -eq 0) {
-            Assert-NotCancelled -ProgressState $ProgressState
+    $headers = @('深さ', '種別', 'Tier', 'ECSサービス', 'ツリー', 'パス', '削除前サイズ(バイト) ※ディレクトリは配下の合計', '表示サイズ', '更新日時', 'リンク先')
+    $columnCount = $headers.Count
+    $numericColumns = @(1, 7)
+    $fast = $script:ReportFast
+    $entries = $Report.InventoryEntries
+    # 行は数十万〜百万になりうる。行の文字列化は補助クラスで固定サイズの塊ごとに行い、
+    # 塊ごとに Excel へ書く (一覧を 2 回コピーしない)
+    $rowCount = [int]$fast::CountTreeRows($entries, $treeMaxDepth, $treeDirsOnly)
+    $labels = [string[]]@('ディレクトリ', 'ファイル', 'シンボリックリンク', 'その他', '対象外')
+    Initialize-DataTableHeader -Sheet $Sheet -Headers $headers -ProgressState $ProgressState
+    if ($rowCount -eq 0) {
+        $emptyText = 'ディレクトリ構造はレポートに含まれていません。'
+        if ($entries.Count -gt 0) {
+            $emptyText = '指定された抽出条件（最大深さ / ディレクトリのみ）に一致する項目はありません。'
         }
-        $service = [string]$entry.Service
-        if ($service -eq '-') {
-            $service = '対象外'
-        }
-        $size = [int64]$entry.OwnBytes
-        if ($entry.Kind -eq 'D') {
-            $size = [int64]$entry.AggBytes
-        }
-        $indent = ''
-        if ($entry.Depth -gt 0) {
-            $indent = ' ' * ($entry.Depth * 2)
-        }
-        $tree = $indent + (Get-UnixLeaf $entry.Path)
-        [void]$rows.Add(@(
-                [double]$entry.Depth,
-                (ConvertTo-ExcelText (Get-KindLabel $entry.Kind)),
-                (ConvertTo-ExcelText $entry.Tier),
-                (ConvertTo-ExcelText $service),
-                (ConvertTo-ExcelText $tree),
-                (ConvertTo-ExcelText $entry.Path),
-                [double]$size,
-                (ConvertTo-ExcelText (Format-ByteSize $size)),
-                (ConvertTo-ExcelText $entry.Mtime),
-                (ConvertTo-ExcelText $entry.LinkTarget)
-            ))
+        Write-DataTableEmpty -Sheet $Sheet -ColumnCount $columnCount -EmptyText $emptyText
     }
-    $emptyText = 'ディレクトリ構造はレポートに含まれていません。'
-    if ($Report.InventoryEntries.Count -gt 0 -and $rows.Count -eq 0) {
-        $emptyText = '指定された抽出条件（最大深さ / ディレクトリのみ）に一致する項目はありません。'
+    else {
+        $lastDataRow = 1 + $rowCount
+        Set-ColumnFormats -Sheet $Sheet -FirstRow 2 -LastRow $lastDataRow -ColumnCount $columnCount -NumericColumns $numericColumns -DateColumns @(9)
+        $chunkRows = Get-ChunkRowCount -Columns $columnCount
+        $chunk = New-Object 'object[,]' $chunkRows, $columnCount
+        $next = 0
+        $written = 0
+        while ($written -lt $rowCount) {
+            Assert-NotCancelled -ProgressState $ProgressState
+            $filled = [int]$fast::FillTreeChunk($entries, $next, $treeMaxDepth, $treeDirsOnly, $chunk, $labels, [ref]$next)
+            if ($filled -le 0) {
+                break
+            }
+            Write-SheetChunk -Sheet $Sheet -StartRow (2 + $written) -Chunk $chunk -Rows $filled -Columns $columnCount
+            $written += $filled
+            if ($null -ne $ProgressCallback) {
+                & $ProgressCallback $written $rowCount
+            }
+        }
+        Assert-NotCancelled -ProgressState $ProgressState
+        Complete-DataTableBody -Excel $Excel -Sheet $Sheet -ColumnCount $columnCount -LastDataRow $lastDataRow `
+            -NumericColumns $numericColumns -CautionColumn 0 -CautionFlags $null -KindColumn 2 -SkipConditionalFormatting $skipCondFmt
     }
     $printTitle = 'ディレクトリ構造'
     $titleNotes = New-Object System.Collections.Generic.List[string]
@@ -3523,13 +4447,10 @@ function Write-TreeSheet {
     if ($titleNotes.Count -gt 0) {
         $printTitle = 'ディレクトリ構造 (' + ($titleNotes -join '・') + ')'
     }
-    [void](Write-DataTable -Excel $Excel -Sheet $Sheet -Headers $headers -Rows $rows `
-            -NumericColumns @(1, 7) -CautionColumn 0 -CautionFlags $null `
-            -KindColumn 2 -EmptyText $emptyText `
-            -Widths @{ 1 = 10; 2 = 20; 3 = 12; 4 = 16; 5 = 36; 6 = 72; 7 = 22; 8 = 16; 9 = 20; 10 = 48 } `
-            -TabColor $script:ColorTabMuted -PrintTitle $printTitle `
-            -SkipPageSetup $skipPageSetup -SkipConditionalFormatting $skipCondFmt `
-            -ProgressState $ProgressState -ProgressCallback $ProgressCallback)
+    Assert-NotCancelled -ProgressState $ProgressState
+    Set-PreferredWidths -Sheet $Sheet -ColumnCount $columnCount -Preferred @{ 1 = 10; 2 = 20; 3 = 12; 4 = 16; 5 = 36; 6 = 72; 7 = 24; 8 = 16; 9 = 20; 10 = 48 }
+    Update-HeaderRowHeight -Sheet $Sheet
+    Set-SheetChrome -Excel $Excel -Sheet $Sheet -HeaderTitle $printTitle -HeaderRows 1 -TabColor $script:ColorTabMuted -SkipPageSetup $skipPageSetup
 }
 
 function Write-DiskSheet {
@@ -3590,96 +4511,80 @@ function Write-TargetSheet {
         $sizeHeader = '配下を含む集計サイズ(バイト)'
     }
     $headers = @('パス', 'Tier', 'ECSサービス', $sizeHeader, '表示サイズ', '更新日時', '備考')
+    $columnCount = $headers.Count
+    $numericColumns = @(4)
+    $fast = $script:ReportFast
     $index = Get-InventoryIndex $Report
-    $rows = New-Object System.Collections.Generic.List[object]
-    $flags = New-Object System.Collections.Generic.List[bool]
-    $ownSum = [int64]0
-    $knownCount = 0
-    $missingCount = 0
-    $processed = 0
-    foreach ($path in $Paths) {
-        $processed++
-        if (($processed % 2000) -eq 0) {
-            Assert-NotCancelled -ProgressState $ProgressState
-        }
-        $tier = '-'
-        $service = '対象外'
-        $bytes = $null
-        $ownBytes = $null
-        $mtime = ''
-        $note = ''
-        if ($index.ContainsKey($path)) {
-            $entry = $index[$path]
-            $tier = [string]$entry.Tier
-            $service = [string]$entry.Service
-            if ($service -eq '-') {
-                $service = '対象外'
-            }
-            $mtime = [string]$entry.Mtime
-            $ownBytes = [int64]$entry.OwnBytes
-            if ($DirectorySize -or $entry.Kind -eq 'D') {
-                $bytes = [int64]$entry.AggBytes
-            }
-            else {
-                $bytes = $ownBytes
-            }
-        }
-        else {
-            $parsed = Get-TierServiceFromPath $path
-            $tier = $parsed.Tier
-            if ($parsed.Service -ne '-') {
-                $service = $parsed.Service
-            }
-            if ($Report.InventoryEntries.Count -gt 0) {
-                $note = 'サイズ情報なし'
-            }
-        }
-        if ($null -ne $ownBytes) {
-            $ownSum = Add-Int64 $ownSum $ownBytes
-            $knownCount++
-        }
-        else {
-            $missingCount++
-        }
-        $sizeCell = ''
-        $sizeText = ''
-        if ($null -ne $bytes) {
-            $sizeCell = [double]$bytes
-            $sizeText = Format-ByteSize $bytes
-        }
-        [void]$rows.Add(@(
-                (ConvertTo-ExcelText $path),
-                (ConvertTo-ExcelText $tier),
-                (ConvertTo-ExcelText $service),
-                $sizeCell,
-                (ConvertTo-ExcelText $sizeText),
-                (ConvertTo-ExcelText $mtime),
-                (ConvertTo-ExcelText $note)
-            ))
-        [void]$flags.Add((Test-CautionText $note))
+    $labels = [string[]]@('対象外', 'サイズ情報なし')
+    # [0] 構造一覧にある行の自身のサイズの合計, [1] 構造一覧にある行数, [2] ない行数
+    $totals = New-Object 'long[]' 3
+    $missingRows = New-Object 'System.Collections.Generic.List[int]'
+    $inventoryPresent = ($Report.InventoryEntries.Count -gt 0)
+    $rowCount = $Paths.Count
+    Initialize-DataTableHeader -Sheet $Sheet -Headers $headers -ProgressState $ProgressState
+    $last = 2
+    if ($rowCount -eq 0) {
+        Write-DataTableEmpty -Sheet $Sheet -ColumnCount $columnCount -EmptyText $EmptyText
     }
-    $last = Write-DataTable -Excel $Excel -Sheet $Sheet -Headers $headers -Rows $rows `
-            -NumericColumns @(4) -CautionColumn 7 -CautionFlags $flags.ToArray() `
-            -KindColumn 0 -EmptyText $EmptyText `
-            -Widths @{ 1 = 72; 2 = 12; 3 = 16; 4 = 24; 5 = 16; 6 = 20; 7 = 36 } `
-            -TabColor $TabColor -PrintTitle $PrintTitle `
-            -SkipPageSetup $skipPageSetup -SkipConditionalFormatting $skipCondFmt `
-            -ProgressState $ProgressState -ProgressCallback $ProgressCallback
-    if ($Paths.Count -gt 0) {
+    else {
+        $last = 1 + $rowCount
+        # 合計行も同じ表示形式にする
+        Set-ColumnFormats -Sheet $Sheet -FirstRow 2 -LastRow ($last + 1) -ColumnCount $columnCount -NumericColumns $numericColumns -DateColumns @(6)
+        $chunkRows = Get-ChunkRowCount -Columns $columnCount
+        $chunk = New-Object 'object[,]' $chunkRows, $columnCount
+        $next = 0
+        $written = 0
+        while ($written -lt $rowCount) {
+            Assert-NotCancelled -ProgressState $ProgressState
+            $filled = [int]$fast::FillTargetChunk($Paths, $next, $index, $DirectorySize, $inventoryPresent, $chunk, $labels, $totals, $missingRows, [ref]$next)
+            if ($filled -le 0) {
+                break
+            }
+            Write-SheetChunk -Sheet $Sheet -StartRow (2 + $written) -Chunk $chunk -Rows $filled -Columns $columnCount
+            $written += $filled
+            if ($null -ne $ProgressCallback) {
+                & $ProgressCallback $written $rowCount
+            }
+        }
+        $flags = New-Object 'bool[]' $rowCount
+        foreach ($missingRow in $missingRows) {
+            $flags[$missingRow] = $true
+        }
+        Assert-NotCancelled -ProgressState $ProgressState
+        Complete-DataTableBody -Excel $Excel -Sheet $Sheet -ColumnCount $columnCount -LastDataRow $last `
+            -NumericColumns $numericColumns -CautionColumn 7 -CautionFlags $flags -KindColumn 0 -SkipConditionalFormatting $skipCondFmt
+    }
+    Assert-NotCancelled -ProgressState $ProgressState
+    Set-PreferredWidths -Sheet $Sheet -ColumnCount $columnCount -Preferred @{ 1 = 72; 2 = 12; 3 = 16; 4 = 24; 5 = 16; 6 = 20; 7 = 40 }
+    Update-HeaderRowHeight -Sheet $Sheet
+    Set-SheetChrome -Excel $Excel -Sheet $Sheet -HeaderTitle $PrintTitle -HeaderRows 1 -TabColor $TabColor -SkipPageSetup $skipPageSetup
+
+    if ($rowCount -gt 0) {
+        $ownSum = [int64]$totals[0]
+        $knownCount = [int64]$totals[1]
+        $missingCount = [int64]$totals[2]
         $totalRow = $last + 1
         $Sheet.Cells.Item($totalRow, 1).Value2 = '合計'
-        if ($knownCount -gt 0) {
-            $Sheet.Cells.Item($totalRow, 4).Value2 = [double]$ownSum
-            $Sheet.Cells.Item($totalRow, 4).NumberFormat = '#,##0'
-            $Sheet.Cells.Item($totalRow, 4).HorizontalAlignment = -4152
-            $Sheet.Cells.Item($totalRow, 5).Value2 = Format-ByteSize $ownSum
-        }
-        $totalNote = "自身のサイズが分かるもの $knownCount 件"
-        if ($missingCount -gt 0) {
-            $totalNote += " / サイズ不明 $missingCount 件"
-        }
         if ($DirectorySize) {
-            $totalNote += '。合計はディレクトリ自身のサイズです。各行は配下を含む集計です。'
+            # 各行は配下を含む集計で、入れ子のディレクトリは同じファイルを重ねて数える。
+            # 合計すると二重計上になるため数値は出さず、件数だけを書く。
+            $totalNote = "ディレクトリ $rowCount 件 (サイズが分かるもの $knownCount 件"
+            if ($missingCount -gt 0) {
+                $totalNote += " / サイズ不明 $missingCount 件"
+            }
+            $totalNote += ')。各行は配下を含む集計で、入れ子では配下が重なるため合計していません。配下のファイルは「削除対象ファイル」の合計に含まれます。'
+        }
+        else {
+            if ($knownCount -gt 0) {
+                $Sheet.Cells.Item($totalRow, 4).Value2 = [double]$ownSum
+                $Sheet.Cells.Item($totalRow, 4).HorizontalAlignment = -4152
+                $Sheet.Cells.Item($totalRow, 5).Value2 = Format-ByteSize $ownSum
+            }
+            $totalNote = "ファイル $rowCount 件 (サイズが分かるもの $knownCount 件"
+            if ($missingCount -gt 0) {
+                $totalNote += " / サイズ不明 $missingCount 件。合計はサイズが分かるものだけです"
+            }
+            $totalNote += ')'
         }
         $Sheet.Cells.Item($totalRow, 7).Value2 = $totalNote
         $totalRange = $Sheet.Range($Sheet.Cells.Item($totalRow, 1), $Sheet.Cells.Item($totalRow, 7))
@@ -3688,8 +4593,40 @@ function Write-TargetSheet {
         $totalRange.Borders.Item(8).Color = $script:ColorAccent
         $totalRange.Borders.Item(8).Weight = 3
         Set-ThinBorder -Range $totalRange -Color $script:ColorLine
-        $Sheet.Rows.Item($totalRow).RowHeight = 32
+        $Sheet.Cells.Item($totalRow, 7).WrapText = $true
+        $Sheet.Rows.Item($totalRow).RowHeight = Get-WrappedRowHeight -Text $totalNote -WidthUnits 40 -MinHeight 20
     }
+}
+
+# 結合しないセルや結合範囲の幅 (列幅の合計) に収めるための行の高さ。
+# Excel は結合セルの高さを自動調整しないため、文字数から行数を見積もる。
+# 全角文字は半角 2 文字分として数える。
+function Get-WrappedRowHeight {
+    param(
+        [string]$Text,
+        [double]$WidthUnits,
+        [double]$LineHeight = 15.0,
+        [double]$MinHeight = 20.0
+    )
+    if ([string]::IsNullOrEmpty($Text) -or $WidthUnits -le 0) {
+        return $MinHeight
+    }
+    $usable = [Math]::Max(1.0, $WidthUnits - 2.0)
+    $lines = 0
+    foreach ($part in $Text.Split([char]10)) {
+        $units = 0
+        foreach ($ch in $part.ToCharArray()) {
+            if ([int]$ch -lt 128) {
+                $units += 1
+            }
+            else {
+                $units += 2
+            }
+        }
+        $lines += [int][Math]::Max(1, [Math]::Ceiling($units / $usable))
+    }
+    $height = [Math]::Max($MinHeight, $lines * $LineHeight + 5.0)
+    return [Math]::Min(409.0, $height)
 }
 
 function Write-LinkSheet {
@@ -3707,11 +4644,34 @@ function Write-LinkSheet {
     $rows = New-Object System.Collections.Generic.List[object]
     $flags = New-Object System.Collections.Generic.List[bool]
     foreach ($link in $Report.CurrentLinks) {
-        $judgement = '保護'
-        if ($link.Warning) {
-            $judgement = [string]$link.Target
-        }
         $target = Get-CurrentTargetPath $link
+        $judgement = '保護 (リンク先とその配下を削除しません)'
+        if ($link.Warning) {
+            $rawTarget = [string]$link.Target
+            if ($rawTarget -match '循環シンボリックリンク') {
+                $judgement = '循環シンボリックリンク (リンク自体だけを保護)'
+                $target = ''
+            }
+            elseif ($rawTarget -match 'リンク先が存在しません') {
+                $judgement = 'リンク先が存在しません (リンク自体だけを保護)'
+            }
+            elseif ($rawTarget -match '解決不可') {
+                $judgement = 'リンク先を解決できません (リンク自体だけを保護)'
+                $target = ''
+            }
+            else {
+                $judgement = $rawTarget
+            }
+        }
+        else {
+            # [保護範囲の注意] に載っているリンクは、mid の外を守っている
+            foreach ($note in $Report.ProtectionNotes) {
+                if ([string]$note -like ('*' + [WildcardPattern]::Escape([string]$link.Raw))) {
+                    $judgement = '保護 (mid の外。リンク先とその配下を削除しません)'
+                    break
+                }
+            }
+        }
         [void]$rows.Add(@(
                 (ConvertTo-ExcelText $link.Link),
                 (ConvertTo-ExcelText $target),
@@ -3722,7 +4682,7 @@ function Write-LinkSheet {
     [void](Write-DataTable -Excel $Excel -Sheet $Sheet -Headers $headers -Rows $rows `
             -NumericColumns @() -CautionColumn 3 -CautionFlags $flags.ToArray() `
             -KindColumn 0 -EmptyText 'current シンボリックリンクは検出されませんでした。' `
-            -Widths @{ 1 = 72; 2 = 72; 3 = 42 } `
+            -Widths @{ 1 = 72; 2 = 72; 3 = 48 } `
             -TabColor $script:ColorTabMuted -PrintTitle 'currentリンク' `
             -SkipPageSetup $skipPageSetup -SkipConditionalFormatting $skipCondFmt `
             -ProgressState $ProgressState -ProgressCallback $ProgressCallback)
@@ -3739,17 +4699,18 @@ function Write-ResultSheet {
     )
     $skipPageSetup = ($null -ne $Options -and [bool]$Options.SkipPageSetup)
     $skipCondFmt = ($null -ne $Options -and [bool]$Options.SkipConditionalFormatting)
-    $headers = @('項目', '値')
+    $headers = @('項目', '値', '理由・補足')
     $rows = New-Object System.Collections.Generic.List[object]
     $flags = New-Object System.Collections.Generic.List[bool]
     $deletion = $Report.Deletion
     if (-not $deletion.Present) {
-        [void]$rows.Add(@('ステータス', '削除結果はまだ記録されていません。'))
+        [void]$rows.Add(@('ステータス', '削除結果はまだ記録されていません。', '確認待ちのまま取得したレポート、または途中で止まった実行の可能性があります。'))
         [void]$flags.Add($false)
     }
     else {
         $pairs = @(
             @('削除完了日時', $deletion.FinishedAt),
+            @('中断日時', $deletion.InterruptedAt),
             @('ステータス', $deletion.Status),
             @('削除済みファイル数', $deletion.FilesDeleted),
             @('ファイル スキップ', $deletion.FilesSkipped),
@@ -3782,7 +4743,11 @@ function Write-ResultSheet {
             elseif ([string]$issue.Kind -eq 'F' -and [string]$issue.Status -eq 'スキップ') { $label = 'スキップファイル' }
             elseif ([string]$issue.Kind -eq 'D' -and [string]$issue.Status -eq '失敗') { $label = '失敗ディレクトリ' }
             elseif ([string]$issue.Kind -eq 'D' -and [string]$issue.Status -eq 'スキップ') { $label = 'スキップディレクトリ' }
-            [void]$rows.Add(@((ConvertTo-ExcelText $label), (ConvertTo-ExcelText $issue.Path)))
+            $reason = ''
+            if ($issue.PSObject.Properties['Reason']) {
+                $reason = [string]$issue.Reason
+            }
+            [void]$rows.Add(@((ConvertTo-ExcelText $label), (ConvertTo-ExcelText $issue.Path), (ConvertTo-ExcelText $reason)))
             [void]$flags.Add($true)
         }
     }
@@ -3793,7 +4758,7 @@ function Write-ResultSheet {
     [void](Write-DataTable -Excel $Excel -Sheet $Sheet -Headers $headers -Rows $rows `
             -NumericColumns @() -CautionColumn 2 -CautionFlags $flags.ToArray() `
             -KindColumn 0 -EmptyText '削除結果はありません。' `
-            -Widths @{ 1 = 28; 2 = 72 } `
+            -Widths @{ 1 = 28; 2 = 72; 3 = 56 } `
             -TabColor $tab -PrintTitle '削除結果' `
             -SkipPageSetup $skipPageSetup -SkipConditionalFormatting $skipCondFmt `
             -ProgressState $ProgressState -ProgressCallback $ProgressCallback)
@@ -3847,6 +4812,7 @@ function Write-InlineTable {
         $Sheet.Rows.Item($last).RowHeight = 18
     }
     else {
+        Set-ColumnFormats -Sheet $Sheet -FirstRow ($StartRow + 1) -LastRow ($StartRow + $Rows.Count) -ColumnCount $columnCount -NumericColumns $NumericColumns
         $matrix = New-CellMatrix -Rows $Rows -Columns $columnCount
         Write-CellMatrix -Sheet $Sheet -StartRow ($StartRow + 1) -StartColumn 1 -Matrix $matrix
         $last = $StartRow + $Rows.Count
@@ -4199,9 +5165,11 @@ function Export-CleanupReportToExcel {
     }
 
     Assert-NotCancelled -ProgressState $ProgressState
-    Write-ConvertProgress -Message "入力ファイルを読み込んでいます: $inputFull" -Percent 1 -ProgressState $ProgressState
-    $text = Read-Utf8TextFile -Path $inputFull
-    Assert-NotCancelled -ProgressState $ProgressState
+    $modeText = '高速処理 (C#) を使用'
+    if (-not $script:ReportFastCompiled) {
+        $modeText = '高速処理を使えないため PowerShell だけで処理 (大きなレポートは時間がかかります)'
+    }
+    Write-ConvertProgress -Message "入力ファイルを読み込んでいます: $inputFull ($modeText)" -Percent 1 -ProgressState $ProgressState
 
     $skipInventory = [bool](
         $Options.SkipAnalytics -and
@@ -4210,15 +5178,15 @@ function Export-CleanupReportToExcel {
         (-not [bool]$Options.IncludeSheets['DeleteDirs'])
     )
     $parseEndPercent = 18
-    $report = ConvertFrom-CleanupReportText -Text $text -ShowProgress `
+    # ファイル全体を文字列にせず 1 行ずつ読む (大きなレポートでもメモリを抑える)
+    $report = ConvertFrom-CleanupReportText -Path $inputFull -ShowProgress `
         -SkipAnalytics:([bool]$Options.SkipAnalytics) `
         -SkipInventoryEntries:$skipInventory `
         -ProgressState $ProgressState -ProgressStartPercent 2 -ProgressEndPercent $parseEndPercent
 
     $treeCountForSheet = 0
     if ([bool]$Options.IncludeSheets['Tree']) {
-        $treeFiltered = Get-FilteredTreeEntries -Entries $report.InventoryEntries -TreeMaxDepth ([int]$Options.TreeMaxDepth) -TreeDirsOnly ([bool]$Options.TreeDirsOnly)
-        $treeCountForSheet = $treeFiltered.Count
+        $treeCountForSheet = [int]$script:ReportFast::CountTreeRows($report.InventoryEntries, [int]$Options.TreeMaxDepth, [bool]$Options.TreeDirsOnly)
     }
     Write-ConvertProgress -Message ('レポート解析が完了しました。(構造 {0} 行 / 削除ファイル {1} 件 / 削除ディレクトリ {2} 件)' -f $report.InventoryEntries.Count, $report.DeleteFiles.Count, $report.DeleteDirs.Count) -Percent $parseEndPercent -ProgressState $ProgressState
 
@@ -4262,6 +5230,9 @@ function Export-CleanupReportToExcel {
     $spawnedIds = @()
     $previousAlerts = $true
     $previousScreen = $true
+    $printCommunicationOff = $false
+    $script:CellWriteFallbackCount = 0
+    $script:CellWriteFallbackMessage = ''
     try {
         Assert-NotCancelled -ProgressState $ProgressState
         Write-ConvertProgress -Message 'Excel を起動しています...' -Percent 20 -ProgressState $ProgressState
@@ -4288,6 +5259,16 @@ function Export-CleanupReportToExcel {
         $names = @($selectedDefs | ForEach-Object { $_.Name })
         Write-ConvertProgress -Message ('ブックを作成しています... (出力シート: {0} 件)' -f $names.Count) -Percent 22 -ProgressState $ProgressState
         $workbook = New-ReportWorkbook -Excel $excel -Names $names
+        # 印刷設定はプロパティごとにプリンタと通信して遅い。まとめて最後に反映する (Excel 2010 以降)
+        if (-not [bool]$Options.SkipPageSetup) {
+            try {
+                $excel.PrintCommunication = $false
+                $printCommunicationOff = $true
+            }
+            catch {
+                $printCommunicationOff = $false
+            }
+        }
 
         $sheetRangeStart = 23.0
         $sheetRangeSpan = 72.0
@@ -4359,6 +5340,14 @@ function Export-CleanupReportToExcel {
         }
 
         Assert-NotCancelled -ProgressState $ProgressState
+        if ($script:CellWriteFallbackCount -gt 0) {
+            Write-ConvertProgress -Message ('[注意] 表の一括書き込みが {0} 回失敗し、1 セルずつの書き込みに切り替えました (遅くなります): {1}' -f $script:CellWriteFallbackCount, $script:CellWriteFallbackMessage) -ProgressState $ProgressState
+        }
+        if ($printCommunicationOff) {
+            Write-ConvertProgress -Message '印刷設定を反映しています...' -Percent 95 -ProgressState $ProgressState
+            try { $excel.PrintCommunication = $true } catch {}
+            $printCommunicationOff = $false
+        }
         try {
             $workbook.BuiltinDocumentProperties.Item('Title').Value = 'ログクリーンアップ レポート'
             $workbook.BuiltinDocumentProperties.Item('Subject').Value = 'ディレクトリ構造・サイズ・ECSサービス'
@@ -4387,6 +5376,10 @@ function Export-CleanupReportToExcel {
         throw "Excelファイルの作成に失敗しました: $($_.Exception.Message)"
     }
     finally {
+        # 途中で止まっても、既存の Excel の印刷通信を無効のまま残さない
+        if ($printCommunicationOff -and $null -ne $excel) {
+            try { $excel.PrintCommunication = $true } catch {}
+        }
         Close-ExcelInstance -Excel $excel -Workbook $workbook -Spawned $spawned -SpawnedIds $spawnedIds `
             -PreviousAlerts $previousAlerts -PreviousScreenUpdating $previousScreen
     }
@@ -5972,7 +6965,10 @@ if ($MyInvocation.InvocationName -ne '.') {
             exit 2
         }
         if ($ParseOnly) {
-            $parsed = ConvertFrom-CleanupReportText -Text (Read-Utf8TextFile -Path $InputFile) -SkipAnalytics:([bool]$SkipAnalytics)
+            if (-not (Test-Path -LiteralPath $InputFile -PathType Leaf)) {
+                throw "入力ファイルが見つかりません: $InputFile"
+            }
+            $parsed = ConvertFrom-CleanupReportText -Path ([System.IO.Path]::GetFullPath($InputFile)) -SkipAnalytics:([bool]$SkipAnalytics)
             Write-Output ('サービス行: {0}' -f $parsed.InventoryServices.Count)
             Write-Output ('構造行: {0}' -f $parsed.InventoryEntries.Count)
             Write-Output ('削除対象ファイル: {0}' -f $parsed.DeleteFiles.Count)

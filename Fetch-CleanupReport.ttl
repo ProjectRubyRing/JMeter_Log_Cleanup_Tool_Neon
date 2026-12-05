@@ -2,6 +2,8 @@
 ; Tera Term 4.78 以降の SSH SCP で cleanup_logs.sh のレポートを受信し、
 ; Windows PowerShell 5.1 で Excel へ変換する。
 ; パスの正規表現は Shift_JIS で解釈する。受信前に保存先の同名ファイルを削除する。
+; 受信の完了は、ファイルサイズが 3 秒変わらず、かつ末尾近くに INVENTORY_TSV_END の行が
+; あることで確かめる (回線が一時的に止まった途中のファイルを完了と誤認しない)。
 ;
 ; 起動例:
 ;   ttpmacro.exe Fetch-CleanupReport.ttl 10.0.0.5 ec2-user /var/tmp/cleanup_reports/delete_target_list.txt C:\Temp\delete_target_list.txt 22
@@ -124,9 +126,13 @@ endif
 
 scprecv remote localnorm
 
+; サイズが 3 秒変わらなくても、末尾に INVENTORY_TSV_END が無ければ途中とみなして待ち続ける。
+; 大きなレポートに備えて最大 600 秒待つ。
 retry = 0
 prevsize = -1
 stable = 0
+fullscanned = -1
+fullfound = 0
 :waitloop
 mpause 1000
 retry = retry + 1
@@ -138,13 +144,16 @@ if cursize <= 0 goto waitnext
 if cursize <> prevsize goto sizenext
 stable = stable + 1
 if stable < 3 goto waitnext
-goto received
+call checkcomplete
+if complete = 1 goto received
+stable = 0
+goto waitnext
 :sizenext
 prevsize = cursize
 stable = 0
 :waitnext
-if retry < 90 goto waitloop
-messagebox 'SCP受信の完了を確認できませんでした。保存先のファイルを確認してください。' 'SCP'
+if retry < 600 goto waitloop
+messagebox 'SCP受信の完了を確認できませんでした。レポートの末尾 (INVENTORY_TSV_END) が届いていません。保存先のファイルを確認してください。' 'SCP'
 end
 
 :received
@@ -177,3 +186,33 @@ messagebox 'Excelファイルを出力しました。入力テキストと同じフォルダに、拡張子 xl
 sendln 'exit'
 closett
 end
+
+; --- 受信したファイルに INVENTORY_TSV_END の行があれば complete = 1 ---
+; 前後の改行も含めて探すので、同じ文字を含むパスの行とは一致しない。
+; filestrseek は 1 MB に約 2 秒かかる。後ろに続くのは削除結果の節だけなので、まず末尾 1 MB を探し、
+; 無ければ同じサイズにつき 1 回だけ全体を探す。書き込み中で開けないときは未完了とみなす。
+:checkcomplete
+complete = 0
+fileopen fh localnorm 0
+if fh = -1 return
+marker = #10'INVENTORY_TSV_END'#10
+; fileseek は負の位置を受け付けないため、先頭からの位置で指定する
+if cursize > 1048576 then
+  seekpos = cursize - 1048576
+  fileseek fh seekpos 0
+endif
+filestrseek fh marker
+if result = 1 then
+  complete = 1
+elseif cursize > 1048576 then
+  if cursize <> fullscanned then
+    fullscanned = cursize
+    fullfound = 0
+    fileseek fh 0 0
+    filestrseek fh marker
+    if result = 1 fullfound = 1
+  endif
+  complete = fullfound
+endif
+fileclose fh
+return

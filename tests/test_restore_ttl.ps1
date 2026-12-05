@@ -312,6 +312,58 @@ finally {
     Remove-Item -LiteralPath $fixtureDir -Recurse -Force -ErrorAction SilentlyContinue
 }
 
+# --- マクロの受信完了判定 (:checkcomplete) を Tera Term で実行して確かめる ---
+# サイズが止まっただけでは完了とせず、INVENTORY_TSV_END の行があるときだけ完了とする。
+$ttpmacro = @(
+    "${env:ProgramFiles(x86)}\teraterm5\ttpmacro.exe",
+    "${env:ProgramFiles(x86)}\teraterm\ttpmacro.exe",
+    "$env:ProgramFiles\teraterm5\ttpmacro.exe",
+    "$env:ProgramFiles\teraterm\ttpmacro.exe"
+) | Where-Object { Test-Path -LiteralPath $_ } | Select-Object -First 1
+if ($null -eq $ttpmacro) {
+    Write-Host '[INFO] Tera Term (ttpmacro.exe) が無いため、受信完了判定の実行テストは行いません。'
+}
+else {
+    $cp932 = [System.Text.Encoding]::GetEncoding(932)
+    $macroText = $cp932.GetString([System.IO.File]::ReadAllBytes($ttlPath))
+    $subStart = $macroText.IndexOf(':checkcomplete')
+    Assert-True ($subStart -gt 0) 'マクロに受信完了判定 (:checkcomplete) がある'
+    $macroDir = Join-Path $env:TEMP ('ttl-check-' + [guid]::NewGuid().ToString('N'))
+    New-Item -ItemType Directory -Path $macroDir | Out-Null
+    try {
+        $harnessHead = "filecreate ofh param2`nfullscanned = -1`nfullfound = 0`nlocalnorm = param3`nfilestat localnorm cursize`ncall checkcomplete`nsprintf2 msg 'complete=%d' complete`nfilewriteln ofh msg`nfileclose ofh`nend`n`n"
+        $harnessPath = Join-Path $macroDir 'harness.ttl'
+        [System.IO.File]::WriteAllBytes($harnessPath, $cp932.GetBytes($harnessHead + $macroText.Substring($subStart)))
+        $utf8NoBom = New-Object System.Text.UTF8Encoding $false
+        $filler = ("E`tfront`tintra-web`tF`t/logs/front/logs/intra-web/app/file.log`t`t100`t100`t2026-11-20 00:00:00`t6`n" * 18000)
+        $cases = [ordered]@{
+            'complete'  = @{ Text = "INVENTORY_TSV_BEGIN`n" + $filler + "INVENTORY_TSV_END`n`n[削除実行結果]`nステータス: 削除を実行しました`n"; Expected = 'complete=1' }
+            'truncated' = @{ Text = "INVENTORY_TSV_BEGIN`n" + $filler; Expected = 'complete=0' }
+            'pathonly'  = @{ Text = "/logs/INVENTORY_TSV_END`n" + $filler; Expected = 'complete=0' }
+            'small'     = @{ Text = "INVENTORY_TSV_BEGIN`nINVENTORY_TSV_END`n"; Expected = 'complete=1' }
+        }
+        foreach ($name in $cases.Keys) {
+            $dataPath = Join-Path $macroDir ($name + '.txt')
+            $outPath = Join-Path $macroDir ($name + '.out')
+            [System.IO.File]::WriteAllText($dataPath, $cases[$name].Text, $utf8NoBom)
+            $proc = Start-Process -FilePath $ttpmacro -ArgumentList @('/V', ('"' + $harnessPath + '"'), ('"' + $outPath + '"'), ('"' + $dataPath + '"')) -PassThru
+            if (-not $proc.WaitForExit(90000)) {
+                Stop-Process -Id $proc.Id -Force -ErrorAction SilentlyContinue
+                Write-Fail "受信完了判定 ($name) が時間内に終わらない"
+                continue
+            }
+            $got = ''
+            if (Test-Path -LiteralPath $outPath) {
+                $got = ([string](Get-Content -LiteralPath $outPath -Raw)).Trim()
+            }
+            Assert-Equal $got $cases[$name].Expected "受信完了判定 ($name)"
+        }
+    }
+    finally {
+        Remove-Item -LiteralPath $macroDir -Recurse -Force -ErrorAction SilentlyContinue
+    }
+}
+
 Write-Host ''
 Write-Host ("テスト結果サマリ: PASS={0}, FAIL={1}" -f $script:PassCount, $script:FailCount)
 if ($script:FailCount -gt 0) {

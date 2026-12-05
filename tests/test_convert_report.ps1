@@ -289,6 +289,176 @@ Assert-Equal $oldReport.DeleteDirs.Count 0 '(なし) は空一覧'
 Assert-Equal $oldReport.InventoryEntries.Count 0 'サイズ節が無いレポート'
 Assert-True ($oldReport.Deletion.Status -match 'キャンセル') 'キャンセルステータス'
 Assert-True (@($oldReport.Warnings | Where-Object { $_ -match 'キャンセル' }).Count -eq 1) 'キャンセルは警告'
+Assert-True (@($oldReport.Warnings | Where-Object { $_ -match '構造一覧 \(INVENTORY_TSV\) がありません' }).Count -eq 1) '構造一覧の無いレポートはその旨を警告'
+
+# --- 解析の修正の回帰テスト ---
+Assert-Equal (Get-HeaderInt $report.Headers '削除対象ディレクトリ総数') 1 'コロンの前に空白が無い見出し (削除対象ディレクトリ総数) も読む'
+Assert-True (@($report.Analytics.Consistency | Where-Object { $_.Name -eq '削除対象ディレクトリ' }).Count -eq 1) 'ディレクトリ総数と一覧の件数も照合する'
+Assert-Equal (Format-ByteSize 1520436) '1.5 MB' '表示サイズは単位ごとに切り捨てず 1 回で丸める (1.45000076 MB)'
+Assert-Equal (Format-ByteSize 1073741823) '1.0 GB' '1023.99 MB は 1.0 GB に繰り上げる'
+Assert-True $script:ReportFastCompiled '高速処理 (C#) を使える'
+foreach ($n in @(0, 1, 1023, 1024, 1536, 1048524, 1048525, 1520436, 1572863, 1073741823, 1099511627775, 1125899906842623)) {
+    $expectedText = Format-ByteSize $n
+    Assert-Equal ([CleanupReportFastPs]::FormatByteSize([long]$n)) $expectedText "PowerShell 版の表示サイズが一致 ($n)"
+    Assert-Equal ($script:ReportFast::FormatByteSize([long]$n)) $expectedText "C# 版の表示サイズが一致 ($n)"
+}
+Assert-Equal (ConvertTo-ExcelText "'quoted") "''quoted" '先頭の引用符は Excel に消されないよう二重にする'
+
+$caseFixture = @'
+実行日時                : 2026-11-28 10:00:00 JST
+対象ベースディレクトリ  : /logs
+削除基準                : 2026-11-28 00:00:00 より前に更新されたファイル
+削除対象ファイル総数    : 2 件
+削除対象ディレクトリ総数: 0 件
+
+[削除対象ファイル一覧 (フルパス) : 2 件]
+/logs/front/logs/intra-web/Error.log
+/logs/front/logs/intra-web/error.log
+
+[削除対象ディレクトリ一覧 (フルパス) : 0 件]
+(なし)
+
+INVENTORY_TSV_BEGIN
+H	base_dir	/logs
+H	entry_count	4
+S	front	intra-web	/logs/front/logs/intra-web	1	6	2	1	0	0
+E	-	-	D	/logs		10	6	2026-11-20 00:00:00	0
+E	front	intra-web	D	/logs/front/logs/intra-web		10	6	2026-11-20 00:00:00	3
+E	front	intra-web	F	/logs/front/logs/intra-web/Error.log		4	4	2026-11-20 00:00:00	4
+E	front	intra-web	F	/logs/front/logs/intra-web/error.log		2	2	2026-11-20 00:00:00	4
+INVENTORY_TSV_END
+'@
+$caseReport = ConvertFrom-CleanupReportText -Text $caseFixture
+Assert-Equal ([int64]$caseReport.Analytics.ReclaimFileBytes) ([int64]6) '大文字小文字だけが違うパスを別のファイルとして数える'
+Assert-Equal @($caseReport.Analytics.QualityNotes).Count 0 '大文字小文字だけが違うパスを重複と誤認しない'
+Assert-Equal @($caseReport.ParseNotes).Count 0 '件数の記載と一致する構造一覧には注意を出さない'
+
+$truncatedText = $caseFixture.Substring(0, $caseFixture.IndexOf('INVENTORY_TSV_END'))
+$truncReport = ConvertFrom-CleanupReportText -Text $truncatedText -SkipAnalytics
+Assert-True ((@($truncReport.Warnings) -join "`n") -match '途中で切れている') 'INVENTORY_TSV_END が無いレポートは途中で切れている可能性を警告'
+$mismatchReport = ConvertFrom-CleanupReportText -Text ($caseFixture.Replace("H`tentry_count`t4", "H`tentry_count`t9")) -SkipAnalytics
+Assert-True ((@($mismatchReport.Warnings) -join "`n") -match '構造行の件数がレポートの記載') '構造行の件数が記載と違えば警告'
+
+$symFixture = @'
+実行日時                : 2026-11-28 10:00:00 JST
+対象ベースディレクトリ  : /link
+ベースの実パス          : /real
+削除基準                : 2026-11-28 00:00:00 より前に更新されたファイル
+削除対象ファイル総数    : 0 件
+削除対象ディレクトリ総数: 0 件
+
+[検出された current シンボリックリンク (除外対象)]
+  /link/front/logs/intra-web/mid/current -> /real/front/logs/intra-web/mid/active
+
+[削除対象ファイル一覧 (フルパス) : 0 件]
+(なし)
+
+[削除対象ディレクトリ一覧 (フルパス) : 0 件]
+(なし)
+
+INVENTORY_TSV_BEGIN
+H	base_dir	/link
+H	base_dir_real	/real
+S	front	intra-web	/link/front/logs/intra-web	1	14	1	3	1	0
+E	-	-	D	/link		10	14	2026-11-20 00:00:00	0
+E	front	intra-web	D	/link/front/logs/intra-web		10	14	2026-11-20 00:00:00	3
+E	front	intra-web	D	/link/front/logs/intra-web/mid		10	14	2026-11-20 00:00:00	4
+E	front	intra-web	D	/link/front/logs/intra-web/mid/active		10	8	2026-11-20 00:00:00	5
+E	front	intra-web	F	/link/front/logs/intra-web/mid/active/old.log		8	8	2026-11-20 00:00:00	6
+E	front	intra-web	L	/link/front/logs/intra-web/mid/current	active	6	6	2026-11-20 00:00:00	5
+INVENTORY_TSV_END
+'@
+$symReport = ConvertFrom-CleanupReportText -Text $symFixture
+Assert-Equal $symReport.Headers['ベースの実パス'] '/real' 'ベースの実パスを読む'
+Assert-Equal ([int64]$symReport.Analytics.ProtectedBytes) ([int64]8) 'ベースがシンボリックリンクでも current のリンク先 (実パス) を構造一覧と照合する'
+Assert-Equal ([int]$symReport.Analytics.Retention.ProtectedOldCount) 2 'リンク先の古いファイルと current 自身を保護として数える'
+Assert-Equal ([int]$symReport.Analytics.Retention.UnexplainedCount) 0 '保護された古いファイルを理由不明にしない'
+
+$interruptedFixture = @'
+実行日時                : 2026-11-28 10:00:00 JST
+実行モード              : 確認後に削除
+対象ベースディレクトリ  : /logs
+削除基準                : 2026-11-28 00:00:00 より前に更新されたファイル
+削除対象ファイル総数    : 2 件
+削除対象ディレクトリ総数: 0 件
+
+[削除対象ファイル一覧 (フルパス) : 2 件]
+/logs/front/logs/intra-web/a.log
+/logs/front/logs/intra-web/b.log
+
+[削除対象ディレクトリ一覧 (フルパス) : 0 件]
+(なし)
+
+================================================================================
+[削除実行結果]
+ステータス: 中断 (削除の途中でシグナル SIGINT を受信しました。一部のファイルまたはディレクトリは削除済みです)
+中断日時                : 2026-11-28 10:03:00 JST
+削除済みファイル数      : 1 件 (スキップ: 1 件, 失敗: 0 件)
+削除済みディレクトリ数  : 0 件 (スキップ: 0 件, 失敗: 0 件)
+
+[削除失敗・スキップ詳細]
+F	スキップ	/logs/front/logs/intra-web/b.log	スキャン後に更新されたため削除しませんでした (本日更新)
+'@
+$intReport = ConvertFrom-CleanupReportText -Text $interruptedFixture
+Assert-Equal $intReport.Deletion.InterruptedAt '2026-11-28 10:03:00 JST' '中断日時を読む'
+Assert-True (@($intReport.Warnings | Where-Object { $_ -match '削除ステータス: 中断' }).Count -eq 1) '中断は注意・警告に出す'
+Assert-True (($intReport.Analytics.Findings -join "`n") -match '削除の途中で中断') '中断を所見に書く'
+Assert-Equal $intReport.DeleteIssues[0].Reason 'スキャン後に更新されたため削除しませんでした (本日更新)' 'スキップの理由 (4 列目) を読む'
+Assert-True (Test-CautionText '中断') '中断は注意の文言として扱う'
+$doneReport = ConvertFrom-CleanupReportText -Text ($interruptedFixture.Replace('ステータス: 中断 (削除の途中でシグナル SIGINT を受信しました。一部のファイルまたはディレクトリは削除済みです)', 'ステータス: 削除を実行しました (一部は未削除: 失敗 0 件, スキップ 1 件。詳細は [削除失敗・スキップ詳細])'))
+Assert-True (@($doneReport.Warnings | Where-Object { $_ -match '削除ステータス' }).Count -eq 0) '失敗・スキップの件数は別に出すため、実行済みのステータスは重ねて警告しない'
+Assert-True (@($doneReport.Warnings | Where-Object { $_ -match 'ファイル削除のスキップ: 1 件' }).Count -eq 1) 'スキップの件数は警告に出す'
+
+# --- Add-Type が使えない環境向けの PowerShell 版と、C# 版の結果が一致すること ---
+$compiledReport = ConvertFrom-CleanupReportText -Text $fixture
+Initialize-ReportFast -ForcePowerShell
+try {
+    $psReport = ConvertFrom-CleanupReportText -Text $fixture
+    Assert-Equal $script:ReportFast.Name 'CleanupReportFastPs' 'PowerShell 版へ切り替えられる'
+}
+finally {
+    Initialize-ReportFast
+}
+Assert-Equal $script:ReportFast.Name 'CleanupReportFastV1' 'C# 版へ戻せる'
+Assert-Equal $psReport.InventoryEntries.Count $compiledReport.InventoryEntries.Count 'PowerShell 版でも同じ件数の構造行を読む'
+$sameEntries = $true
+for ($i = 0; $i -lt $compiledReport.InventoryEntries.Count; $i++) {
+    foreach ($p in @('Tier', 'Service', 'Kind', 'Path', 'LinkTarget', 'OwnBytes', 'AggBytes', 'Mtime', 'Depth')) {
+        if ([string]$compiledReport.InventoryEntries[$i].$p -cne [string]$psReport.InventoryEntries[$i].$p) { $sameEntries = $false }
+    }
+}
+Assert-True $sameEntries 'PowerShell 版と C# 版の構造行が一致'
+$treeLabels = [string[]]@('ディレクトリ', 'ファイル', 'シンボリックリンク', 'その他', '対象外')
+$chunkA = New-Object 'object[,]' 10, 10
+$chunkB = New-Object 'object[,]' 10, 10
+$nextA = 0
+$nextB = 0
+$rowsA = [int]$script:ReportFast::FillTreeChunk($compiledReport.InventoryEntries, 0, -1, $false, $chunkA, $treeLabels, [ref]$nextA)
+$rowsB = [int][CleanupReportFastPs]::FillTreeChunk($psReport.InventoryEntries, 0, -1, $false, $chunkB, $treeLabels, [ref]$nextB)
+$sameTree = ($rowsA -eq $rowsB -and $nextA -eq $nextB)
+for ($r = 0; $r -lt $rowsA; $r++) { for ($c = 0; $c -lt 10; $c++) { if ([string]$chunkA[$r, $c] -cne [string]$chunkB[$r, $c]) { $sameTree = $false } } }
+Assert-True $sameTree 'ディレクトリ構造の行の作成結果が PowerShell 版と C# 版で一致'
+Assert-Equal $rowsA 5 'ディレクトリ構造の行を全件作る'
+Assert-True ($chunkA[2, 8] -is [double]) '更新日時は Excel の日時 (数値) にする'
+$targetLabels = [string[]]@('対象外', 'サイズ情報なし')
+$tA = New-Object 'long[]' 3
+$tB = New-Object 'long[]' 3
+$mA = New-Object 'System.Collections.Generic.List[int]'
+$mB = New-Object 'System.Collections.Generic.List[int]'
+$cA = New-Object 'object[,]' 4, 7
+$cB = New-Object 'object[,]' 4, 7
+$nA = 0
+$nB = 0
+$fileTargets = New-Object 'System.Collections.Generic.List[string]'
+foreach ($p in @('/mnt/logs/front/logs/intra-web/mid/old.log', '/mnt/logs/front/logs/sf-api/missing.log')) { $fileTargets.Add($p) }
+$trA = [int]$script:ReportFast::FillTargetChunk($fileTargets, 0, (Get-InventoryIndex $compiledReport), $false, $true, $cA, $targetLabels, $tA, $mA, [ref]$nA)
+$trB = [int][CleanupReportFastPs]::FillTargetChunk($fileTargets, 0, (Get-InventoryIndex $psReport), $false, $true, $cB, $targetLabels, $tB, $mB, [ref]$nB)
+$sameTarget = ($trA -eq $trB -and $nA -eq $nB -and ($tA -join ',') -eq ($tB -join ',') -and ($mA -join ',') -eq ($mB -join ','))
+for ($r = 0; $r -lt $trA; $r++) { for ($c = 0; $c -lt 7; $c++) { if ([string]$cA[$r, $c] -cne [string]$cB[$r, $c]) { $sameTarget = $false } } }
+Assert-True $sameTarget '削除対象の行の作成結果が PowerShell 版と C# 版で一致'
+Assert-Equal ($tA -join ',') '6,1,1' '削除対象の合計 (サイズ、分かる件数、不明件数)'
+Assert-Equal ($mA -join ',') '1' 'サイズ不明の行を記録'
+Assert-Equal ([string]$cA[1, 2]) 'sf-api' '構造一覧に無いパスもサービス名をパスから求める'
 
 function ConvertTo-WslPath {
     param([string]$Path)
@@ -494,6 +664,39 @@ try {
     }
     Assert-True $foundFailure '削除失敗の行がある'
     Assert-Equal ([int]$resultSheet.Tab.Color) $warnColor '警告があるときの削除結果タブ'
+    Assert-Equal $resultSheet.Cells.Item(1, 3).Value2 '理由・補足' '削除結果に理由の列がある'
+
+    # --- 表示の修正の回帰テスト ---
+    Assert-Equal $overview.Range('A10').Value2 '削除対象ディレクトリ総数' '概要の 10 行目は削除対象ディレクトリ総数'
+    Assert-Equal $overview.Range('B10').Value2 '1 件' '概要に削除対象ディレクトリ総数を表示する (以前は（なし）だった)'
+    Assert-Equal $overview.Range('B11').Text '2' 'スキャン警告件数を文字列としてそろえて表示'
+    $foundDate = $false
+    for ($row = 2; $row -le 30; $row++) {
+        if ([string]$tree.Cells.Item($row, 6).Value2 -eq '/mnt/logs/front/logs/intra-web/mid/old.log') {
+            $dateCell = $tree.Cells.Item($row, 9)
+            Assert-True ($dateCell.Value2 -is [double]) '構造シートの更新日時は Excel の日時'
+            Assert-Equal $dateCell.Text '2026-11-27 01:00:00' '更新日時を秒まで表示する'
+            $foundDate = $true
+            break
+        }
+    }
+    Assert-True $foundDate '構造シートに更新日時の行がある'
+    $foundPct = $false
+    for ($row = 2; $row -le 12; $row++) {
+        if ([string]$services.Cells.Item($row, 2).Value2 -eq 'intra-web') {
+            Assert-Equal $services.Cells.Item($row, 17).Value2 '20.0%' '割合は文字列のまま (Excel が 0.2 に変えない)'
+            $foundPct = $true
+            break
+        }
+    }
+    Assert-True $foundPct 'ECSサービスに割合の行がある'
+    $linkSheet = $workbook.Worksheets.Item('currentリンク')
+    Assert-Equal $linkSheet.Cells.Item(3, 3).Value2 '循環シンボリックリンク (リンク自体だけを保護)' '循環リンクの判定を言葉で示す'
+    Assert-Equal ([string]$linkSheet.Cells.Item(3, 2).Value2) '' '循環リンクのリンク先は空欄'
+    $dirSheet = $workbook.Worksheets.Item('削除対象ディレクトリ')
+    Assert-Equal $dirSheet.Cells.Item(3, 1).Value2 '合計' '削除対象ディレクトリの合計行'
+    Assert-Equal ([string]$dirSheet.Cells.Item(3, 4).Value2) '' 'ディレクトリの集計サイズは入れ子で重なるため合計しない'
+    Assert-True ([string]$dirSheet.Cells.Item(3, 7).Value2 -match '合計していません') '合計しない理由を書く'
 }
 catch {
     Write-Fail ("Excel検証で例外: " + $_.Exception.Message)
@@ -601,10 +804,20 @@ try {
     $estFull = Get-EstimatedExportDuration -Preview $hugePreview -Options (New-ExportOptions)
     $estDepth4 = Get-EstimatedExportDuration -Preview $hugePreview -Options (New-ExportOptions -TreeMaxDepth 4 -SkipPageSetup $true)
     $estSkipTree = Get-EstimatedExportDuration -Preview $hugePreview -Options (New-ExportOptions -SkipTreeSheet $true -SkipAnalytics $true -SkipPageSetup $true)
-    Assert-Equal $estFull.Severity 'Heavy' '大規模レポートの全出力は Heavy 判定'
-    Assert-True ($estFull.Recommendation -match 'ディレクトリ構造') '長時間警告でディレクトリ構造のスキップや制限を案内'
+    # 15 万行の構造は数十秒で出力できるが、できたブックは重い。Warning として案内する
+    Assert-Equal $estFull.Severity 'Warning' '15 万行の構造を含む全出力は Warning 判定'
+    Assert-True ($estFull.Recommendation -match 'ディレクトリ構造') '構造の行が多いときはディレクトリ構造のスキップや制限を案内'
+    Assert-True ($estFull.Recommendation -match 'Excel で開くときも重く') '構造の行が多いときはブックが重くなることも案内'
+    Assert-True ($estFull.TotalSeconds -lt 120) '15 万行でも予定時間は 2 分未満 (一括書き込み・印刷設定の一括反映)'
     Assert-True ($estDepth4.TotalSeconds -lt $estFull.TotalSeconds) '最大深さ制限＋印刷設定スキップで予定時間が短縮'
     Assert-True ($estSkipTree.TotalSeconds -lt $estDepth4.TotalSeconds) 'ディレクトリ構造＋分析スキップでさらに短縮'
+    $giantPreview = $hugePreview.PSObject.Copy()
+    $giantPreview.InventoryEntryCount = 600000
+    $giantPreview.TotalLines = 650000
+    $giantPreview.DepthCountsAll = @{ 0 = 1; 3 = 8; 7 = 599991 }
+    $estGiant = Get-EstimatedExportDuration -Preview $giantPreview -Options (New-ExportOptions)
+    Assert-Equal $estGiant.Severity 'Heavy' '60 万行の構造は Heavy 判定'
+    Assert-True ($estGiant.Recommendation -match 'ディレクトリ構造') 'Heavy でもディレクトリ構造のスキップや制限を案内'
 
     $estZeroSheets = Get-EstimatedExportDuration -Preview $hugePreview -Options (New-ExportOptions -IncludeSheets @{
             Overview = $false; Analysis = $false; Services = $false; Tree = $false; Disk = $false; DeleteFiles = $false; DeleteDirs = $false; CurrentLinks = $false; Result = $false
