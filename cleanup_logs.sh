@@ -96,6 +96,9 @@ DELETION_STARTED=0
 declare -A PROTECTED_EXACT=()
 declare -a PROTECTED_TREES=()
 declare -A PROTECTED_TREE_SET=()
+# is_protected_real_path のディレクトリ単位の判定結果 (0: 保護ツリー配下, 1: 対象外)。
+# 同じディレクトリのファイルが多いとき、祖先をたどる処理を 1 回にする
+declare -A PROTECTED_DIR_CACHE=()
 PROTECT_ALL=0
 declare -a CURRENT_LINK_RECORDS=()
 # スキャン後に作られる、または使い続けるファイル (レポート、スクリプト本体、ロック)。
@@ -406,6 +409,7 @@ create_work_dir() {
 # ------------------------------------------------------------------------------
 build_protection_index() {
   PROTECTED_TREE_SET=()
+  PROTECTED_DIR_CACHE=()
   PROTECT_ALL=0
   local tree
   for tree in "${PROTECTED_TREES[@]}"; do
@@ -420,6 +424,8 @@ build_protection_index() {
 # ------------------------------------------------------------------------------
 # 物理パスが保護対象か判定 (0: 保護対象, 1: 保護対象外)
 # 保護ツリーは件数が多くても速いよう、パス自身と祖先を順に検索表で引く。
+# 祖先側の結果は親ディレクトリごとに PROTECTED_DIR_CACHE へ覚え、同じディレクトリの
+# 2 件目以降は 1 回の検索で済ませる (保護ツリーは build_protection_index 以降変わらない)。
 # ------------------------------------------------------------------------------
 is_protected_real_path() {
   local p="$1"
@@ -433,13 +439,28 @@ is_protected_real_path() {
   if (( ${#PROTECTED_TREE_SET[@]} == 0 )); then
     return 1
   fi
+  if [[ -n "${PROTECTED_TREE_SET["$p"]+x}" ]]; then
+    return 0
+  fi
+  local dir="${p%/*}"
+  if [[ "$dir" == "$p" ]]; then
+    return 1
+  fi
+  local cached="${PROTECTED_DIR_CACHE["$dir"]-}"
+  if [[ -n "$cached" ]]; then
+    return "$cached"
+  fi
+  local result=1
+  p="$dir"
   while [[ -n "$p" ]]; do
     if [[ -n "${PROTECTED_TREE_SET["$p"]+x}" ]]; then
-      return 0
+      result=0
+      break
     fi
     p="${p%/*}"
   done
-  return 1
+  PROTECTED_DIR_CACHE["$dir"]=$result
+  return "$result"
 }
 
 # ------------------------------------------------------------------------------
@@ -967,6 +988,119 @@ tsv_escape() {
 # 表示する単位で小数第 1 位へ四捨五入する。1024.0 になったら次の単位へ繰り上げる。
 # 途中の単位で切り捨てず、元のバイト数から 1 回で丸める (二重丸めをしない)。
 # ------------------------------------------------------------------------------
+# collect_size_inventory の集計を行う awk プログラム (改行区切りのレコード用)。
+# 1 件は 2 行: 「種別 TAB サイズ TAB 深さ TAB 更新日時 TAB パス」と「リンク先」。
+# 出力は bash 版のループと同じ E 行。集計値は stats ファイルへ
+#   S TAB スロット番号 TAB バイト TAB ファイル数 TAB ディレクトリ数 TAB リンク数 TAB その他
+#   W TAB スキップしたパス / C TAB 出力行数
+# を書く。gawk と mawk の両方で動くよう POSIX の機能だけを使い、数値は %.0f で出す
+# (mawk の %d は 32bit を超えると桁あふれするため)。
+# ------------------------------------------------------------------------------
+readonly INVENTORY_AWK_PROGRAM='
+function esc(v,    out, c, i, n) {
+  if (v !~ /[\\\t\r]/) return v
+  out = ""
+  n = length(v)
+  for (i = 1; i <= n; i++) {
+    c = substr(v, i, 1)
+    if (c == "\\") out = out "\\\\"
+    else if (c == "\t") out = out "\\t"
+    else if (c == "\r") out = out "\\r"
+    else out = out c
+  }
+  return out
+}
+BEGIN {
+  stats = ENVIRON["INV_STATS"]
+  nslot = split(slot_keys, keys, " ")
+  for (i = 1; i <= nslot; i++) {
+    slot_of[keys[i]] = i - 1
+    sb[i - 1] = 0; sf[i - 1] = 0; sd[i - 1] = 0; sl[i - 1] = 0; so[i - 1] = 0
+  }
+  use_depth = (max_depth != "")
+  maxd = max_depth + 0
+  emitted = 0
+  count = 0
+}
+{
+  rec = $0
+  if ((getline ltarget) <= 0) ltarget = ""
+  count++
+  if (count % 200000 == 0) {
+    printf "[進捗] ファイルとシンボリックリンクのサイズを集計中: %d / %d 件\n", count, total > "/dev/stderr"
+  }
+  ftype = substr(rec, 1, 1)
+  rest = substr(rec, 3)
+  p = index(rest, "\t"); fsize = (p ? substr(rest, 1, p - 1) : rest); rest = (p ? substr(rest, p + 1) : rest)
+  p = index(rest, "\t"); fdepth = (p ? substr(rest, 1, p - 1) : rest); rest = (p ? substr(rest, p + 1) : rest)
+  p = index(rest, "\t"); fmtime = (p ? substr(rest, 1, p - 1) : rest); fpath = (p ? substr(rest, p + 1) : rest)
+  p = index(fmtime, "."); if (p) fmtime = substr(fmtime, 1, p - 1)
+
+  if (fpath == "" || fsize == "" || fsize ~ /[^0-9]/ || fdepth == "" || fdepth ~ /[^0-9]/) {
+    printf "W\t%s\n", fpath > stats
+    next
+  }
+  depth = fdepth + 0
+  if (ftype == "d") { kind = "D"; aggregate = sprintf("%.0f", agg[fpath] + 0); contrib = agg[fpath] + 0; delete agg[fpath] }
+  else if (ftype == "f") { kind = "F"; aggregate = fsize; contrib = fsize + 0 }
+  else if (ftype == "l") { kind = "L"; aggregate = fsize; contrib = fsize + 0 }
+  else { kind = "O"; aggregate = fsize; contrib = 0 }
+
+  if (depth > 0) {
+    parent = fpath
+    if (match(fpath, /\/[^\/]*$/)) parent = substr(fpath, 1, RSTART - 1)
+    if (parent == "") parent = "/"
+    agg[parent] += contrib
+  }
+
+  etier = "-"; eservice = "-"; slot = ""
+  if (depth >= 3) {
+    rel = substr(fpath, base_len + 2)
+    p = index(rel, "/")
+    if (p) { top = substr(rel, 1, p - 1); rest_rel = substr(rel, p + 1) } else { top = rel; rest_rel = rel }
+    if (substr(rest_rel, 1, 5) == "logs/") {
+      svc = substr(rest_rel, 6)
+      p = index(svc, "/"); if (p) svc = substr(svc, 1, p - 1)
+      key = top "/" svc
+      if (key in slot_of) {
+        slot = slot_of[key]
+        etier = top; eservice = svc
+        if (depth == 3) sb[slot] = contrib
+      }
+    }
+  }
+
+  if (use_depth && depth > maxd) next
+
+  printf "E\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\n", etier, eservice, kind, esc(fpath), (ltarget == "" ? "" : esc(ltarget)), fsize, aggregate, fmtime, fdepth
+  emitted++
+  if (slot != "") {
+    if (kind == "F") sf[slot]++
+    else if (kind == "D") sd[slot]++
+    else if (kind == "L") sl[slot]++
+    else so[slot]++
+  }
+}
+END {
+  for (i = 0; i < nslot; i++) {
+    printf "S\t%d\t%.0f\t%d\t%d\t%d\t%d\n", i, sb[i], sf[i], sd[i], sl[i], so[i] > stats
+  }
+  printf "C\t%d\n", emitted > stats
+}
+'
+
+# collect_size_inventory のスロット順 (TIERS x ECS_SERVICES) を空白区切りで返す
+slot_key_list() {
+  local tier service out=""
+  for tier in "${TIERS[@]}"; do
+    for service in "${ECS_SERVICES[@]}"; do
+      out+="${out:+ }${tier}/${service}"
+    done
+  done
+  printf '%s' "$out"
+}
+
+# ------------------------------------------------------------------------------
 human_bytes() {
   local n="${1:-0}"
   if [[ ! "$n" =~ ^[0-9]+$ ]]; then
@@ -1059,105 +1193,138 @@ collect_size_inventory() {
   progress "$(printf 'ディレクトリ構造の取得が完了しました: %d 件。ファイルとシンボリックリンクのサイズを集計します。' "$total_entries")"
   prepare_records "$raw"
 
-  local -A agg=()
-  local rec ltarget ftype rest fsize fdepth fmtime fpath parent
-  local kind aggregate contrib etier eservice epath elink rel top rest_rel svc_name slot
-  local count=0 emitted=0 start_seconds=$SECONDS last_progress=$SECONDS
+  local count=0 emitted=0
   local max_depth="$INVENTORY_MAX_DEPTH"
+  local slot
 
-  while IFS= read -r -d "$RECORDS_DELIM" rec && IFS= read -r -d "$RECORDS_DELIM" ltarget; do
-    count=$(( count + 1 ))
-    if (( (count & 4095) == 0 && SECONDS - last_progress >= PROGRESS_INTERVAL )); then
-      progress "$(printf 'ファイルとシンボリックリンクのサイズを集計中: %d / %d 件 (経過 %d 秒)' "$count" "$total_entries" "$(( SECONDS - start_seconds ))")"
-      last_progress=$SECONDS
+  if [[ "$RECORDS_DELIM" == $'\n' ]] && command -v awk > /dev/null 2>&1; then
+    # 名前に改行が無い通常の場合は awk で集計する (bash の 1 件ずつの処理より約 10 倍速い)。
+    # 結果は bash 版と同じ行になる。集計値と警告は別ファイルで受け取る。
+    local stats="${WORK_DIR}/inventory.stats"
+    local stat_line stat_kind stat_rest stat_a stat_b stat_c stat_d stat_e stat_f
+    # パスは -v だと \ が解釈されるため環境変数で渡す
+    if ! INV_STATS="$stats" LC_ALL=C awk -v base_len="$base_len" -v max_depth="$max_depth" \
+      -v slot_keys="$(slot_key_list)" -v total="$total_entries" \
+      "$INVENTORY_AWK_PROGRAM" "$RECORDS_FILE" > "$rows"; then
+      err "ディレクトリ構造の集計 (awk) に失敗しました"
+      exit 1
     fi
+    while IFS= read -r stat_line; do
+      stat_kind="${stat_line%%$'\t'*}"
+      stat_rest="${stat_line#*$'\t'}"
+      case "$stat_kind" in
+        S)
+          IFS=$'\t' read -r stat_a stat_b stat_c stat_d stat_e stat_f <<< "$stat_rest"
+          slot_bytes[stat_a]=$stat_b
+          slot_files[stat_a]=$stat_c
+          slot_dirs[stat_a]=$stat_d
+          slot_links[stat_a]=$stat_e
+          slot_others[stat_a]=$stat_f
+          ;;
+        C) emitted=$stat_rest ;;
+        W) warn "サイズ値が不正なためインベントリからスキップしました: ${stat_rest:-"(空)"}" ;;
+      esac
+    done < "$stats"
+  else
+    local -A agg=()
+    local rec ltarget ftype rest fsize fdepth fmtime fpath parent
+    local kind aggregate contrib etier eservice epath elink rel top rest_rel svc_name
+    local start_seconds=$SECONDS last_progress=$SECONDS
 
-    # %y は 1 文字。続く数値と日時に TAB は含まれず、パスは最後なので TAB を含んでもよい
-    ftype="${rec:0:1}"
-    rest="${rec:2}"
-    fsize="${rest%%$'\t'*}"
-    rest="${rest#*$'\t'}"
-    fdepth="${rest%%$'\t'*}"
-    rest="${rest#*$'\t'}"
-    fmtime="${rest%%$'\t'*}"
-    fpath="${rest#*$'\t'}"
-    fmtime="${fmtime%%.*}"
-
-    if [[ -z "$fpath" || -z "$fsize" || "$fsize" == *[!0-9]* || -z "$fdepth" || "$fdepth" == *[!0-9]* ]]; then
-      warn "サイズ値が不正なためインベントリからスキップしました: ${fpath:-"(空)"}"
-      continue
-    fi
-
-    # contrib は親ディレクトリのサイズへ足す値。ファイルとリンクは自身のサイズ、
-    # ディレクトリは配下の合計。FIFO などその他は足さない。
-    case "$ftype" in
-      d) kind='D'; aggregate="${agg["$fpath"]:-0}"; contrib="$aggregate" ;;
-      f) kind='F'; aggregate="$fsize"; contrib="$fsize" ;;
-      l) kind='L'; aggregate="$fsize"; contrib="$fsize" ;;
-      *) kind='O'; aggregate="$fsize"; contrib=0 ;;
-    esac
-    if (( fdepth > 0 )); then
-      parent="${fpath%/*}"
-      if [[ -z "$parent" ]]; then
-        parent="/"
+    while IFS= read -r -d "$RECORDS_DELIM" rec && IFS= read -r -d "$RECORDS_DELIM" ltarget; do
+      count=$(( count + 1 ))
+      if (( (count & 4095) == 0 && SECONDS - last_progress >= PROGRESS_INTERVAL )); then
+        progress "$(printf 'ファイルとシンボリックリンクのサイズを集計中: %d / %d 件 (経過 %d 秒)' "$count" "$total_entries" "$(( SECONDS - start_seconds ))")"
+        last_progress=$SECONDS
       fi
-      agg["$parent"]=$(( ${agg["$parent"]:-0} + contrib ))
-    fi
 
-    # 所属する ECS サービス (<base>/<tier>/logs/<service>/...) を判定する
-    etier='-'
-    eservice='-'
-    slot=''
-    if (( fdepth >= 3 )); then
-      rel="${fpath:base_len+1}"
-      top="${rel%%/*}"
-      rest_rel="${rel#*/}"
-      if [[ "$rest_rel" == logs/* ]]; then
-        svc_name="${rest_rel#logs/}"
-        svc_name="${svc_name%%/*}"
-        slot="${slot_of["${top}/${svc_name}"]-}"
-        if [[ -n "$slot" ]]; then
-          etier="$top"
-          eservice="$svc_name"
-          if (( fdepth == 3 )); then
-            slot_bytes[slot]=$contrib
+      # %y は 1 文字。続く数値と日時に TAB は含まれず、パスは最後なので TAB を含んでもよい
+      ftype="${rec:0:1}"
+      rest="${rec:2}"
+      fsize="${rest%%$'\t'*}"
+      rest="${rest#*$'\t'}"
+      fdepth="${rest%%$'\t'*}"
+      rest="${rest#*$'\t'}"
+      fmtime="${rest%%$'\t'*}"
+      fpath="${rest#*$'\t'}"
+      fmtime="${fmtime%%.*}"
+
+      if [[ -z "$fpath" || -z "$fsize" || "$fsize" == *[!0-9]* || -z "$fdepth" || "$fdepth" == *[!0-9]* ]]; then
+        warn "サイズ値が不正なためインベントリからスキップしました: ${fpath:-"(空)"}"
+        continue
+      fi
+
+      # contrib は親ディレクトリのサイズへ足す値。ファイルとリンクは自身のサイズ、
+      # ディレクトリは配下の合計。FIFO などその他は足さない。
+      case "$ftype" in
+        d) kind='D'; aggregate="${agg["$fpath"]:-0}"; contrib="$aggregate" ;;
+        f) kind='F'; aggregate="$fsize"; contrib="$fsize" ;;
+        l) kind='L'; aggregate="$fsize"; contrib="$fsize" ;;
+        *) kind='O'; aggregate="$fsize"; contrib=0 ;;
+      esac
+      if (( fdepth > 0 )); then
+        parent="${fpath%/*}"
+        if [[ -z "$parent" ]]; then
+          parent="/"
+        fi
+        agg["$parent"]=$(( ${agg["$parent"]:-0} + contrib ))
+      fi
+
+      # 所属する ECS サービス (<base>/<tier>/logs/<service>/...) を判定する
+      etier='-'
+      eservice='-'
+      slot=''
+      if (( fdepth >= 3 )); then
+        rel="${fpath:base_len+1}"
+        top="${rel%%/*}"
+        rest_rel="${rel#*/}"
+        if [[ "$rest_rel" == logs/* ]]; then
+          svc_name="${rest_rel#logs/}"
+          svc_name="${svc_name%%/*}"
+          slot="${slot_of["${top}/${svc_name}"]-}"
+          if [[ -n "$slot" ]]; then
+            etier="$top"
+            eservice="$svc_name"
+            if (( fdepth == 3 )); then
+              slot_bytes[slot]=$contrib
+            fi
           fi
         fi
       fi
-    fi
 
-    # 深さ制限は構造一覧の行とサービス別の件数にだけ効く
-    if [[ -n "$max_depth" ]] && (( fdepth > max_depth )); then
-      continue
-    fi
+      # 深さ制限は構造一覧の行とサービス別の件数にだけ効く
+      if [[ -n "$max_depth" ]] && (( fdepth > max_depth )); then
+        continue
+      fi
 
-    epath="$fpath"
-    if [[ "$epath" == *["$TSV_SPECIAL_CHARS"]* ]]; then
-      epath="${epath//\\/\\\\}"
-      epath="${epath//$'\t'/\\t}"
-      epath="${epath//$'\n'/\\n}"
-      epath="${epath//$'\r'/\\r}"
-    fi
-    elink="$ltarget"
-    if [[ -n "$elink" && "$elink" == *["$TSV_SPECIAL_CHARS"]* ]]; then
-      elink="${elink//\\/\\\\}"
-      elink="${elink//$'\t'/\\t}"
-      elink="${elink//$'\n'/\\n}"
-      elink="${elink//$'\r'/\\r}"
-    fi
-    printf 'E\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\n' \
-      "$etier" "$eservice" "$kind" "$epath" "$elink" "$fsize" "$aggregate" "$fmtime" "$fdepth"
-    emitted=$(( emitted + 1 ))
+      epath="$fpath"
+      if [[ "$epath" == *["$TSV_SPECIAL_CHARS"]* ]]; then
+        epath="${epath//\\/\\\\}"
+        epath="${epath//$'\t'/\\t}"
+        epath="${epath//$'\n'/\\n}"
+        epath="${epath//$'\r'/\\r}"
+      fi
+      elink="$ltarget"
+      if [[ -n "$elink" && "$elink" == *["$TSV_SPECIAL_CHARS"]* ]]; then
+        elink="${elink//\\/\\\\}"
+        elink="${elink//$'\t'/\\t}"
+        elink="${elink//$'\n'/\\n}"
+        elink="${elink//$'\r'/\\r}"
+      fi
+      printf 'E\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\n' \
+        "$etier" "$eservice" "$kind" "$epath" "$elink" "$fsize" "$aggregate" "$fmtime" "$fdepth"
+      emitted=$(( emitted + 1 ))
 
-    if [[ -n "$slot" ]]; then
-      case "$kind" in
-        F) slot_files[slot]=$(( slot_files[slot] + 1 )) ;;
-        D) slot_dirs[slot]=$(( slot_dirs[slot] + 1 )) ;;
-        L) slot_links[slot]=$(( slot_links[slot] + 1 )) ;;
-        *) slot_others[slot]=$(( slot_others[slot] + 1 )) ;;
-      esac
-    fi
-  done < "$RECORDS_FILE" > "$rows"
+      if [[ -n "$slot" ]]; then
+        case "$kind" in
+          F) slot_files[slot]=$(( slot_files[slot] + 1 )) ;;
+          D) slot_dirs[slot]=$(( slot_dirs[slot] + 1 )) ;;
+          L) slot_links[slot]=$(( slot_links[slot] + 1 )) ;;
+          *) slot_others[slot]=$(( slot_others[slot] + 1 )) ;;
+        esac
+      fi
+    done < "$RECORDS_FILE" > "$rows"
+  fi
   INV_ENTRY_COUNT=$emitted
 
   # サービス別の行
