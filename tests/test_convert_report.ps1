@@ -43,6 +43,11 @@ if (-not (Test-Path -LiteralPath $converter)) {
 }
 . $converter
 
+# Linux / macOS の pwsh では TEMP が無い。読み取りの検証だけでも動くよう補う
+if ([string]::IsNullOrEmpty($env:TEMP)) {
+    $env:TEMP = [System.IO.Path]::GetTempPath()
+}
+
 Assert-Equal (ConvertFrom-TsvEscaped 'a\tb\\c\n') ("a" + "`t" + "b\c" + "`n") 'TSVアンエスケープ'
 Assert-Equal (Format-ByteSize 0) '0 B' '0 バイト'
 Assert-Equal (Format-ByteSize 1023) '1023 B' '1023 バイト'
@@ -468,26 +473,46 @@ function ConvertTo-WslPath {
     return "/mnt/$drive$rest"
 }
 
+# 実レポート契約: cleanup_logs.sh が書いたレポートを、この変換スクリプトの読み取りで検証する。
+# Windows では WSL の bash、Linux / macOS の pwsh ではその場の bash で生成する。
 $wsl = Get-Command wsl.exe -ErrorAction SilentlyContinue
-if ($null -ne $wsl) {
+$nativeBash = $null
+if ($null -eq $wsl -and ($IsLinux -or $IsMacOS)) {
+    $nativeBash = Get-Command bash -ErrorAction SilentlyContinue
+}
+if ($null -ne $wsl -or $null -ne $nativeBash) {
     $tempRoot = Join-Path $env:TEMP ('cleanup-contract-' + [guid]::NewGuid().ToString('N'))
     New-Item -ItemType Directory -Path $tempRoot | Out-Null
     try {
-        $wslRoot = ConvertTo-WslPath $tempRoot
-        $wslScript = ConvertTo-WslPath $converter.Replace('Convert-CleanupReportToExcel.ps1', 'cleanup_logs.sh')
+        $shScript = $converter.Replace('Convert-CleanupReportToExcel.ps1', 'cleanup_logs.sh')
+        if ($null -ne $wsl) {
+            $shRoot = ConvertTo-WslPath $tempRoot
+            $shScript = ConvertTo-WslPath $shScript
+        }
+        else {
+            $shRoot = $tempRoot
+        }
+        # 当日のファイル (残す) と、2 日前の mid 配下のファイル (削除対象) を置く
         $bash = @"
 set -eu
-mkdir -p '$wslRoot/logs/front/logs/intra-web/mid'
-printf 'hello\n' > '$wslRoot/logs/front/logs/intra-web/hello.log'
-printf 'n\n' | bash '$wslScript' -d '$wslRoot/logs' -o '$wslRoot/out' >/dev/null
+mkdir -p '$shRoot/logs/front/logs/intra-web/mid/old'
+printf 'hello\n' > '$shRoot/logs/front/logs/intra-web/hello.log'
+printf 'old\n' > '$shRoot/logs/front/logs/intra-web/mid/old/old.log'
+touch -d '2 days ago' '$shRoot/logs/front/logs/intra-web/mid/old/old.log' '$shRoot/logs/front/logs/intra-web/mid/old'
+printf 'n\n' | bash '$shScript' -d '$shRoot/logs' -o '$shRoot/out' >/dev/null
 "@
         $bash = $bash -replace "`r`n", "`n"
-        & wsl.exe -e bash -lc $bash
+        if ($null -ne $wsl) {
+            & wsl.exe -e bash -lc $bash
+        }
+        else {
+            & $nativeBash.Source -c $bash
+        }
         if ($LASTEXITCODE -ne 0) {
             Write-Fail "実レポート生成の終了コードが $LASTEXITCODE"
         }
         else {
-            $realReport = Join-Path $tempRoot 'out\delete_target_list.txt'
+            $realReport = Join-Path (Join-Path $tempRoot 'out') 'delete_target_list.txt'
             $parsedReal = ConvertFrom-CleanupReportText -Text (Read-Utf8TextFile -Path $realReport)
             $hello = @($parsedReal.InventoryEntries | Where-Object { $_.Path -like '*/hello.log' })
             Assert-Equal $hello.Count 1 '実レポートの hello.log'
@@ -498,8 +523,20 @@ printf 'n\n' | bash '$wslScript' -d '$wslRoot/logs' -o '$wslRoot/out' >/dev/null
             Assert-Equal $parsedReal.InventoryServices.Count 8 '実レポートは8サービス'
             Assert-True ($parsedReal.Headers['対象ベースディレクトリ'] -like '*/logs') '実レポートのベースディレクトリ'
             Assert-Equal @($parsedReal.Analytics.QualityNotes).Count 0 '実レポートのサービス行と構造行は一致する'
-            Assert-Equal ([int]$parsedReal.Analytics.Retention.CandidateCount) 0 '実レポートの当日ファイルは削除対象外'
+            Assert-Equal ([int]$parsedReal.Analytics.Retention.CandidateCount) 1 '実レポートの削除対象は 2 日前の 1 件だけ (当日ファイルは対象外)'
             Assert-True ([int]$parsedReal.Analytics.Retention.FreshCount -ge 1) '実レポートに基準日以降のファイルがある'
+            # サービス別件数表は 8 サービス + 合計。補足の注記行 (※) を行として読まない
+            Assert-Equal $parsedReal.ServiceSummaries.Count 9 '実レポートのサービス別件数は 8 サービスと合計の 9 行'
+            $summaryTotal = @($parsedReal.ServiceSummaries | Where-Object { $_.IsTotal })
+            Assert-Equal $summaryTotal.Count 1 '実レポートのサービス別件数に合計行が 1 行'
+            if ($summaryTotal.Count -eq 1) {
+                Assert-Equal $summaryTotal[0].TotalFiles 1 '実レポートの合計ファイル件数'
+                Assert-Equal $summaryTotal[0].EmptyDirs 1 '実レポートの合計空ディレクトリ件数'
+            }
+            Assert-Equal (Get-HeaderInt $parsedReal.Headers '削除対象ファイル総数') 1 '実レポートの削除対象ファイル総数'
+            Assert-Equal $parsedReal.DeleteFiles.Count 1 '実レポートの削除対象ファイル一覧'
+            Assert-Equal $parsedReal.DeleteDirs.Count 1 '実レポートの削除対象ディレクトリ一覧'
+            Assert-Equal $parsedReal.ParseNotes.Count 0 '実レポートの読み取りで注意が出ない'
         }
     }
     finally {
@@ -507,7 +544,7 @@ printf 'n\n' | bash '$wslScript' -d '$wslRoot/logs' -o '$wslRoot/out' >/dev/null
     }
 }
 else {
-    Write-Fail 'wsl.exe が無いため実レポート契約を検証できない'
+    Write-Fail 'wsl.exe も bash も無いため実レポート契約を検証できない'
 }
 
 function Get-SpawnedExcelIds {

@@ -132,7 +132,9 @@ function ConvertFrom-GitHubCopiedBase64 {
     }
     $normalized = $normalized.Replace([string][char]0x2028, "`n").Replace([string][char]0x2029, "`n")
     $normalized = $normalized.Replace("`r`n", "`n").Replace("`r", "`n")
-    $lines = $normalized -split "`n", -1
+    # 区切り数は指定しない。PowerShell 7 では負の数 (-1) が「右から 1 個」を意味し、
+    # 全体が 1 行のままになって復元できなかった (5.1 では全件分割で同じ結果)
+    $lines = $normalized -split "`n"
 
     $declaredSha = ''
     $declaredLength = -1

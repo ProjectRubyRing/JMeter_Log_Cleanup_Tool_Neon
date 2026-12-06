@@ -84,7 +84,7 @@ function New-GitHubClipboard {
         'crlf' { return $canonical.Replace("`n", "`r`n") }
         'bom-crlf-blank' { return ([char]0xFEFF) + $canonical.Replace("`n", "`r`n") + "`r`n`r`n" }
         'zwsp' {
-            $lines = $canonical -split "`n", -1
+            $lines = $canonical -split "`n"
             for ($i = 0; $i -lt $lines.Length; $i++) {
                 if ($lines[$i].Length -gt 20 -and $lines[$i][0] -match '[A-Za-z0-9+/]') {
                     $lines[$i] = $lines[$i].Insert(10, [string]([char]0x200B))
@@ -94,7 +94,7 @@ function New-GitHubClipboard {
             return ($lines -join "`n")
         }
         'nbsp' {
-            $lines = $canonical -split "`n", -1
+            $lines = $canonical -split "`n"
             for ($i = 0; $i -lt $lines.Length; $i++) {
                 if ($lines[$i].Length -gt 20 -and $lines[$i][0] -match '[A-Za-z0-9+/]') {
                     $lines[$i] = $lines[$i] + [char]0x00A0
@@ -104,7 +104,7 @@ function New-GitHubClipboard {
             return ($lines -join "`r`n")
         }
         'data-uri-line' {
-            $lines = $canonical -split "`n", -1
+            $lines = $canonical -split "`n"
             for ($i = 0; $i -lt $lines.Length; $i++) {
                 if ($lines[$i].Length -gt 20 -and $lines[$i][0] -match '[A-Za-z0-9+/]') {
                     $lines[$i] = 'data:application/octet-stream;base64,' + $lines[$i]
@@ -141,7 +141,7 @@ try {
     Assert-True (-not (Test-Path -LiteralPath $tempTtl)) '拒否したときは ttl を作らない'
 
     $lines = New-Object System.Collections.Generic.List[string]
-    foreach ($line in ($canonical -split "`n", -1)) {
+    foreach ($line in ($canonical -split "`n")) {
         [void]$lines.Add($line)
     }
     for ($i = $lines.Count - 1; $i -ge 0; $i--) {
