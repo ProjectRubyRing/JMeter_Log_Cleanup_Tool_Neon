@@ -1448,6 +1448,158 @@ run_test_22_unreadable_dir_not_empty() {
 }
 
 # ==============================================================================
+# Test 23: 構造一覧の集計は awk 版と bash 版 (awk が無い環境) で同じ結果になる
+# ==============================================================================
+# awk / gawk / mawk / nawk を除いたコマンドだけを並べた PATH 用ディレクトリを作る
+make_path_without_awk() {
+  local shim="$1" dir cmd name
+  mkdir -p -- "$shim"
+  local IFS=':'
+  for dir in $PATH; do
+    [[ -d "$dir" ]] || continue
+    for cmd in "$dir"/*; do
+      name="${cmd##*/}"
+      case "$name" in
+        awk|gawk|mawk|nawk|busybox) continue ;;
+      esac
+      if [[ -x "$cmd" && ! -e "${shim}/${name}" ]]; then
+        ln -s -- "$cmd" "${shim}/${name}"
+      fi
+    done
+  done
+}
+
+# レポートのうち、実行ごとに変わらない構造一覧とサービス別サイズの部分を取り出す
+inventory_part() {
+  awk '
+    /^\[ECSサービス別 ディレクトリサイズ\]/ { capture = 1 }
+    capture { print }
+    /^INVENTORY_TSV_END/ { capture = 0 }
+  ' "$1"
+}
+
+run_test_23_inventory_awk_matches_bash() {
+  printf '\n=== Test 23: 構造一覧の awk 集計と bash 集計の一致 ===\n'
+  local base="${TEST_ROOT}/t23/logs"
+  local out_dir="${TEST_ROOT}/t23/out"
+  local svc="${base}/front/logs/intra-web"
+  make_old_file "${svc}/app/a.log"
+  make_old_file "${svc}/tab"$'\t'"dir/back\\slash.log"
+  make_old_file "${svc}/cr"$'\r'"dir/x.log"
+  make_old_file "${svc}/mid/r1/sub/b.log"
+  make_old_file "${base}/back/logs/sf-api/c.log"
+  make_old_file "${base}/other/d.log"
+  mkdir -p -- "${svc}/mid/r2"
+  ln -s -- r2 "${svc}/mid/current"
+  ln -s -- 'tar'$'\t''get\x' "${svc}/odd_link"
+  mkfifo -- "${svc}/fifo" 2>/dev/null || :
+  head -c 123456 /dev/zero > "${svc}/app/big.bin"
+
+  local shim="${TEST_ROOT}/t23/noawk"
+  make_path_without_awk "$shim"
+  local rc_awk=0 rc_bash=0 depth
+  for depth in "" 2 4; do
+    local -a opt=()
+    [[ -n "$depth" ]] && opt=(--max-depth "$depth")
+    rc_awk=0; rc_bash=0
+    bash "$TARGET_SCRIPT" -n -d "$base" -o "$out_dir" -f awk.txt "${opt[@]}" > /dev/null 2>&1 || rc_awk=$?
+    PATH="$shim" "$BASH" "$TARGET_SCRIPT" -n -d "$base" -o "$out_dir" -f bash.txt "${opt[@]}" > /dev/null 2>&1 || rc_bash=$?
+    assert_eq "${rc_awk}/${rc_bash}" "0/0" "Test23: 深さ[${depth:-無制限}] awk 版も bash 版も exit 0"
+    if [[ "$(inventory_part "${out_dir}/awk.txt")" == "$(inventory_part "${out_dir}/bash.txt")" ]] &&
+      [[ -n "$(inventory_part "${out_dir}/awk.txt")" ]]; then
+      pass "Test23: 深さ[${depth:-無制限}] 構造一覧とサービス別サイズが一致する"
+    else
+      fail "Test23: 深さ[${depth:-無制限}] 構造一覧とサービス別サイズが一致しない"
+      diff <(inventory_part "${out_dir}/awk.txt") <(inventory_part "${out_dir}/bash.txt") >&2 || :
+    fi
+    if [[ -z "$depth" ]]; then
+      cp -- "${out_dir}/awk.txt" "${out_dir}/awk_full.txt"
+    fi
+  done
+  assert_file_contains "${out_dir}/awk_full.txt" "E	front	intra-web	F	${svc}/tab\\tdir/back\\\\slash.log" "Test23: TAB と \\ をエスケープして書く"
+  assert_file_contains "${out_dir}/awk_full.txt" "E	front	intra-web	F	${svc}/app/big.bin		123456	123456" "Test23: ファイルサイズ"
+
+  # mawk があれば、mawk でも同じ結果になる (RHEL の awk は gawk。他の環境向けの確認)
+  if command -v mawk > /dev/null 2>&1; then
+    local mshim="${TEST_ROOT}/t23/mawkbin"
+    mkdir -p -- "$mshim"
+    ln -sf -- "$(command -v mawk)" "${mshim}/awk"
+    PATH="${mshim}:$PATH" bash "$TARGET_SCRIPT" -n -d "$base" -o "$out_dir" -f mawk.txt > /dev/null 2>&1 || :
+    bash "$TARGET_SCRIPT" -n -d "$base" -o "$out_dir" -f awk.txt > /dev/null 2>&1 || :
+    if [[ "$(inventory_part "${out_dir}/awk.txt")" == "$(inventory_part "${out_dir}/mawk.txt")" ]]; then
+      pass "Test23: mawk でも同じ結果になる"
+    else
+      fail "Test23: mawk の結果が異なる"
+    fi
+  else
+    pass "Test23: mawk が無いため mawk の確認は省略"
+  fi
+}
+
+# ==============================================================================
+# Test 24: LANG=C で実行しても、サービス別件数表の列がずれない
+# ==============================================================================
+run_test_24_summary_alignment_locale() {
+  printf '\n=== Test 24: ロケールに依存しない表の桁そろえ ===\n'
+  local base="${TEST_ROOT}/t24/logs"
+  local out_dir="${TEST_ROOT}/t24/out"
+  make_old_file "${base}/front/logs/intra-web/a.log"
+  local loc header_c="" header_u=""
+  for loc in C C.UTF-8; do
+    LC_ALL="$loc" bash "$TARGET_SCRIPT" -n -d "$base" -o "$out_dir" -f "r_${loc}.txt" > /dev/null 2>&1 || :
+  done
+  header_c="$(grep -F -A1 '[サービス別 削除対象件数]' "${out_dir}/r_C.txt" | tail -n 1)"
+  header_u="$(grep -F -A1 '[サービス別 削除対象件数]' "${out_dir}/r_C.UTF-8.txt" | tail -n 1)"
+  assert_eq "$header_c" "$header_u" "Test24: LC_ALL=C と C.UTF-8 で見出し行が同じ"
+  # 見出し「対象ディレクトリ」(表示幅 16) はパス列の幅 (36 以上) まで空白で埋める
+  local expected_prefix
+  printf -v expected_prefix '対象ディレクトリ%*s  ' $(( 36 - 16 )) ''
+  if [[ "$header_c" == "$expected_prefix"* ]]; then
+    pass "Test24: LC_ALL=C でも日本語の見出しを表示幅 2 として埋める"
+  else
+    fail "Test24: 見出しの埋め方が不正 ([$header_c])"
+  fi
+  assert_file_contains "${out_dir}/r_C.txt" "※ ファイル件数には削除対象のシンボリックリンク" "Test24: 件数の意味を補足する"
+}
+
+# ==============================================================================
+# Test 25: サービスディレクトリがシンボリックリンクのときは、構造一覧に含まれないことを警告する
+# ==============================================================================
+run_test_25_symlinked_service_warning() {
+  printf '\n=== Test 25: シンボリックリンクのサービスディレクトリ ===\n'
+  local base="${TEST_ROOT}/t25/logs"
+  local out_dir="${TEST_ROOT}/t25/out"
+  local real_svc="${TEST_ROOT}/t25/elsewhere/intra-web"
+  make_old_file "${real_svc}/old.log"
+  mkdir -p -- "${base}/front/logs"
+  ln -s -- "$real_svc" "${base}/front/logs/intra-web"
+  make_old_file "${base}/back/logs/sf-api/normal.log"
+  local rc=0
+  bash "$TARGET_SCRIPT" -n -d "$base" -o "$out_dir" > /dev/null 2>&1 || rc=$?
+  local report="${out_dir}/delete_target_list.txt"
+  assert_eq "$rc" "0" "Test25: exit 0"
+  assert_file_contains "$report" "${base}/front/logs/intra-web/old.log" "Test25: 削除対象はリンク先から検索する"
+  assert_file_contains "$report" "サービスディレクトリまたはその親がシンボリックリンクです: ${base}/front/logs/intra-web -> ${real_svc}" "Test25: 構造一覧に含まれないことを警告する"
+  assert_file_not_contains "$report" "${base}/back/logs/sf-api -> " "Test25: 通常のサービスディレクトリは警告しない"
+  assert_file_contains "$report" "スキャン警告件数        : 1" "Test25: 警告は 1 件"
+}
+
+# ==============================================================================
+# Test 26: --max-depth の誤りでも、他のオプションと同じく使い方を表示する
+# ==============================================================================
+run_test_26_max_depth_usage() {
+  printf '\n=== Test 26: --max-depth の誤りで使い方を表示 ===\n'
+  local text rc=0
+  text="$(bash "$TARGET_SCRIPT" --max-depth=abc 2>&1)" || rc=$?
+  assert_eq "$rc" "2" "Test26: 不正な値は exit 2"
+  assert_contains "$text" "--max-depth N" "Test26: 不正な値で使い方を表示"
+  rc=0
+  text="$(bash "$TARGET_SCRIPT" --max-depth 2>&1)" || rc=$?
+  assert_eq "$rc" "2" "Test26: 値なしは exit 2"
+  assert_contains "$text" "--max-depth N" "Test26: 値なしで使い方を表示"
+}
+
+# ==============================================================================
 # テスト実行
 # ==============================================================================
 run_test_1_full_e2e
@@ -1472,6 +1624,10 @@ run_test_19_base_real_path
 run_test_20_trailing_slash_chain
 run_test_21_batch_delete
 run_test_22_unreadable_dir_not_empty
+run_test_23_inventory_awk_matches_bash
+run_test_24_summary_alignment_locale
+run_test_25_symlinked_service_warning
+run_test_26_max_depth_usage
 
 printf '\n================================================================================\n'
 printf 'テスト結果サマリ: PASS=%d, FAIL=%d\n' "$PASS_COUNT" "$FAIL_COUNT"

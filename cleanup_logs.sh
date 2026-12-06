@@ -283,6 +283,7 @@ parse_args() {
         if [[ "$1" == --max-depth ]]; then
           if (( $# < 2 )); then
             err "オプション --max-depth には 0 以上の整数を指定してください。"
+            usage >&2
             exit 2
           fi
           depth_arg="$2"
@@ -293,6 +294,7 @@ parse_args() {
         fi
         if [[ ! "$depth_arg" =~ ^[0-9]+$ ]] || (( ${#depth_arg} > 9 )); then
           err "オプション --max-depth には 0 以上の整数 (9 桁以内) を指定してください: ${depth_arg}"
+          usage >&2
           exit 2
         fi
         INVENTORY_MAX_DEPTH=$(( 10#$depth_arg ))
@@ -729,6 +731,13 @@ scan_service() {
 
   local service_dir_real
   service_dir_real="$(readlink -f -- "$service_dir")"
+  # サービスディレクトリ自身か途中の tier / logs がシンボリックリンクのとき、削除対象の
+  # スキャンはリンク先をたどるが、ディレクトリ構造一覧 (find -H ベース) はリンクの先へ
+  # 入らない。サービス別サイズ・件数が実際より小さく見えるため、警告として残す。
+  local expected_real="${BASE_DIR_REAL%/}/${tier}/logs/${service}"
+  if [[ "$service_dir_real" != "$expected_real" ]]; then
+    warn "サービスディレクトリまたはその親がシンボリックリンクです: ${service_dir} -> ${service_dir_real} (削除対象はリンク先から検索しますが、ディレクトリ構造一覧とサービス別サイズにはリンク先の中身を含みません)"
+  fi
 
   local nonmid_files=0
   local mid_files=0
@@ -894,13 +903,19 @@ repeat_char() {
 }
 
 # ------------------------------------------------------------------------------
-# 端末上の表示幅 (ASCII は 1、それ以外は 2 として数える) を DISPLAY_WIDTH に設定
+# 端末上の表示幅 (ASCII は 1、日本語などは 2 として数える) を DISPLAY_WIDTH に設定
 # bash の printf の %-*s はバイト数で詰めるため、日本語を含むと列がずれる。
 # ------------------------------------------------------------------------------
 display_width() {
+  # ロケールに依存しないよう UTF-8 のバイト列として数える (LANG=C で実行しても
+  # 日本語 1 文字を 3 バイト = 6 桁と数えて表がずれないようにする)。
+  # 先頭バイト 0xC0-0xDF (2 バイト文字) は 1 桁、0xE0 以上 (3 バイト以上、日本語など) は 2 桁。
+  local LC_ALL=C
   local s="$1"
-  local ascii="${s//[![:ascii:]]/}"
-  DISPLAY_WIDTH=$(( ${#ascii} + 2 * (${#s} - ${#ascii}) ))
+  local non_ascii="${s//[[:ascii:]]/}"
+  local wide="${non_ascii//[$'\x80'-$'\xdf']/}"
+  local narrow="${non_ascii//[$'\x80'-$'\xbf'$'\xe0'-$'\xff']/}"
+  DISPLAY_WIDTH=$(( ${#s} - ${#non_ascii} + ${#narrow} + 2 * ${#wide} ))
 }
 
 # 表示幅 width まで空白で埋めて出力する
@@ -962,6 +977,9 @@ format_service_summary() {
   print_padded "合計" "$path_col_w"
   printf '  %11d 件  %11d 件  %11d 件  %11d 件\n' \
     "$total_files" "$total_nonmid" "$total_mid" "$total_dirs"
+  # 列の意味を補足する (Excel 変換は「空ディレクトリ」を含む行を見出しとして読み飛ばす)
+  printf '%s\n' "  ※ ファイル件数には削除対象のシンボリックリンク (current を除く) を含みます。"
+  printf '%s\n' "  ※ 空ディレクトリは mid 配下だけが対象で、削除により空になるもの、または元から空で本日更新されていないものです。"
 }
 
 # ------------------------------------------------------------------------------
