@@ -1,6 +1,6 @@
 @echo off
-setlocal EnableExtensions
-cd /d "%~dp0"
+setlocal EnableExtensions DisableDelayedExpansion
+set "SCRIPT_DIR=%~dp0"
 
 set "PS=%SystemRoot%\System32\WindowsPowerShell\v1.0\powershell.exe"
 if exist "%SystemRoot%\Sysnative\WindowsPowerShell\v1.0\powershell.exe" set "PS=%SystemRoot%\Sysnative\WindowsPowerShell\v1.0\powershell.exe"
@@ -22,7 +22,7 @@ set "ERR=0"
 set "ANY_OK=0"
 :NextDialogArg
 if "%~1"=="" goto FinishDialogList
-"%PS%" -NoProfile -Sta -ExecutionPolicy Bypass -File "%~dp0Convert-CleanupReportToExcel.ps1" -ShowDialog -InputFile "%~1"
+"%PS%" -NoProfile -Sta -ExecutionPolicy Bypass -File "%SCRIPT_DIR%Convert-CleanupReportToExcel.ps1" -ShowDialog -InputFile:"%~1"
 set "RC=%ERRORLEVEL%"
 if "%RC%"=="0" (
     set "ANY_OK=1"
@@ -42,18 +42,19 @@ if "%~1"=="" goto HeadlessUsage
 set "ERR=0"
 :NextArg
 if "%~1"=="" goto FinishHeadless
-"%PS%" -NoProfile -Sta -ExecutionPolicy Bypass -File "%~dp0Convert-CleanupReportToExcel.ps1" -InputFile "%~1"
-if errorlevel 1 set "ERR=1"
+"%PS%" -NoProfile -Sta -ExecutionPolicy Bypass -File "%SCRIPT_DIR%Convert-CleanupReportToExcel.ps1" -InputFile:"%~1"
+set "RC=%ERRORLEVEL%"
+if not "%RC%"=="0" set "ERR=1"
 shift
 goto NextArg
 
 :HeadlessUsage
-"%PS%" -NoProfile -Sta -ExecutionPolicy Bypass -File "%~dp0Convert-CleanupReportToExcel.ps1"
+"%PS%" -NoProfile -Sta -ExecutionPolicy Bypass -File "%SCRIPT_DIR%Convert-CleanupReportToExcel.ps1"
 set "ERR=%ERRORLEVEL%"
 goto FinishHeadless
 
 :OpenDialog
-"%PS%" -NoProfile -Sta -ExecutionPolicy Bypass -File "%~dp0Convert-CleanupReportToExcel.ps1" -ShowDialog
+"%PS%" -NoProfile -Sta -ExecutionPolicy Bypass -File "%SCRIPT_DIR%Convert-CleanupReportToExcel.ps1" -ShowDialog
 set "ERR=%ERRORLEVEL%"
 
 :FinishDialog

@@ -70,6 +70,8 @@ LOCK_FD=""
 LOCK_DIR=""
 # 1 のとき削除確認と削除を行わず、同一テキストへの書き出しのみで終了する
 REPORT_ONLY=0
+# 1 のときスキャン警告が 1 件以上あれば終了コード 3 で終了する (削除失敗の 1 を優先)
+FAIL_ON_SCAN_WARNING=0
 INVENTORY_MAX_DEPTH=""
 
 TODAY_STR=""
@@ -78,8 +80,11 @@ EXEC_TIMESTAMP=""
 
 # 一時ファイル置き場 (終了時に削除する)
 WORK_DIR=""
-# 実行中のバックグラウンド find (中断時に止める)
+# 置き換え用の出力先一時ファイル (中断時に残さない)
+REPORT_TMP_FILE=""
+# 実行中のバックグラウンド find / 削除プロセス (中断時に止める)
 BG_PID=""
+BG_PGID=""
 # prepare_records が設定する、読み取り用ファイルと区切り文字
 RECORDS_FILE=""
 RECORDS_DELIM=""
@@ -91,13 +96,32 @@ DISPLAY_WIDTH=0
 REPORT_WRITTEN=0
 RESULT_WRITTEN=0
 DELETION_STARTED=0
+IN_DELETE_CHUNK=0
+IN_DELETE_CHUNK_KIND=""
+IN_DELETE_CHUNK_COUNT=0
+IN_DELETE_CHUNK_TOTAL=0
+PROCESSED_DEL_FILES=0
+PROCESSED_DEL_DIRS=0
+
+# 構造パス上のシンボリックリンクおよびファイルシステム境界の記録
+BASE_DEV=""
+declare -A FOLLOWED_STRUCT_LINKS=()
+declare -A BLOCKED_STRUCT_PATHS=()
+declare -a STRUCT_WALK_ROOTS=()
+declare -a STRUCT_WALK_OFFSETS=()
+declare -a STRUCT_WALK_REALS=()
+XDEV_SKIPPED_COUNT=0
+XDEV_FIRST_PATH=""
 
 # current シンボリックリンクおよび保護対象パス (物理パスで保持)
 declare -A PROTECTED_EXACT=()
 declare -a PROTECTED_TREES=()
 declare -A PROTECTED_TREE_SET=()
 PROTECT_ALL=0
+RECHECK_NEW_PROTECTIONS=0
 declare -a CURRENT_LINK_RECORDS=()
+declare -a INTERMEDIATE_LINK_RECORDS=()
+declare -A INTERMEDIATE_LINK_SEEN=()
 # スキャン後に作られる、または使い続けるファイル (レポート、スクリプト本体、ロック)。
 # mid 配下にあっても、その親ディレクトリは空とみなさない
 declare -a SAVED_FILE_PATHS=()
@@ -106,14 +130,17 @@ declare -a SAVED_FILE_PATHS=()
 declare -a SLOT_LABELS=()
 declare -a SLOT_PATHS=()
 declare -a SLOT_EXISTS=()
+declare -a SLOT_BLOCK_REASON=()
 declare -a SLOT_NONMID_FILE_COUNTS=()
 declare -a SLOT_MID_FILE_COUNTS=()
 declare -a SLOT_TOTAL_FILE_COUNTS=()
 declare -a SLOT_DIR_COUNTS=()
 
-# 全削除対象リスト
-declare -a ALL_DEL_FILES=()
-declare -a ALL_DEL_DIRS=() # find -depth の順 (深い階層から親の順) で格納
+# 全削除対象リスト (WORK_DIR 上の NUL 区切りファイルで保持し、bash 配列へ溜めない)
+DEL_FILES_NUL=""
+DEL_DIRS_NUL="" # find -depth の順 (深い階層から親の順) で格納
+TOTAL_DEL_FILES=0
+TOTAL_DEL_DIRS=0
 
 SCAN_WARNINGS=0
 # スキャン中の警告本文。レポートの [スキャン警告詳細] へ書き出す
@@ -164,18 +191,34 @@ usage() {
                            ベースディレクトリ配下のディレクトリ構造、ファイルサイズ、
                            ディレクトリサイズ、ECSサービス別情報を同一テキストへ
                            書き出して終了します
+      --fail-on-scan-warning
+                           スキャン警告が 1 件以上ある場合に終了コード 3 で終了します
+                           (削除失敗がある場合は終了コード 1 を優先します)
   -h, --help               このヘルプを表示して終了します
 
 対象 ECS サービス:
   ${ECS_SERVICES[*]}
+
+走査範囲:
+  削除対象の検索およびディレクトリ構造の取得は、起点のファイルシステム内のみ走査します
+  (find -xdev。別ファイルシステムのマウント配下には降りません)。
+  ベースディレクトリ、およびサービスディレクトリ / mid に至るパス自身が
+  シンボリックリンクの場合はその先を辿りますが、それより深いリンクは辿りません。
+
+終了コード:
+  0  正常終了 (削除スキップのみ、キャンセル、または既定でのスキャン警告ありを含む)
+  1  実行時エラー (ベースディレクトリ不在、ロック競合、削除失敗など)
+  2  コマンドライン引数エラー (不明オプション、不正な値、スクリプト本体への出力指定など)
+  3  --fail-on-scan-warning 指定時にスキャン警告が 1 件以上発生 (削除失敗が無い場合)
 
 出力ファイル:
   削除対象一覧、ディスク容量に加え、ベースディレクトリ配下のディレクトリ構造、
   ファイルサイズ、ディレクトリサイズ、ECSサービス別情報を同一テキストへ書き出します。
   サイズは削除実行前のスナップショットです。
   スキャン警告、削除の失敗、スキップがあった場合は、そのパスと理由も同じテキストへ書き出します。
-  current が mid の外を守る場合は [保護範囲の注意] を書きます。
-  ベースディレクトリ、サービスディレクトリ、mid 全体を守る場合はスキャン警告にします。
+  current が mid の外の一部を守る場合は [保護範囲の注意] を書きます。
+  ベースディレクトリ、サービスディレクトリ、別サービス全体、mid 全体を守る場合はスキャン警告にします。
+  多段 current リンクの途中にあるリンクは [多段リンクの途中] に書き出します。
 
 削除の直前確認:
   確認から削除までの間に更新されたファイル (本日更新) は削除せず、スキップとして記録します。
@@ -298,6 +341,10 @@ parse_args() {
         REPORT_ONLY=1
         shift
         ;;
+      --fail-on-scan-warning)
+        FAIL_ON_SCAN_WARNING=1
+        shift
+        ;;
       -h|--help)
         usage
         exit 0
@@ -334,7 +381,10 @@ validate_and_normalize_paths() {
   fi
 
   # ベースディレクトリを論理フルパスへ正規化 (末尾スラッシュ除去)
-  BASE_DIR="$(cd -- "$BASE_DIR" && pwd -L)"
+  if ! BASE_DIR="$(cd -- "$BASE_DIR" && pwd -L)"; then
+    err "指定されたベースディレクトリへアクセスできません (権限などを確認してください): ${BASE_DIR}"
+    exit 1
+  fi
   BASE_DIR_REAL="$(readlink -f -- "$BASE_DIR")"
 
   # 出力ファイル名の妥当性チェック
@@ -359,7 +409,10 @@ validate_and_normalize_paths() {
     exit 1
   fi
 
-  OUTPUT_DIR="$(cd -- "$OUTPUT_DIR" && pwd -L)"
+  if ! OUTPUT_DIR="$(cd -- "$OUTPUT_DIR" && pwd -L)"; then
+    err "出力先ディレクトリへアクセスできません (権限などを確認してください): ${OUTPUT_DIR}"
+    exit 1
+  fi
   OUTPUT_FILE="${OUTPUT_DIR%/}/${OUTPUT_FILE_NAME}"
 
   if [[ -d "$OUTPUT_FILE" ]]; then
@@ -393,11 +446,12 @@ create_work_dir() {
     err "一時ディレクトリを作成できません。TMPDIR (現在: ${tmp_root}) に書き込めるか確認してください。"
     exit 1
   fi
-  # 一時ディレクトリがベース配下にある特殊な環境でも、作業中のファイルを消さない
+  # 一時ディレクトリがベース配下にある特殊な環境でも、作業中のファイルや親ディレクトリを消さない
   local work_real
   work_real="$(readlink -f -- "$WORK_DIR")"
   if path_is_within "$work_real" "$BASE_DIR_REAL"; then
     PROTECTED_TREES+=("$work_real")
+    SAVED_FILE_PATHS+=("$WORK_DIR" "$work_real")
   fi
 }
 
@@ -502,20 +556,161 @@ path_is_within() {
 }
 
 # ------------------------------------------------------------------------------
+# 構造パス (<base>/{front,back}/logs/{service}/mid) のシンボリックリンクと
+# ファイルシステム境界を事前検査し、削除スキャンと構造一覧の辿り方を一致させる
+# ------------------------------------------------------------------------------
+prepare_structural_paths() {
+  FOLLOWED_STRUCT_LINKS=()
+  BLOCKED_STRUCT_PATHS=()
+  STRUCT_WALK_ROOTS=()
+  STRUCT_WALK_OFFSETS=()
+  STRUCT_WALK_REALS=()
+  XDEV_SKIPPED_COUNT=0
+  XDEV_FIRST_PATH=""
+
+  BASE_DEV="$(find -H "$BASE_DIR" -maxdepth 0 -printf '%D' 2>/dev/null || true)"
+  local base_prefix="${BASE_DIR%/}"
+  local -A seen_walk=()
+  local -a walk_d1=() walk_d2=() walk_d3=() walk_d4=()
+  local -a walk_r1=() walk_r2=() walk_r3=() walk_r4=()
+  local -a walk_target_reals=()
+  local -A checked_path=()
+  local tier service p par cur_dev p_dev p_real par_real
+  local prev_real overlaps_prev wi
+  local -a chain_paths=() chain_parents=() chain_depths=()
+  local idx d
+
+  for tier in "${TIERS[@]}"; do
+    for service in "${ECS_SERVICES[@]}"; do
+      chain_paths=(
+        "${base_prefix}/${tier}"
+        "${base_prefix}/${tier}/logs"
+        "${base_prefix}/${tier}/logs/${service}"
+        "${base_prefix}/${tier}/logs/${service}/mid"
+      )
+      chain_parents=(
+        "$BASE_DIR"
+        "${base_prefix}/${tier}"
+        "${base_prefix}/${tier}/logs"
+        "${base_prefix}/${tier}/logs/${service}"
+      )
+      chain_depths=(1 2 3 4)
+      cur_dev="$BASE_DEV"
+
+      for (( idx = 0; idx < 4; idx++ )); do
+        p="${chain_paths[idx]}"
+        par="${chain_parents[idx]}"
+        d="${chain_depths[idx]}"
+
+        if [[ -n "${BLOCKED_STRUCT_PATHS["$par"]+x}" ]]; then
+          BLOCKED_STRUCT_PATHS["$p"]="${BLOCKED_STRUCT_PATHS["$par"]}"
+          continue
+        fi
+
+        if [[ -n "${checked_path["$p"]+x}" ]]; then
+          if [[ -n "${BLOCKED_STRUCT_PATHS["$p"]+x}" ]]; then
+            continue
+          fi
+          if [[ -n "${FOLLOWED_STRUCT_LINKS["$p"]+x}" ]]; then
+            cur_dev="$(find -H "$p" -maxdepth 0 -printf '%D' 2>/dev/null || true)"
+          fi
+          continue
+        fi
+        checked_path["$p"]=1
+
+        if [[ -L "$p" ]]; then
+          if [[ ! -d "$p" ]]; then
+            warn "サービスパス上のシンボリックリンクが辿れないかディレクトリではありません: ${p}"
+            BLOCKED_STRUCT_PATHS["$p"]="link"
+            continue
+          fi
+          p_real="$(readlink -f -- "$p" 2>/dev/null || true)"
+          par_real="$(readlink -f -- "$par" 2>/dev/null || true)"
+          if [[ -z "$p_real" ]] || { [[ -n "$par_real" ]] && path_is_within "$par_real" "$p_real"; }; then
+            warn "サービスパス上のシンボリックリンクが循環または上位ディレクトリを指しているため辿りません: ${p} -> ${p_real:-"(解決不可)"}"
+            BLOCKED_STRUCT_PATHS["$p"]="link"
+            continue
+          fi
+          # ベース配下の別パスや他の構造リンク先と重複するリンクは二重計上・二重削除を防ぐため辿らない
+          overlaps_prev=0
+          if [[ "$BASE_DIR_REAL" != "/" ]] && path_is_within "$p_real" "$BASE_DIR_REAL"; then
+            overlaps_prev=1
+          else
+            for prev_real in "${walk_target_reals[@]}"; do
+              if path_is_within "$p_real" "$prev_real" || path_is_within "$prev_real" "$p_real"; then
+                overlaps_prev=1
+                break
+              fi
+            done
+          fi
+          if (( overlaps_prev == 1 )); then
+            warn "サービスパス上のシンボリックリンクがベース内または他の構造リンク先と重複するため辿りません: ${p} -> ${p_real}"
+            BLOCKED_STRUCT_PATHS["$p"]="link"
+            continue
+          fi
+          FOLLOWED_STRUCT_LINKS["$p"]=1
+          walk_target_reals+=("$p_real")
+          if [[ -z "${seen_walk["$p"]+x}" ]]; then
+            seen_walk["$p"]=1
+            case "$d" in
+              1) walk_d1+=("$p"); walk_r1+=("$p_real") ;;
+              2) walk_d2+=("$p"); walk_r2+=("$p_real") ;;
+              3) walk_d3+=("$p"); walk_r3+=("$p_real") ;;
+              4) walk_d4+=("$p"); walk_r4+=("$p_real") ;;
+            esac
+          fi
+          cur_dev="$(find -H "$p" -maxdepth 0 -printf '%D' 2>/dev/null || true)"
+        elif [[ -d "$p" ]]; then
+          p_dev="$(find -H "$p" -maxdepth 0 -printf '%D' 2>/dev/null || true)"
+          if [[ -n "$cur_dev" && -n "$p_dev" && "$p_dev" != "$cur_dev" ]]; then
+            BLOCKED_STRUCT_PATHS["$p"]="xdev"
+            XDEV_SKIPPED_COUNT=$(( XDEV_SKIPPED_COUNT + 1 ))
+            if [[ -z "$XDEV_FIRST_PATH" ]]; then
+              XDEV_FIRST_PATH="$p"
+            fi
+          fi
+        fi
+      done
+    done
+  done
+
+  # 深いリンクから順に走査し、親ディレクトリの集計へボトムアップに積み上げる
+  for (( wi = 0; wi < ${#walk_d4[@]}; wi++ )); do STRUCT_WALK_ROOTS+=("${walk_d4[wi]}"); STRUCT_WALK_OFFSETS+=(4); STRUCT_WALK_REALS+=("${walk_r4[wi]}"); done
+  for (( wi = 0; wi < ${#walk_d3[@]}; wi++ )); do STRUCT_WALK_ROOTS+=("${walk_d3[wi]}"); STRUCT_WALK_OFFSETS+=(3); STRUCT_WALK_REALS+=("${walk_r3[wi]}"); done
+  for (( wi = 0; wi < ${#walk_d2[@]}; wi++ )); do STRUCT_WALK_ROOTS+=("${walk_d2[wi]}"); STRUCT_WALK_OFFSETS+=(2); STRUCT_WALK_REALS+=("${walk_r2[wi]}"); done
+  for (( wi = 0; wi < ${#walk_d1[@]}; wi++ )); do STRUCT_WALK_ROOTS+=("${walk_d1[wi]}"); STRUCT_WALK_OFFSETS+=(1); STRUCT_WALK_REALS+=("${walk_r1[wi]}"); done
+}
+
+# ------------------------------------------------------------------------------
 # current の保護範囲が mid の外まで広がるとき、理由を分けて記録する
-# ベース、サービス、mid 全体を含む場合は削除がほぼ無効になるためスキャン警告にする。
+# ベース、サービス、別サービス全体、mid 全体を含む場合は削除がほぼ無効になるためスキャン警告にする。
 # mid の外の一部だけを守る場合は、対応自体は仕様どおりなので警告件数には含めない。
 # ------------------------------------------------------------------------------
 note_protection_scope() {
-  local target_real="${1%/}"
-  local mid_dir_real="${2%/}"
-  local service_dir_real="${3%/}"
+  local target_real="$1"
+  local mid_dir_real="$2"
+  local service_dir_real="$3"
   local link_path="$4"
-  local base_real="${BASE_DIR_REAL%/}"
+  local base_real="$BASE_DIR_REAL"
 
   if [[ -z "$target_real" ]]; then
     return 0
   fi
+  target_real="${target_real%/}"
+  [[ -n "$target_real" ]] || target_real="/"
+  if [[ -n "$mid_dir_real" ]]; then
+    mid_dir_real="${mid_dir_real%/}"
+    [[ -n "$mid_dir_real" ]] || mid_dir_real="/"
+  fi
+  if [[ -n "$service_dir_real" ]]; then
+    service_dir_real="${service_dir_real%/}"
+    [[ -n "$service_dir_real" ]] || service_dir_real="/"
+  fi
+  if [[ -n "$base_real" ]]; then
+    base_real="${base_real%/}"
+    [[ -n "$base_real" ]] || base_real="/"
+  fi
+
   if [[ "$target_real" == "/" ]] || { [[ -n "$base_real" ]] && path_is_within "$base_real" "$target_real"; }; then
     warn "current のリンク先がベースディレクトリ以上を含むため、スキャン対象の古いファイルは削除しません: ${link_path} -> ${target_real}"
     return 0
@@ -533,8 +728,191 @@ note_protection_scope() {
     warn "current のリンク先が mid ディレクトリ全体です。mid 配下の古いファイルは削除しません: ${link_path} -> ${target_real}"
     return 0
   fi
+
+  # 8 サービスのうち、リンク先が別サービスディレクトリ自身またはその祖先にあたるものを検出
+  local -a other_svcs=()
+  local ot os odir oreal
+  for ot in "${TIERS[@]}"; do
+    for os in "${ECS_SERVICES[@]}"; do
+      odir="${BASE_DIR%/}/${ot}/logs/${os}"
+      if [[ -z "${BLOCKED_STRUCT_PATHS["$odir"]+x}" && -d "$odir" ]]; then
+        oreal="$(readlink -f -- "$odir" 2>/dev/null || true)"
+        oreal="${oreal%/}"
+        if [[ -n "$oreal" && "$oreal" != "$service_dir_real" ]] && path_is_within "$oreal" "$target_real"; then
+          other_svcs+=("${ot}/${os}")
+        fi
+      fi
+    done
+  done
+  if (( ${#other_svcs[@]} > 0 )); then
+    local other_list=""
+    local idx
+    for (( idx = 0; idx < ${#other_svcs[@]}; idx++ )); do
+      if (( idx > 0 )); then
+        other_list+=", "
+      fi
+      other_list+="${other_svcs[idx]}"
+    done
+    warn "current のリンク先が別のサービスディレクトリ全体 (${other_list}) を含むため、そのサービスの古いファイルは削除しません: ${link_path} -> ${target_real}"
+    return 0
+  fi
+
   if [[ -n "$mid_dir_real" ]] && ! path_is_within "$target_real" "$mid_dir_real"; then
     PROTECTION_NOTES+=("current のリンク先が mid の外です。リンク先とその配下は削除しません: ${link_path} -> ${target_real}")
+  fi
+}
+
+# パス文字列を '/' で分割し、空でない要素を配列 PATH_PARTS へ詰める (改行や空白を壊さない)
+declare -a PATH_PARTS=()
+split_path_components() {
+  local s="$1"
+  local seg
+  PATH_PARTS=()
+  while [[ -n "$s" ]]; do
+    if [[ "$s" == */* ]]; then
+      seg="${s%%/*}"
+      s="${s#*/}"
+    else
+      seg="$s"
+      s=""
+    fi
+    if [[ -n "$seg" ]]; then
+      PATH_PARTS+=("$seg")
+    fi
+  done
+}
+
+# 物理パスが構造リンク先またはベース実パス配下なら、レポート出力用の論理パスへ読み替える
+real_to_display_path() {
+  local p="$1"
+  local wi sr
+  for (( wi = 0; wi < ${#STRUCT_WALK_REALS[@]}; wi++ )); do
+    sr="${STRUCT_WALK_REALS[wi]}"
+    if [[ -n "$sr" ]] && path_is_within "$p" "$sr"; then
+      printf '%s%s' "${STRUCT_WALK_ROOTS[wi]%/}" "${p#"${sr%/}"}"
+      return 0
+    fi
+  done
+  if [[ "$BASE_DIR" != "$BASE_DIR_REAL" ]] && path_is_within "$p" "$BASE_DIR_REAL"; then
+    printf '%s%s' "${BASE_DIR%/}" "${p#"${BASE_DIR_REAL%/}"}"
+  else
+    printf '%s' "$p"
+  fi
+}
+
+# ------------------------------------------------------------------------------
+# 1 件の current シンボリックリンクをパス要素ごとに辿り、途中リンクも含めて保護登録する
+# mode: "scan" (初回スキャン・記録あり) / "recheck" (削除直前の再解決・記録なし)
+# ------------------------------------------------------------------------------
+resolve_current_link_chain() {
+  local link_path="$1"
+  local mid_dir="$2"
+  local mid_dir_real="$3"
+  local service_dir_real="$4"
+  local mode="${5:-scan}"
+
+  local link_real="${mid_dir_real%/}${link_path#"$mid_dir"}"
+  PROTECTED_EXACT["$link_real"]=1
+
+  local link_parent_real
+  if [[ "$link_real" == */* ]]; then
+    link_parent_real="${link_real%/*}"
+    [[ -n "$link_parent_real" ]] || link_parent_real="/"
+  else
+    link_parent_real="/"
+  fi
+
+  local raw_target=""
+  local is_loop=0
+  local hops=0
+  if raw_target="$(readlink -- "$link_path" 2>/dev/null)"; then
+    local resolved
+    if [[ "$raw_target" == /* ]]; then
+      resolved="/"
+    else
+      resolved="$link_parent_real"
+    fi
+    split_path_components "$raw_target"
+    local -a queue=("${PATH_PARTS[@]}")
+    hops=1
+
+    local comp candidate sub_target disp_path
+    while (( ${#queue[@]} > 0 )); do
+      comp="${queue[0]}"
+      queue=("${queue[@]:1}")
+      if [[ "$comp" == "." ]]; then
+        continue
+      fi
+      if [[ "$comp" == ".." ]]; then
+        resolved="${resolved%/*}"
+        [[ -n "$resolved" ]] || resolved="/"
+        continue
+      fi
+      if [[ "$resolved" == "/" ]]; then
+        candidate="/${comp}"
+      else
+        candidate="${resolved}/${comp}"
+      fi
+
+      if [[ -L "$candidate" ]]; then
+        PROTECTED_EXACT["$candidate"]=1
+        if (( hops >= MAX_SYMLINK_HOPS )); then
+          is_loop=1
+          break
+        fi
+        if ! sub_target="$(readlink -- "$candidate" 2>/dev/null)"; then
+          break
+        fi
+        if [[ "$mode" == "scan" && "$candidate" != "$link_real" && -z "${INTERMEDIATE_LINK_SEEN["$candidate"]+x}" ]]; then
+          INTERMEDIATE_LINK_SEEN["$candidate"]=1
+          disp_path="$(real_to_display_path "$candidate")"
+          INTERMEDIATE_LINK_RECORDS+=("${disp_path} -> ${sub_target}")
+        fi
+        hops=$(( hops + 1 ))
+        if [[ "$sub_target" == /* ]]; then
+          resolved="/"
+        fi
+        split_path_components "$sub_target"
+        if (( ${#PATH_PARTS[@]} > 0 )); then
+          queue=("${PATH_PARTS[@]}" "${queue[@]}")
+        fi
+      else
+        resolved="$candidate"
+      fi
+    done
+  fi
+
+  if (( is_loop == 1 )); then
+    if [[ "$mode" == "scan" ]]; then
+      warn "循環シンボリックリンクを検出しました (削除対象から除外します): ${link_path}"
+      CURRENT_LINK_RECORDS+=("${link_path} -> (循環シンボリックリンク: リンク自体を除外)")
+    fi
+  elif [[ -e "$link_path" ]]; then
+    local target_real=""
+    if target_real="$(readlink -f -- "$link_path" 2>/dev/null)"; then
+      PROTECTED_TREES+=("$target_real")
+      if [[ "$mode" == "scan" ]]; then
+        note_protection_scope "$target_real" "$mid_dir_real" "$service_dir_real" "$link_path"
+        CURRENT_LINK_RECORDS+=("${link_path} -> ${target_real}")
+      fi
+    else
+      if [[ "$mode" == "scan" ]]; then
+        warn "シンボリックリンク先の解決に失敗しました (リンク自体を除外します): ${link_path}"
+        CURRENT_LINK_RECORDS+=("${link_path} -> (解決不可: リンク自体を除外)")
+      fi
+    fi
+  else
+    # リンク先が存在しない壊れたリンクはリンク自体と途中リンクだけを保護し、
+    # readlink -m による .. の文字列畳み込みで既存ディレクトリを誤保護しない
+    if [[ "$mode" == "scan" ]]; then
+      local broken_target=""
+      if broken_target="$(readlink -m -- "$link_path" 2>/dev/null)"; then
+        CURRENT_LINK_RECORDS+=("${link_path} -> ${broken_target} (リンク先が存在しません: リンク自体を除外)")
+      else
+        warn "シンボリックリンク先の解決に失敗しました (リンク自体を除外します): ${link_path}"
+        CURRENT_LINK_RECORDS+=("${link_path} -> (解決不可: リンク自体を除外)")
+      fi
+    fi
   fi
 }
 
@@ -545,71 +923,16 @@ collect_protected_paths_in_mid() {
   local mid_dir="$1"
   local mid_dir_real="$2"
   local service_dir_real="$3"
+  local mode="${4:-scan}"
   local link_path find_pid find_rc
 
   while IFS= read -r -d '' link_path; do
-    # 1. current シンボリックリンク自体を保護登録
-    local link_real="${mid_dir_real%/}${link_path#"$mid_dir"}"
-    PROTECTED_EXACT["$link_real"]=1
-
-    # 2. 多段シンボリックリンクの中間リンクも削除されないよう辿って保護登録
-    local cur_path="$link_path"
-    local hops=0
-    local is_loop=0
-    while [[ -L "$cur_path" ]]; do
-      if (( hops >= MAX_SYMLINK_HOPS )); then
-        is_loop=1
-        break
-      fi
-
-      local cur_entry_real
-      cur_entry_real="$(resolve_entry_real_path "$cur_path")"
-      PROTECTED_EXACT["$cur_entry_real"]=1
-
-      local raw_target
-      if ! raw_target="$(readlink -- "$cur_path")"; then
-        break
-      fi
-      # 末尾の / があると、次の [[ -L ]] がリンクを辿った先を調べてしまい、
-      # 中間リンクを保護し損ねる。名前としてのリンクを見るために外す。
-      while [[ "$raw_target" == */ && "$raw_target" != "/" ]]; do
-        raw_target="${raw_target%/}"
-      done
-
-      if [[ "$raw_target" == /* ]]; then
-        cur_path="$raw_target"
-      elif [[ "$cur_path" == */* ]]; then
-        cur_path="${cur_path%/*}/${raw_target}"
-      else
-        cur_path="$raw_target"
-      fi
-      hops=$(( hops + 1 ))
-    done
-
-    # 3. 最終リンク先ディレクトリとその配下すべてを保護登録
-    if (( is_loop == 1 )); then
-      warn "循環シンボリックリンクを検出しました (削除対象から除外します): ${link_path}"
-      CURRENT_LINK_RECORDS+=("${link_path} -> (循環シンボリックリンク: リンク自体を除外)")
-    else
-      local target_real=""
-      if target_real="$(readlink -m -- "$link_path")"; then
-        PROTECTED_TREES+=("$target_real")
-        note_protection_scope "$target_real" "$mid_dir_real" "$service_dir_real" "$link_path"
-        if [[ -e "$link_path" ]]; then
-          CURRENT_LINK_RECORDS+=("${link_path} -> ${target_real}")
-        else
-          CURRENT_LINK_RECORDS+=("${link_path} -> ${target_real} (リンク先が存在しません: リンク自体を除外)")
-        fi
-      else
-        warn "シンボリックリンク先の解決に失敗しました (リンク自体を除外します): ${link_path}"
-        CURRENT_LINK_RECORDS+=("${link_path} -> (解決不可: リンク自体を除外)")
-      fi
-    fi
-  done < <(find -H "$mid_dir" -type l -name 'current' -print0)
+    resolve_current_link_chain "$link_path" "$mid_dir" "$mid_dir_real" "$service_dir_real" "$mode"
+  done < <(find -H "$mid_dir" -xdev -type l -name 'current' -print0)
   find_pid=$!
   find_rc=0
   wait "$find_pid" || find_rc=$?
-  if (( find_rc != 0 )); then
+  if (( find_rc != 0 )) && [[ "$mode" == "scan" ]]; then
     warn "current シンボリックリンクの検索中にエラーが発生しました (exit=${find_rc}): ${mid_dir}"
   fi
 }
@@ -618,6 +941,7 @@ collect_protected_paths_in_mid() {
 # 全サービスの current シンボリックリンクを事前収集
 # ------------------------------------------------------------------------------
 collect_all_current_protections() {
+  local mode="${1:-scan}"
   local base_prefix="${BASE_DIR%/}"
   local tier service service_dir mid_dir mid_dir_real service_dir_real
 
@@ -625,13 +949,32 @@ collect_all_current_protections() {
     for service in "${ECS_SERVICES[@]}"; do
       service_dir="${base_prefix}/${tier}/logs/${service}"
       mid_dir="${service_dir}/mid"
+      if [[ -n "${BLOCKED_STRUCT_PATHS["$service_dir"]+x}" || -n "${BLOCKED_STRUCT_PATHS["$mid_dir"]+x}" ]]; then
+        continue
+      fi
       if [[ -d "$mid_dir" ]]; then
         mid_dir_real="$(readlink -f -- "$mid_dir")"
         service_dir_real="$(readlink -f -- "$service_dir")"
-        collect_protected_paths_in_mid "$mid_dir" "$mid_dir_real" "$service_dir_real"
+        collect_protected_paths_in_mid "$mid_dir" "$mid_dir_real" "$service_dir_real" "$mode"
       fi
     done
   done
+}
+
+# ------------------------------------------------------------------------------
+# 削除直前に current を再解決し、張り替え先の保護を追加する (既存の保護は外さない)
+# ------------------------------------------------------------------------------
+refresh_current_protections_before_delete() {
+  local prev_exact=${#PROTECTED_EXACT[@]}
+  local prev_trees=${#PROTECTED_TREE_SET[@]}
+  local prev_all=$PROTECT_ALL
+
+  collect_all_current_protections "recheck"
+  build_protection_index
+
+  if (( ${#PROTECTED_EXACT[@]} > prev_exact || ${#PROTECTED_TREE_SET[@]} > prev_trees || PROTECT_ALL > prev_all )); then
+    RECHECK_NEW_PROTECTIONS=1
+  fi
 }
 
 # ------------------------------------------------------------------------------
@@ -663,13 +1006,26 @@ prepare_records() {
 run_with_record_progress() {
   local out="$1" fields="$2" label="$3"
   shift 3
-  local rc=0 start=$SECONDS last=$SECONDS nul=0
+  local rc=0 start=$SECONDS last=$SECONDS nul=0 offset=0 cur_size=0 delta=0
+  local has_tail=0
+  if command -v tail >/dev/null 2>&1; then
+    has_tail=1
+  fi
   "$@" > "$out" &
   BG_PID=$!
   while kill -0 "$BG_PID" 2>/dev/null; do
     sleep 0.2
     if (( SECONDS - last >= PROGRESS_INTERVAL )); then
-      nul="$(tr -cd '\0' < "$out" | wc -c)" || nul=0
+      if (( has_tail == 1 )); then
+        cur_size="$(wc -c < "$out" 2>/dev/null || printf '0')"
+        if (( cur_size > offset )); then
+          delta="$(tail -c +"$(( offset + 1 ))" "$out" | head -c "$(( cur_size - offset ))" | tr -cd '\0' | wc -c)" || delta=0
+          nul=$(( nul + delta ))
+          offset=$cur_size
+        fi
+      else
+        nul="$(tr -cd '\0' < "$out" | wc -c)" || nul=0
+      fi
       progress "$(printf '%s: %d 件 (経過 %d 秒)' "$label" "$(( nul / fields ))" "$(( SECONDS - start ))")"
       last=$SECONDS
     fi
@@ -680,158 +1036,7 @@ run_with_record_progress() {
 }
 
 # ------------------------------------------------------------------------------
-# 1サービス分のスキャン (non-mid + mid)
-# ------------------------------------------------------------------------------
-scan_service() {
-  # 件数に比例する処理なので、bash の文字列処理をバイト単位 (C ロケール) にして速くする。
-  # パスはバイト列のまま扱うため、判定結果はロケールに依存しない。
-  local LC_ALL=C
-  local tier="$1"
-  local service="$2"
-  local base_prefix="${BASE_DIR%/}"
-  local service_dir="${base_prefix}/${tier}/logs/${service}"
-  local mid_dir="${service_dir}/mid"
-
-  SLOT_LABELS+=("${tier}/${service}")
-  SLOT_PATHS+=("$service_dir")
-
-  if [[ ! -d "$service_dir" ]]; then
-    SLOT_EXISTS+=(0)
-    SLOT_NONMID_FILE_COUNTS+=(0)
-    SLOT_MID_FILE_COUNTS+=(0)
-    SLOT_TOTAL_FILE_COUNTS+=(0)
-    SLOT_DIR_COUNTS+=(0)
-    return 0
-  fi
-
-  SLOT_EXISTS+=(1)
-
-  local service_dir_real
-  service_dir_real="$(readlink -f -- "$service_dir")"
-
-  local nonmid_files=0
-  local mid_files=0
-  local mid_dirs=0
-  local raw="${WORK_DIR}/scan.0"
-  local record rest ftype fmtime fpath mtime_sec p_real parent find_rc
-
-  # --------------------------------------------------------------------------
-  # 1. mid 配下を除いた、本日更新されていないすべてのファイル群
-  # --------------------------------------------------------------------------
-  local -a nonmid_find_cmd=(find -H "$service_dir")
-  if [[ -d "$mid_dir" ]]; then
-    local mid_glob
-    mid_glob="$(escape_find_pattern "$mid_dir")"
-    nonmid_find_cmd+=(-path "$mid_glob" -prune -o)
-  fi
-  nonmid_find_cmd+=(\( -type f -o -type l \) -printf '%T@\t%p\0')
-
-  find_rc=0
-  LC_ALL="$ORIGINAL_LC_ALL" LC_NUMERIC=C "${nonmid_find_cmd[@]}" > "$raw" || find_rc=$?
-  if (( find_rc != 0 )); then
-    warn "ログ検索中にエラーが発生しました (exit=${find_rc}): ${service_dir}"
-  fi
-  prepare_records "$raw"
-  while IFS= read -r -d "$RECORDS_DELIM" record; do
-    fmtime="${record%%$'\t'*}"
-    fpath="${record#*$'\t'}"
-    mtime_sec="${fmtime%%[.,]*}"
-    # 本日更新分は保持する。保護の判定は削除候補だけに行えばよい
-    if (( mtime_sec >= TODAY_EPOCH )); then
-      continue
-    fi
-    # サービスディレクトリ配下の物理パスに変換して保護対象チェック
-    if is_protected_real_path "${service_dir_real%/}${fpath#"$service_dir"}"; then
-      continue
-    fi
-    ALL_DEL_FILES+=("$fpath")
-    nonmid_files=$(( nonmid_files + 1 ))
-  done < "$RECORDS_FILE"
-
-  # --------------------------------------------------------------------------
-  # 2. mid 配下の対象ファイルおよび空となるディレクトリ (ボトムアップ判定)
-  # --------------------------------------------------------------------------
-  if [[ -d "$mid_dir" ]]; then
-    local mid_dir_real
-    mid_dir_real="$(readlink -f -- "$mid_dir")"
-
-    local -A dir_kept_count=()
-    local -A dir_del_count=()
-    local cur_val kept_cnt del_cnt
-
-    find_rc=0
-    LC_ALL="$ORIGINAL_LC_ALL" LC_NUMERIC=C find -H "$mid_dir" -mindepth 1 -depth -printf '%y\t%T@\t%p\0' > "$raw" || find_rc=$?
-    if (( find_rc != 0 )); then
-      warn "mid 配下のログ検索中にエラーが発生しました (exit=${find_rc}): ${mid_dir}"
-    fi
-    prepare_records "$raw"
-
-    # -depth により、必ず子エントリをすべて処理した後に親ディレクトリを処理する
-    while IFS= read -r -d "$RECORDS_DELIM" record; do
-      ftype="${record%%$'\t'*}"
-      rest="${record#*$'\t'}"
-      fmtime="${rest%%$'\t'*}"
-      fpath="${rest#*$'\t'}"
-
-      parent="${fpath%/*}"
-      if [[ -z "$parent" ]]; then
-        parent="/"
-      fi
-      mtime_sec="${fmtime%%[.,]*}"
-
-      case "$ftype" in
-        f|l)
-          # 保護対象 (current リンク自体、中間リンク、リンク先とその配下) は残す
-          if (( mtime_sec < TODAY_EPOCH )) &&
-            ! is_protected_real_path "${mid_dir_real%/}${fpath#"$mid_dir"}"; then
-            ALL_DEL_FILES+=("$fpath")
-            mid_files=$(( mid_files + 1 ))
-            cur_val="${dir_del_count["$parent"]:-0}"
-            dir_del_count["$parent"]=$(( cur_val + 1 ))
-          else
-            cur_val="${dir_kept_count["$parent"]:-0}"
-            dir_kept_count["$parent"]=$(( cur_val + 1 ))
-          fi
-          ;;
-        d)
-          p_real="${mid_dir_real%/}${fpath#"$mid_dir"}"
-          kept_cnt="${dir_kept_count["$fpath"]:-0}"
-          del_cnt="${dir_del_count["$fpath"]:-0}"
-          # 残存する子要素が 0 であり、かつ「削除対象を含んでいたため空になる」
-          # または「もともと空で本日更新されていない」ディレクトリを削除対象とする。
-          # レポート出力先とその祖先は、この後ファイルが作られるため残す。
-          # 読めないディレクトリは中身が分からないため、空とみなさない。
-          if ! is_protected_real_path "$p_real" &&
-            (( kept_cnt == 0 )) &&
-            { (( del_cnt > 0 )) || (( mtime_sec < TODAY_EPOCH )); } &&
-            ! directory_holds_saved_file "$fpath" "$p_real" &&
-            [[ -r "$fpath" && -x "$fpath" ]]; then
-            ALL_DEL_DIRS+=("$fpath")
-            mid_dirs=$(( mid_dirs + 1 ))
-            cur_val="${dir_del_count["$parent"]:-0}"
-            dir_del_count["$parent"]=$(( cur_val + 1 ))
-          else
-            cur_val="${dir_kept_count["$parent"]:-0}"
-            dir_kept_count["$parent"]=$(( cur_val + 1 ))
-          fi
-          ;;
-        *)
-          # FIFO / ソケット / デバイスファイル等は削除対象とせず残存扱いとする
-          cur_val="${dir_kept_count["$parent"]:-0}"
-          dir_kept_count["$parent"]=$(( cur_val + 1 ))
-          ;;
-      esac
-    done < "$RECORDS_FILE"
-  fi
-
-  SLOT_NONMID_FILE_COUNTS+=("$nonmid_files")
-  SLOT_MID_FILE_COUNTS+=("$mid_files")
-  SLOT_TOTAL_FILE_COUNTS+=("$(( nonmid_files + mid_files ))")
-  SLOT_DIR_COUNTS+=("$mid_dirs")
-}
-
-# ------------------------------------------------------------------------------
-# ディスク容量レポート文字列の取得
+# ディスク容量レポート文字列の取得 (機械解析がロケールに依存しないよう C ロケールで実行)
 # ------------------------------------------------------------------------------
 capture_disk_usage() {
   local label="$1"
@@ -839,10 +1044,10 @@ capture_disk_usage() {
   local du_out=""
   local du_rc=0
 
-  df_out="$(df -hP -- "$BASE_DIR" 2>&1)" || true
+  df_out="$(LC_ALL=C df -hP -- "$BASE_DIR" 2>&1)" || true
   # -D はコマンドライン引数のシンボリックリンクだけを辿る。
   # 付けないと、ベース自体がリンクのとき使用量はリンク自身の 0 バイトになる。
-  du_out="$(du -sh -D -- "$BASE_DIR" 2>/dev/null)" || du_rc=$?
+  du_out="$(LC_ALL=C du -sh -D -- "$BASE_DIR" 2>/dev/null)" || du_rc=$?
 
   printf '[%s]\n' "$label"
   printf '%s\n' "--- ファイルシステム容量 (df -hP) ---"
@@ -877,18 +1082,29 @@ repeat_char() {
 # bash の printf の %-*s はバイト数で詰めるため、日本語を含むと列がずれる。
 # ------------------------------------------------------------------------------
 display_width() {
+  # LC_ALL=C 下では ${#s} がバイト数になり日本語が 3 倍に誤算されるため UTF-8 で数える
+  local LC_ALL=C.UTF-8
   local s="$1"
   local ascii="${s//[![:ascii:]]/}"
   DISPLAY_WIDTH=$(( ${#ascii} + 2 * (${#s} - ${#ascii}) ))
 }
 
-# 表示幅 width まで空白で埋めて出力する
+# 表示幅 width まで右側に空白を埋めて出力する (左寄せ)
 print_padded() {
   local s="$1"
   local width="$2"
   display_width "$s"
   printf '%s' "$s"
   repeat_char ' ' $(( width - DISPLAY_WIDTH ))
+}
+
+# 表示幅 width まで左側に空白を埋めて出力する (右寄せ)
+print_right_padded() {
+  local s="$1"
+  local width="$2"
+  display_width "$s"
+  repeat_char ' ' $(( width - DISPLAY_WIDTH ))
+  printf '%s' "$s"
 }
 
 # ------------------------------------------------------------------------------
@@ -899,6 +1115,8 @@ format_service_summary() {
   local total_files=0 total_nonmid=0 total_mid=0 total_dirs=0
   local status_note=""
   local path_col_w=36
+  local w_total=14 w_nonmid=14 w_mid=14 w_dirs=25
+  local sep_w
 
   for (( i = 0; i < ${#SLOT_PATHS[@]}; i++ )); do
     display_width "${SLOT_PATHS[i]}"
@@ -907,26 +1125,39 @@ format_service_summary() {
     fi
   done
 
-  print_padded "対象ディレクトリ" "$path_col_w"
-  printf '  %s  %s  %s  %s\n' \
-    "  ファイル合計" "     (mid以外)" "     (mid配下)" "空ディレクトリ"
+  sep_w=$(( path_col_w + 2 + w_total + 2 + w_nonmid + 2 + w_mid + 2 + w_dirs ))
 
-  repeat_char '-' $(( path_col_w + 64 ))
+  print_padded "対象ディレクトリ" "$path_col_w"
+  printf '  '
+  print_right_padded "ファイル合計" "$w_total"
+  printf '  '
+  print_right_padded "(mid以外)" "$w_nonmid"
+  printf '  '
+  print_right_padded "(mid配下)" "$w_mid"
+  printf '  '
+  print_right_padded "空になるディレクトリ(mid)" "$w_dirs"
+  printf '\n'
+
+  repeat_char '-' "$sep_w"
   printf '\n'
 
   for (( i = 0; i < ${#SLOT_PATHS[@]}; i++ )); do
     if (( SLOT_EXISTS[i] == 0 )); then
-      status_note=" [ディレクトリなし]"
+      case "${SLOT_BLOCK_REASON[i]:-}" in
+        xdev) status_note=" [別FSのため未走査]" ;;
+        link) status_note=" [リンク異常のため未走査]" ;;
+        *)    status_note=" [ディレクトリなし]" ;;
+      esac
     else
       status_note=""
     fi
 
     print_padded "${SLOT_PATHS[i]}" "$path_col_w"
-    printf '  %11d 件  %11d 件  %11d 件  %11d 件%s\n' \
-      "${SLOT_TOTAL_FILE_COUNTS[i]}" \
-      "${SLOT_NONMID_FILE_COUNTS[i]}" \
-      "${SLOT_MID_FILE_COUNTS[i]}" \
-      "${SLOT_DIR_COUNTS[i]}" \
+    printf '  %*d 件  %*d 件  %*d 件  %*d 件%s\n' \
+      $(( w_total - 3 )) "${SLOT_TOTAL_FILE_COUNTS[i]}" \
+      $(( w_nonmid - 3 )) "${SLOT_NONMID_FILE_COUNTS[i]}" \
+      $(( w_mid - 3 )) "${SLOT_MID_FILE_COUNTS[i]}" \
+      $(( w_dirs - 3 )) "${SLOT_DIR_COUNTS[i]}" \
       "$status_note"
 
     total_files=$(( total_files + SLOT_TOTAL_FILE_COUNTS[i] ))
@@ -935,12 +1166,15 @@ format_service_summary() {
     total_dirs=$(( total_dirs + SLOT_DIR_COUNTS[i] ))
   done
 
-  repeat_char '-' $(( path_col_w + 64 ))
+  repeat_char '-' "$sep_w"
   printf '\n'
 
   print_padded "合計" "$path_col_w"
-  printf '  %11d 件  %11d 件  %11d 件  %11d 件\n' \
-    "$total_files" "$total_nonmid" "$total_mid" "$total_dirs"
+  printf '  %*d 件  %*d 件  %*d 件  %*d 件\n' \
+    $(( w_total - 3 )) "$total_files" \
+    $(( w_nonmid - 3 )) "$total_nonmid" \
+    $(( w_mid - 3 )) "$total_mid" \
+    $(( w_dirs - 3 )) "$total_dirs"
 }
 
 # ------------------------------------------------------------------------------
@@ -1000,16 +1234,16 @@ human_bytes() {
 }
 
 # ------------------------------------------------------------------------------
-# ベースディレクトリ配下の構造と見かけサイズを収集する (シンボリックリンクは辿らない)
+# ベースディレクトリ配下の構造・サイズ収集と削除対象スキャンを 1 回の走査で行う
+# (シンボリックリンクはベース・構造パス上のリンクのみ辿り、それより深いリンクは辿らない)
 # ディレクトリサイズは、配下のファイルとシンボリックリンクの見かけバイト数 (%s) の合計。
 # ディレクトリ自身のメタデータサイズは合計に含めない (coreutils の du の版差に依存しない)。
 #
-# find -depth (子が親より先) で 1 回だけ全深度を走査し、子の合計を親へ積み上げる。
-# 深さ制限は構造一覧の行だけに効き、サイズは常に全深度から求める。
-# 構造行は「パスの / を \x01 に置き換えたキー」で並べ替え、親の直後に子が続く順にする
-# (単純なバイト順だと app.log や app-old が app と app/x の間に入る)。
+# find -xdev -depth (子が親より先) で全深度を走査し、子の合計を親へ積み上げると同時に、
+# 8 サービス配下の削除対象ファイル・mid 配下の空ディレクトリを NUL 区切りファイルへ書く。
+# 深さ制限は構造一覧の行とサービス別件数だけに効き、サイズと削除判定は常に全深度で行う。
 # ------------------------------------------------------------------------------
-collect_size_inventory() {
+collect_inventory_and_scan() {
   # 件数に比例する処理なので C ロケールにする (base_len もバイト数で数え、
   # ${fpath:base_len+1} の切り出しと単位をそろえる)
   local LC_ALL=C
@@ -1018,159 +1252,590 @@ collect_size_inventory() {
   INV_ENTRY_COUNT=0
   INV_ROWS_FILE="${WORK_DIR}/inventory.sorted"
 
+  SLOT_LABELS=()
+  SLOT_PATHS=()
+  SLOT_EXISTS=()
+  SLOT_BLOCK_REASON=()
+  SLOT_NONMID_FILE_COUNTS=()
+  SLOT_MID_FILE_COUNTS=()
+  SLOT_TOTAL_FILE_COUNTS=()
+  SLOT_DIR_COUNTS=()
+
+  DEL_FILES_NUL="${WORK_DIR}/del_files.0"
+  DEL_DIRS_NUL="${WORK_DIR}/del_dirs.0"
+  : > "$DEL_FILES_NUL"
+  : > "$DEL_DIRS_NUL"
+  TOTAL_DEL_FILES=0
+  TOTAL_DEL_DIRS=0
+
   local base_prefix="${BASE_DIR%/}"
   local base_len=${#base_prefix}
-  local raw="${WORK_DIR}/inventory.0"
   local rows="${WORK_DIR}/inventory.rows"
-  # 1 件につき 2 つの NUL 区切りフィールド: 「種別 TAB サイズ TAB 深さ TAB 更新日時 TAB パス」と「リンク先」
-  local fmt='%y\t%s\t%d\t%TY-%Tm-%Td %TH:%TM:%TS\t%p\0%l\0'
+  # 1 件につき 2 つの NUL 区切りフィールド:
+  # 「種別 TAB サイズ TAB 深さ TAB デバイス TAB エポック時刻 TAB 更新日時 TAB パス」と「リンク先」
+  local fmt='%y\t%s\t%d\t%D\t%T@\t%TY-%Tm-%Td %TH:%TM:%TS\t%p\0%l\0'
 
   local -A slot_of=()
   local -a slot_tier=() slot_service=() slot_prefix=() slot_bytes=()
   local -a slot_files=() slot_dirs=() slot_links=() slot_others=()
-  local tier service slot_count=0
+  local -a slot_service_real=() slot_mid_prefix=() slot_mid_real=() slot_mid_valid=()
+  local -a slot_mid_unreadable=() slot_nonmid_unreadable=()
+  local tier service svc_dir mid_dir slot_count=0
   for tier in "${TIERS[@]}"; do
     for service in "${ECS_SERVICES[@]}"; do
+      svc_dir="${base_prefix}/${tier}/logs/${service}"
+      mid_dir="${svc_dir}/mid"
       slot_of["${tier}/${service}"]=$slot_count
       slot_tier[slot_count]="$tier"
       slot_service[slot_count]="$service"
-      slot_prefix[slot_count]="${base_prefix}/${tier}/logs/${service}"
+      slot_prefix[slot_count]="$svc_dir"
+      slot_mid_prefix[slot_count]="$mid_dir"
       slot_bytes[slot_count]=0
       slot_files[slot_count]=0
       slot_dirs[slot_count]=0
       slot_links[slot_count]=0
       slot_others[slot_count]=0
+      slot_mid_unreadable[slot_count]=0
+      slot_nonmid_unreadable[slot_count]=0
+
+      SLOT_LABELS+=("${tier}/${service}")
+      SLOT_PATHS+=("$svc_dir")
+      SLOT_NONMID_FILE_COUNTS+=(0)
+      SLOT_MID_FILE_COUNTS+=(0)
+      SLOT_TOTAL_FILE_COUNTS+=(0)
+      SLOT_DIR_COUNTS+=(0)
+
+      if [[ -z "${BLOCKED_STRUCT_PATHS["$svc_dir"]+x}" && -d "$svc_dir" ]]; then
+        SLOT_EXISTS+=(1)
+        SLOT_BLOCK_REASON+=("")
+        slot_service_real[slot_count]="$(readlink -f -- "$svc_dir")"
+        if [[ ! -r "$svc_dir" || ! -x "$svc_dir" ]]; then
+          slot_nonmid_unreadable[slot_count]=1
+        fi
+        if [[ -z "${BLOCKED_STRUCT_PATHS["$mid_dir"]+x}" && -d "$mid_dir" ]]; then
+          slot_mid_valid[slot_count]=1
+          slot_mid_real[slot_count]="$(readlink -f -- "$mid_dir")"
+          if [[ ! -r "$mid_dir" || ! -x "$mid_dir" ]]; then
+            slot_mid_unreadable[slot_count]=1
+          fi
+        else
+          slot_mid_valid[slot_count]=0
+          slot_mid_real[slot_count]=""
+        fi
+      else
+        SLOT_EXISTS+=(0)
+        SLOT_BLOCK_REASON+=("${BLOCKED_STRUCT_PATHS["$svc_dir"]:-}")
+        slot_service_real[slot_count]=""
+        slot_mid_valid[slot_count]=0
+        slot_mid_real[slot_count]=""
+      fi
       slot_count=$(( slot_count + 1 ))
     done
   done
 
-  progress "$(printf 'ディレクトリ構造の取得を開始します (深さ: %s)。' "${INVENTORY_MAX_DEPTH:-無制限}")"
-  local find_rc=0
-  run_with_record_progress "$raw" 2 'ディレクトリ構造を取得中' \
-    env LC_ALL="$ORIGINAL_LC_ALL" find -H "$BASE_DIR" -depth -printf "$fmt" || find_rc=$?
-  if (( find_rc != 0 )); then
-    warn "ディレクトリ構造の取得中にエラーが発生しました (exit=${find_rc}): ${BASE_DIR}"
+  # 走査対象: 構造パス上のシンボリックリンク (深い順) のあと、最後に BASE_DIR 自身
+  local -a walk_roots=() walk_offsets=()
+  local wi
+  for (( wi = 0; wi < ${#STRUCT_WALK_ROOTS[@]}; wi++ )); do
+    walk_roots+=("${STRUCT_WALK_ROOTS[wi]}")
+    walk_offsets+=("${STRUCT_WALK_OFFSETS[wi]}")
+  done
+  walk_roots+=("$BASE_DIR")
+  walk_offsets+=(0)
+
+  local work_real=""
+  if [[ -n "${WORK_DIR:-}" ]]; then
+    work_real="$(readlink -f -- "$WORK_DIR" 2>/dev/null || true)"
   fi
 
-  local total_entries=0
-  if [[ -s "$raw" ]]; then
-    total_entries=$(( $(tr -cd '\0' < "$raw" | wc -c) / 2 ))
-  fi
-  progress "$(printf 'ディレクトリ構造の取得が完了しました: %d 件。ファイルとシンボリックリンクのサイズを集計します。' "$total_entries")"
-  prepare_records "$raw"
+  progress "$(printf 'ディレクトリ構造の取得を開始します (削除対象のスキャンを同時実行 / 深さ: %s)。' "${INVENTORY_MAX_DEPTH:-無制限}")"
+  local -a walk_raws=() walk_devs=()
+  local total_entries=0 any_find_rc=0 base_find_rc=0
+  local walk_root depth_offset raw walk_dev walk_real w_logical w_glob w_raw_glob find_rc entries_in_walk
+  local -a find_cmd=()
 
-  local -A agg=()
-  local rec ltarget ftype rest fsize fdepth fmtime fpath parent
-  local kind aggregate contrib etier eservice epath elink rel top rest_rel svc_name slot
-  local count=0 emitted=0 start_seconds=$SECONDS last_progress=$SECONDS
-  local max_depth="$INVENTORY_MAX_DEPTH"
+  for (( wi = 0; wi < ${#walk_roots[@]}; wi++ )); do
+    walk_root="${walk_roots[wi]}"
+    depth_offset="${walk_offsets[wi]}"
+    raw="${WORK_DIR}/inventory.${wi}.0"
+    walk_raws+=("$raw")
+    walk_dev="$(find -H "$walk_root" -maxdepth 0 -printf '%D' 2>/dev/null || true)"
+    walk_devs+=("$walk_dev")
 
-  while IFS= read -r -d "$RECORDS_DELIM" rec && IFS= read -r -d "$RECORDS_DELIM" ltarget; do
-    count=$(( count + 1 ))
-    if (( (count & 4095) == 0 && SECONDS - last_progress >= PROGRESS_INTERVAL )); then
-      progress "$(printf 'ファイルとシンボリックリンクのサイズを集計中: %d / %d 件 (経過 %d 秒)' "$count" "$total_entries" "$(( SECONDS - start_seconds ))")"
-      last_progress=$SECONDS
+    find_cmd=(find -H "$walk_root" -xdev)
+    if (( depth_offset > 0 )); then
+      find_cmd+=(-mindepth 1)
     fi
+    find_cmd+=(-depth)
 
-    # %y は 1 文字。続く数値と日時に TAB は含まれず、パスは最後なので TAB を含んでもよい
-    ftype="${rec:0:1}"
-    rest="${rec:2}"
-    fsize="${rest%%$'\t'*}"
-    rest="${rest#*$'\t'}"
-    fdepth="${rest%%$'\t'*}"
-    rest="${rest#*$'\t'}"
-    fmtime="${rest%%$'\t'*}"
-    fpath="${rest#*$'\t'}"
-    fmtime="${fmtime%%.*}"
-
-    if [[ -z "$fpath" || -z "$fsize" || "$fsize" == *[!0-9]* || -z "$fdepth" || "$fdepth" == *[!0-9]* ]]; then
-      warn "サイズ値が不正なためインベントリからスキップしました: ${fpath:-"(空)"}"
-      continue
-    fi
-
-    # contrib は親ディレクトリのサイズへ足す値。ファイルとリンクは自身のサイズ、
-    # ディレクトリは配下の合計。FIFO などその他は足さない。
-    case "$ftype" in
-      d) kind='D'; aggregate="${agg["$fpath"]:-0}"; contrib="$aggregate" ;;
-      f) kind='F'; aggregate="$fsize"; contrib="$fsize" ;;
-      l) kind='L'; aggregate="$fsize"; contrib="$fsize" ;;
-      *) kind='O'; aggregate="$fsize"; contrib=0 ;;
-    esac
-    if (( fdepth > 0 )); then
-      parent="${fpath%/*}"
-      if [[ -z "$parent" ]]; then
-        parent="/"
-      fi
-      agg["$parent"]=$(( ${agg["$parent"]:-0} + contrib ))
-    fi
-
-    # 所属する ECS サービス (<base>/<tier>/logs/<service>/...) を判定する
-    etier='-'
-    eservice='-'
-    slot=''
-    if (( fdepth >= 3 )); then
-      rel="${fpath:base_len+1}"
-      top="${rel%%/*}"
-      rest_rel="${rel#*/}"
-      if [[ "$rest_rel" == logs/* ]]; then
-        svc_name="${rest_rel#logs/}"
-        svc_name="${svc_name%%/*}"
-        slot="${slot_of["${top}/${svc_name}"]-}"
-        if [[ -n "$slot" ]]; then
-          etier="$top"
-          eservice="$svc_name"
-          if (( fdepth == 3 )); then
-            slot_bytes[slot]=$contrib
-          fi
+    # 作業ディレクトリがベース配下にある場合は構造一覧・削除対象から除外する (-depth では -prune が無効なため ! -path を使う)
+    if [[ -n "$work_real" ]]; then
+      walk_real="$(readlink -f -- "$walk_root" 2>/dev/null || true)"
+      if [[ -n "$walk_real" ]] && path_is_within "$work_real" "$walk_real"; then
+        w_logical="${walk_root%/}${work_real#"${walk_real%/}"}"
+        w_glob="$(escape_find_pattern "$w_logical")"
+        find_cmd+=(! -path "$w_glob" ! -path "${w_glob}/*")
+        if [[ "$WORK_DIR" != "$w_logical" ]] && path_is_within "$WORK_DIR" "$walk_root"; then
+          w_raw_glob="$(escape_find_pattern "$WORK_DIR")"
+          find_cmd+=(! -path "$w_raw_glob" ! -path "${w_raw_glob}/*")
         fi
       fi
     fi
 
-    # 深さ制限は構造一覧の行とサービス別の件数にだけ効く
-    if [[ -n "$max_depth" ]] && (( fdepth > max_depth )); then
-      continue
+    find_cmd+=(-printf "$fmt")
+    find_rc=0
+    run_with_record_progress "$raw" 2 'ディレクトリ構造を取得中' \
+      env LC_ALL="$ORIGINAL_LC_ALL" LC_NUMERIC=C "${find_cmd[@]}" || find_rc=$?
+    if (( find_rc != 0 )); then
+      any_find_rc=$find_rc
+      if (( depth_offset == 0 )); then
+        base_find_rc=$find_rc
+      fi
     fi
+    entries_in_walk=0
+    if [[ -s "$raw" ]]; then
+      entries_in_walk=$(( $(tr -cd '\0' < "$raw" | wc -c) / 2 ))
+    fi
+    total_entries=$(( total_entries + entries_in_walk ))
+  done
 
-    epath="$fpath"
-    if [[ "$epath" == *["$TSV_SPECIAL_CHARS"]* ]]; then
-      epath="${epath//\\/\\\\}"
-      epath="${epath//$'\t'/\\t}"
-      epath="${epath//$'\n'/\\n}"
-      epath="${epath//$'\r'/\\r}"
-    fi
-    elink="$ltarget"
-    if [[ -n "$elink" && "$elink" == *["$TSV_SPECIAL_CHARS"]* ]]; then
-      elink="${elink//\\/\\\\}"
-      elink="${elink//$'\t'/\\t}"
-      elink="${elink//$'\n'/\\n}"
-      elink="${elink//$'\r'/\\r}"
-    fi
-    printf 'E\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\n' \
-      "$etier" "$eservice" "$kind" "$epath" "$elink" "$fsize" "$aggregate" "$fmtime" "$fdepth"
-    emitted=$(( emitted + 1 ))
+  progress "$(printf 'ディレクトリ構造の取得が完了しました: %d 件。ファイルとシンボリックリンクのサイズを集計します。' "$total_entries")"
 
-    if [[ -n "$slot" ]]; then
-      case "$kind" in
-        F) slot_files[slot]=$(( slot_files[slot] + 1 )) ;;
-        D) slot_dirs[slot]=$(( slot_dirs[slot] + 1 )) ;;
-        L) slot_links[slot]=$(( slot_links[slot] + 1 )) ;;
-        *) slot_others[slot]=$(( slot_others[slot] + 1 )) ;;
-      esac
+  local -A agg=()
+  local -A dir_kept_count=()
+  local -A dir_del_count=()
+  local -A parent_prot_cache=()
+  local rec ltarget ftype rest fsize fdepth fdev ftepoch fmtime fpath parent
+  local kind aggregate contrib etier eservice epath elink rel top rest_rel svc_name slot
+  local mtime_sec p_real p_parent_real parent_prot kept_cnt del_cnt is_xdev
+  local in_mid=0
+  # find -depth は同一ディレクトリ内の兄弟を連続して出力するため、直前親をキャッシュして
+  # 連想配列への参照・パス分割・保護ツリー探索の反復を大幅に削減する
+  local last_parent="" last_parent_agg=0 last_parent_del=0 last_parent_kept=0
+  local last_parent_slot="" last_parent_etier="-" last_parent_eservice="-"
+  local last_parent_in_mid=0 last_parent_prot=0 last_parent_prot_known=0
+  local count=0 emitted=0 start_seconds=$SECONDS last_progress=$SECONDS
+  local max_depth="$INVENTORY_MAX_DEPTH"
+  local walk_file walk_delim
+  local has_followed_links=0
+  if (( ${#FOLLOWED_STRUCT_LINKS[@]} > 0 )); then
+    has_followed_links=1
+  fi
+  local has_exact_prot=${#PROTECTED_EXACT[@]}
+  local has_tree_prot=${#PROTECTED_TREE_SET[@]}
+  local -a del_file_buf=() del_dir_buf=()
+  local fd_del_files fd_del_dirs
+
+  exec {fd_del_files}>"$DEL_FILES_NUL"
+  exec {fd_del_dirs}>"$DEL_DIRS_NUL"
+
+  for (( wi = 0; wi < ${#walk_roots[@]}; wi++ )); do
+    raw="${walk_raws[wi]}"
+    depth_offset="${walk_offsets[wi]}"
+    walk_dev="${walk_devs[wi]}"
+    prepare_records "$raw"
+    walk_file="$RECORDS_FILE"
+    walk_delim="$RECORDS_DELIM"
+    last_parent=""
+    last_parent_agg=0
+    last_parent_del=0
+    last_parent_kept=0
+    last_parent_slot=""
+    last_parent_etier="-"
+    last_parent_eservice="-"
+    last_parent_in_mid=0
+    last_parent_prot=0
+    last_parent_prot_known=0
+
+    while IFS= read -r -d "$walk_delim" rec && IFS= read -r -d "$walk_delim" ltarget; do
+      count=$(( count + 1 ))
+      if (( (count & 4095) == 0 && SECONDS - last_progress >= PROGRESS_INTERVAL )); then
+        progress "$(printf 'ファイルとシンボリックリンクのサイズを集計中: %d / %d 件 (経過 %d 秒)' "$count" "$total_entries" "$(( SECONDS - start_seconds ))")"
+        last_progress=$SECONDS
+      fi
+
+      # %y は 1 文字。続く数値・デバイス・時刻に TAB は含まれず、パスは最後なので TAB を含んでもよい
+      ftype="${rec:0:1}"
+      rest="${rec:2}"
+      fsize="${rest%%$'\t'*}"
+      rest="${rest#*$'\t'}"
+      fdepth="${rest%%$'\t'*}"
+      rest="${rest#*$'\t'}"
+      fdev="${rest%%$'\t'*}"
+      rest="${rest#*$'\t'}"
+      ftepoch="${rest%%$'\t'*}"
+      rest="${rest#*$'\t'}"
+      fmtime="${rest%%$'\t'*}"
+      fpath="${rest#*$'\t'}"
+      fmtime="${fmtime%%.*}"
+
+      if [[ -z "$fpath" || -z "$fsize" || "$fsize" == *[!0-9]* || -z "$fdepth" || "$fdepth" == *[!0-9]* ]]; then
+        warn "サイズ値が不正なためインベントリからスキップしました: ${fpath:-"(空)"}"
+        continue
+      fi
+
+      fdepth=$(( fdepth + depth_offset ))
+      mtime_sec="${ftepoch%%[.,]*}"
+
+      if (( fdepth > 0 )); then
+        parent="${fpath%/*}"
+        [[ -n "$parent" ]] || parent="/"
+      else
+        parent=""
+      fi
+
+      # 親ディレクトリが変わったときだけキャッシュを書き戻し、新しい親の所属を 1 回だけ計算する
+      if [[ "$parent" != "$last_parent" ]]; then
+        if [[ -n "$last_parent" ]]; then
+          if (( last_parent_agg > 0 )); then
+            agg["$last_parent"]=$(( ${agg["$last_parent"]:-0} + last_parent_agg ))
+          fi
+          if (( last_parent_del > 0 )); then
+            dir_del_count["$last_parent"]=$(( ${dir_del_count["$last_parent"]:-0} + last_parent_del ))
+          fi
+          if (( last_parent_kept > 0 )); then
+            dir_kept_count["$last_parent"]=$(( ${dir_kept_count["$last_parent"]:-0} + last_parent_kept ))
+          fi
+        fi
+        last_parent="$parent"
+        last_parent_agg=0
+        last_parent_del=0
+        last_parent_kept=0
+        last_parent_slot=""
+        last_parent_etier="-"
+        last_parent_eservice="-"
+        last_parent_in_mid=0
+        last_parent_prot=0
+        last_parent_prot_known=0
+
+        if (( fdepth >= 4 )); then
+          rel="${parent:base_len+1}"
+          top="${rel%%/*}"
+          rest_rel="${rel#*/}"
+          if [[ "$rest_rel" == logs/* ]]; then
+            svc_name="${rest_rel#logs/}"
+            svc_name="${svc_name%%/*}"
+            last_parent_slot="${slot_of["${top}/${svc_name}"]-}"
+            if [[ -n "$last_parent_slot" ]]; then
+              last_parent_etier="$top"
+              last_parent_eservice="$svc_name"
+              if (( SLOT_EXISTS[last_parent_slot] == 1 && slot_mid_valid[last_parent_slot] == 1 )); then
+                if [[ "$parent" == "${slot_mid_prefix[last_parent_slot]}" || "$parent" == "${slot_mid_prefix[last_parent_slot]}/"* ]]; then
+                  last_parent_in_mid=1
+                fi
+              fi
+            fi
+          fi
+        fi
+      fi
+
+      # 別ファイルシステムのマウント境界を検出 (-xdev により配下へは降りない)
+      is_xdev=0
+      if [[ -n "$walk_dev" && "$fdev" != "$walk_dev" ]]; then
+        if (( has_followed_links == 0 )) || [[ -z "${FOLLOWED_STRUCT_LINKS["$fpath"]+x}" ]]; then
+          is_xdev=1
+          if [[ -z "${BLOCKED_STRUCT_PATHS["$fpath"]+x}" ]]; then
+            XDEV_SKIPPED_COUNT=$(( XDEV_SKIPPED_COUNT + 1 ))
+            if [[ -z "$XDEV_FIRST_PATH" ]]; then
+              XDEV_FIRST_PATH="$fpath"
+            fi
+          fi
+        fi
+      fi
+
+      # contrib は親ディレクトリのサイズへ足す値。ファイルとリンクは自身のサイズ、
+      # ディレクトリ (および辿った構造パス上のリンク) は配下の合計。FIFO などその他は足さない。
+      if (( has_followed_links == 1 )) && [[ "$ftype" == "l" && -n "${FOLLOWED_STRUCT_LINKS["$fpath"]+x}" ]]; then
+        kind='D'
+        aggregate="${agg["$fpath"]:-0}"
+        contrib="$aggregate"
+      else
+        case "$ftype" in
+          d) kind='D'; aggregate="${agg["$fpath"]:-0}"; contrib="$aggregate" ;;
+          f) kind='F'; aggregate="$fsize"; contrib="$fsize" ;;
+          l) kind='L'; aggregate="$fsize"; contrib="$fsize" ;;
+          *) kind='O'; aggregate="$fsize"; contrib=0 ;;
+        esac
+      fi
+      if (( fdepth > 0 )); then
+        last_parent_agg=$(( last_parent_agg + contrib ))
+      fi
+
+      # 所属する ECS サービス (<base>/<tier>/logs/<service>/...) を決定する
+      if (( fdepth >= 4 )); then
+        slot="$last_parent_slot"
+        etier="$last_parent_etier"
+        eservice="$last_parent_eservice"
+        in_mid=$last_parent_in_mid
+      elif (( fdepth == 3 )); then
+        etier='-'
+        eservice='-'
+        slot=''
+        in_mid=0
+        rel="${fpath:base_len+1}"
+        top="${rel%%/*}"
+        rest_rel="${rel#*/}"
+        if [[ "$rest_rel" == logs/* ]]; then
+          svc_name="${rest_rel#logs/}"
+          svc_name="${svc_name%%/*}"
+          slot="${slot_of["${top}/${svc_name}"]-}"
+          if [[ -n "$slot" ]]; then
+            etier="$top"
+            eservice="$svc_name"
+            if (( SLOT_EXISTS[slot] == 1 )); then
+              slot_bytes[slot]=$contrib
+            fi
+          fi
+        fi
+      else
+        etier='-'
+        eservice='-'
+        slot=''
+        in_mid=0
+      fi
+
+      # 削除対象の判定 (全深度で実行。深さ制限は受けない)
+      if [[ -n "$slot" ]] && (( fdepth >= 4 && SLOT_EXISTS[slot] == 1 )); then
+        if (( in_mid == 1 )); then
+          # mid 配下 (ボトムアップ判定)
+          if (( is_xdev == 1 )); then
+            last_parent_kept=$(( last_parent_kept + 1 ))
+          else
+            case "$ftype" in
+              f|l)
+                if (( mtime_sec < TODAY_EPOCH )); then
+                  if (( last_parent_prot_known == 0 )); then
+                    if (( PROTECT_ALL == 1 )); then
+                      last_parent_prot=1
+                    elif (( has_tree_prot > 0 )); then
+                      p_parent_real="${slot_mid_real[slot]%/}${parent#"${slot_mid_prefix[slot]}"}"
+                      if [[ -n "${parent_prot_cache["$p_parent_real"]+x}" ]]; then
+                        last_parent_prot="${parent_prot_cache["$p_parent_real"]}"
+                      else
+                        if is_protected_real_path "$p_parent_real"; then
+                          last_parent_prot=1
+                        else
+                          last_parent_prot=0
+                        fi
+                        parent_prot_cache["$p_parent_real"]=$last_parent_prot
+                      fi
+                    else
+                      last_parent_prot=0
+                    fi
+                    last_parent_prot_known=1
+                  fi
+                  parent_prot=$last_parent_prot
+                  if (( parent_prot == 0 && (has_exact_prot > 0 || has_tree_prot > 0) )); then
+                    p_real="${slot_mid_real[slot]%/}${fpath#"${slot_mid_prefix[slot]}"}"
+                    if (( has_exact_prot > 0 )) && [[ -n "${PROTECTED_EXACT["$p_real"]+x}" ]]; then
+                      parent_prot=1
+                    elif (( has_tree_prot > 0 )) && [[ -n "${PROTECTED_TREE_SET["$p_real"]+x}" ]]; then
+                      parent_prot=1
+                    fi
+                  fi
+                  if (( parent_prot == 0 )); then
+                    del_file_buf+=("$fpath")
+                    if (( ${#del_file_buf[@]} >= 512 )); then
+                      printf '%s\0' "${del_file_buf[@]}" >&"$fd_del_files"
+                      del_file_buf=()
+                    fi
+                    TOTAL_DEL_FILES=$(( TOTAL_DEL_FILES + 1 ))
+                    SLOT_MID_FILE_COUNTS[slot]=$(( SLOT_MID_FILE_COUNTS[slot] + 1 ))
+                    last_parent_del=$(( last_parent_del + 1 ))
+                  else
+                    last_parent_kept=$(( last_parent_kept + 1 ))
+                  fi
+                else
+                  last_parent_kept=$(( last_parent_kept + 1 ))
+                fi
+                ;;
+              d)
+                p_real="${slot_mid_real[slot]%/}${fpath#"${slot_mid_prefix[slot]}"}"
+                kept_cnt="${dir_kept_count["$fpath"]:-0}"
+                del_cnt="${dir_del_count["$fpath"]:-0}"
+                if [[ ! -r "$fpath" || ! -x "$fpath" ]]; then
+                  slot_mid_unreadable[slot]=1
+                  last_parent_kept=$(( last_parent_kept + 1 ))
+                elif ! is_protected_real_path "$p_real" &&
+                  (( kept_cnt == 0 )) &&
+                  { (( del_cnt > 0 )) || (( mtime_sec < TODAY_EPOCH )); } &&
+                  ! directory_holds_saved_file "$fpath" "$p_real"; then
+                  del_dir_buf+=("$fpath")
+                  if (( ${#del_dir_buf[@]} >= 512 )); then
+                    printf '%s\0' "${del_dir_buf[@]}" >&"$fd_del_dirs"
+                    del_dir_buf=()
+                  fi
+                  TOTAL_DEL_DIRS=$(( TOTAL_DEL_DIRS + 1 ))
+                  SLOT_DIR_COUNTS[slot]=$(( SLOT_DIR_COUNTS[slot] + 1 ))
+                  last_parent_del=$(( last_parent_del + 1 ))
+                else
+                  last_parent_kept=$(( last_parent_kept + 1 ))
+                fi
+                ;;
+              *)
+                # FIFO / ソケット / デバイスファイル等は削除対象とせず残存扱いとする
+                last_parent_kept=$(( last_parent_kept + 1 ))
+                ;;
+            esac
+          fi
+        elif (( fdepth == 4 )) && [[ "$fpath" == "${slot_mid_prefix[slot]}" ]] &&
+          { (( slot_mid_valid[slot] == 1 )) || [[ -n "${BLOCKED_STRUCT_PATHS["$fpath"]+x}" ]]; }; then
+          # mid ディレクトリ自身 (および異常/別FSでブロックされた mid リンク) は削除対象にしない
+          :
+        elif (( is_xdev == 0 )); then
+          # mid 配下を除くサービス配下 (ファイルとリンクのみ削除、ディレクトリは残す)
+          case "$ftype" in
+            f|l)
+              if (( mtime_sec < TODAY_EPOCH )); then
+                if (( last_parent_prot_known == 0 )); then
+                  if (( PROTECT_ALL == 1 )); then
+                    last_parent_prot=1
+                  elif (( has_tree_prot > 0 )); then
+                    p_parent_real="${slot_service_real[slot]%/}${parent#"${slot_prefix[slot]}"}"
+                    if [[ -n "${parent_prot_cache["$p_parent_real"]+x}" ]]; then
+                      last_parent_prot="${parent_prot_cache["$p_parent_real"]}"
+                    else
+                      if is_protected_real_path "$p_parent_real"; then
+                        last_parent_prot=1
+                      else
+                        last_parent_prot=0
+                      fi
+                      parent_prot_cache["$p_parent_real"]=$last_parent_prot
+                    fi
+                  else
+                    last_parent_prot=0
+                  fi
+                  last_parent_prot_known=1
+                fi
+                parent_prot=$last_parent_prot
+                if (( parent_prot == 0 && (has_exact_prot > 0 || has_tree_prot > 0) )); then
+                  p_real="${slot_service_real[slot]%/}${fpath#"${slot_prefix[slot]}"}"
+                  if (( has_exact_prot > 0 )) && [[ -n "${PROTECTED_EXACT["$p_real"]+x}" ]]; then
+                    parent_prot=1
+                  elif (( has_tree_prot > 0 )) && [[ -n "${PROTECTED_TREE_SET["$p_real"]+x}" ]]; then
+                    parent_prot=1
+                  fi
+                fi
+                if (( parent_prot == 0 )); then
+                  del_file_buf+=("$fpath")
+                  if (( ${#del_file_buf[@]} >= 512 )); then
+                    printf '%s\0' "${del_file_buf[@]}" >&"$fd_del_files"
+                    del_file_buf=()
+                  fi
+                  TOTAL_DEL_FILES=$(( TOTAL_DEL_FILES + 1 ))
+                  SLOT_NONMID_FILE_COUNTS[slot]=$(( SLOT_NONMID_FILE_COUNTS[slot] + 1 ))
+                fi
+              fi
+              ;;
+            d)
+              if [[ ! -r "$fpath" || ! -x "$fpath" ]]; then
+                slot_nonmid_unreadable[slot]=1
+              fi
+              ;;
+          esac
+        fi
+      fi
+
+      # 深さ制限は構造一覧の行とサービス別の件数にだけ効く
+      if [[ -n "$max_depth" ]] && (( fdepth > max_depth )); then
+        continue
+      fi
+
+      epath="$fpath"
+      if [[ "$epath" == *["$TSV_SPECIAL_CHARS"]* ]]; then
+        epath="${epath//\\/\\\\}"
+        epath="${epath//$'\t'/\\t}"
+        epath="${epath//$'\n'/\\n}"
+        epath="${epath//$'\r'/\\r}"
+      fi
+      elink="$ltarget"
+      if [[ -n "$elink" && "$elink" == *["$TSV_SPECIAL_CHARS"]* ]]; then
+        elink="${elink//\\/\\\\}"
+        elink="${elink//$'\t'/\\t}"
+        elink="${elink//$'\n'/\\n}"
+        elink="${elink//$'\r'/\\r}"
+      fi
+      printf 'E\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\n' \
+        "$etier" "$eservice" "$kind" "$epath" "$elink" "$fsize" "$aggregate" "$fmtime" "$fdepth"
+      emitted=$(( emitted + 1 ))
+
+      if [[ -n "$slot" ]] && (( SLOT_EXISTS[slot] == 1 )); then
+        case "$kind" in
+          F) slot_files[slot]=$(( slot_files[slot] + 1 )) ;;
+          D) slot_dirs[slot]=$(( slot_dirs[slot] + 1 )) ;;
+          L) slot_links[slot]=$(( slot_links[slot] + 1 )) ;;
+          *) slot_others[slot]=$(( slot_others[slot] + 1 )) ;;
+        esac
+      fi
+    done < "$walk_file"
+
+    # 走査の最後に残った直前親キャッシュを反映する (構造リンク走査から親走査への引き継ぎに必須)
+    if [[ -n "$last_parent" ]]; then
+      if (( last_parent_agg > 0 )); then
+        agg["$last_parent"]=$(( ${agg["$last_parent"]:-0} + last_parent_agg ))
+      fi
+      if (( last_parent_del > 0 )); then
+        dir_del_count["$last_parent"]=$(( ${dir_del_count["$last_parent"]:-0} + last_parent_del ))
+      fi
+      if (( last_parent_kept > 0 )); then
+        dir_kept_count["$last_parent"]=$(( ${dir_kept_count["$last_parent"]:-0} + last_parent_kept ))
+      fi
     fi
-  done < "$RECORDS_FILE" > "$rows"
+    # 処理済みの中間ダンプを即座に解放し、/tmp ピーク使用量を抑える
+    rm -f -- "$raw" "${raw}.lf" 2>/dev/null || true
+  done > "$rows"
+
+  if (( ${#del_file_buf[@]} > 0 )); then
+    printf '%s\0' "${del_file_buf[@]}" >&"$fd_del_files"
+    del_file_buf=()
+  fi
+  if (( ${#del_dir_buf[@]} > 0 )); then
+    printf '%s\0' "${del_dir_buf[@]}" >&"$fd_del_dirs"
+    del_dir_buf=()
+  fi
+  exec {fd_del_files}>&-
+  exec {fd_del_dirs}>&-
   INV_ENTRY_COUNT=$emitted
 
-  # サービス別の行
-  local i exists_flag bytes status_text row human prefix_escaped
+  # 走査エラーの警告を出力
+  local i slot_warned=0
+  if (( any_find_rc != 0 )); then
+    for (( i = 0; i < slot_count; i++ )); do
+      if (( slot_mid_unreadable[i] == 1 )); then
+        warn "mid 配下のログ検索中にエラーが発生しました (exit=${any_find_rc}): ${slot_mid_prefix[i]}"
+        slot_warned=1
+      fi
+      if (( slot_nonmid_unreadable[i] == 1 )); then
+        warn "ログ検索中にエラーが発生しました (exit=${any_find_rc}): ${slot_prefix[i]}"
+        slot_warned=1
+      fi
+    done
+    if (( base_find_rc != 0 && slot_warned == 0 )); then
+      warn "ディレクトリ構造の取得中にエラーが発生しました (exit=${base_find_rc}): ${BASE_DIR}"
+    elif (( slot_warned == 0 )); then
+      warn "ディレクトリ構造の取得中にエラーが発生しました (exit=${any_find_rc}): ${BASE_DIR}"
+    fi
+  fi
+  if (( XDEV_SKIPPED_COUNT > 0 )); then
+    warn "別ファイルシステムのマウント境界が ${XDEV_SKIPPED_COUNT} 箇所あったため、その配下は走査していません (例: ${XDEV_FIRST_PATH})"
+  fi
+
+  # サービス別の集計と行
+  local exists_flag bytes status_text row human prefix_escaped
   for (( i = 0; i < slot_count; i++ )); do
-    if [[ -d "${slot_prefix[i]}" ]]; then
+    SLOT_TOTAL_FILE_COUNTS[i]=$(( SLOT_NONMID_FILE_COUNTS[i] + SLOT_MID_FILE_COUNTS[i] ))
+    if (( SLOT_EXISTS[i] == 1 )); then
       exists_flag=1
       bytes="${slot_bytes[i]}"
       status_text='存在'
     else
       exists_flag=0
       bytes=0
-      status_text='なし'
+      case "${SLOT_BLOCK_REASON[i]:-}" in
+        xdev) status_text='別FS(未走査)' ;;
+        link) status_text='リンク異常(未走査)' ;;
+        *)    status_text='なし' ;;
+      esac
     fi
     escape_tsv_value "${slot_prefix[i]}"
     prefix_escaped="$ESCAPED"
@@ -1181,7 +1846,7 @@ collect_size_inventory() {
     # 人が読めるサービス別サイズ (TSV マーカーの外)
     printf -v human '%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s' \
       "${slot_tier[i]}/${slot_service[i]}" "$status_text" "$bytes" "$(human_bytes "$bytes")" \
-      "${slot_files[i]}" "${slot_dirs[i]}" "${slot_links[i]}" "${slot_others[i]}" "${slot_prefix[i]}"
+      "${slot_files[i]}" "${slot_dirs[i]}" "${slot_links[i]}" "${slot_others[i]}" "$prefix_escaped"
     INV_SERVICE_ROWS_HUMAN+=("$human")
   done
 
@@ -1193,14 +1858,109 @@ collect_size_inventory() {
     warn "ディレクトリ構造の並べ替えに失敗しました。取得順のまま出力します"
     cp -- "$rows" "$INV_ROWS_FILE" || : > "$INV_ROWS_FILE"
   fi
+  rm -f -- "$rows" 2>/dev/null || true
   progress 'ディレクトリ構造の並べ替えが完了しました。'
 }
 
 # ------------------------------------------------------------------------------
-# 削除対象一覧ファイル出力 (上書き)
+# NUL 区切りパス一覧をソートして 1 パス 1 行 (TSV 規則でエスケープ) で書き出す
+# 特殊文字 (\ TAB LF CR) を含まない通常時は高速に tr で変換する
+# ------------------------------------------------------------------------------
+write_sorted_escaped_path_list() {
+  local LC_ALL=C
+  local nul_file="$1"
+  local total="$2"
+  if (( total == 0 )) || [[ ! -s "$nul_file" ]]; then
+    printf '%s\n' "(なし)"
+    return 0
+  fi
+  local special_cnt=0 lf_cnt=0
+  special_cnt="$(tr -cd '\\\t\n\r' < "$nul_file" | wc -c)" || special_cnt=1
+  if (( special_cnt == 0 )); then
+    sort -z < "$nul_file" | tr '\0' '\n'
+  else
+    lf_cnt="$(tr -cd '\n' < "$nul_file" | wc -c)" || lf_cnt=1
+    local p
+    if (( lf_cnt == 0 )); then
+      # 改行を含まない場合は改行区切りでバッファ一括読み取りする (1 バイト read を回避)
+      while IFS= read -r p; do
+        escape_tsv_value "$p"
+        printf '%s\n' "$ESCAPED"
+      done < <(sort -z < "$nul_file" | tr '\0' '\n')
+    else
+      while IFS= read -r -d '' p; do
+        escape_tsv_value "$p"
+        printf '%s\n' "$ESCAPED"
+      done < <(sort -z < "$nul_file")
+    fi
+  fi
+}
+
+# ------------------------------------------------------------------------------
+# 一時ファイルへ書き出したあと、出力先へ原子的に置き換える
+# mktemp は 0600 で作るため、umask に合わせた通常権限を付与してから mv -f する
+# ------------------------------------------------------------------------------
+apply_umask_file_mode() {
+  local target="$1"
+  local um mode
+  um="$(umask)"
+  printf -v mode '%04o' $(( 0666 & ~8#${um} ))
+  chmod "$mode" -- "$target" 2>/dev/null || true
+}
+
+replace_report_file_atomic() {
+  local tmp_file="$1"
+  apply_umask_file_mode "$tmp_file"
+  if ! mv -f -- "$tmp_file" "$OUTPUT_FILE"; then
+    return 1
+  fi
+  REPORT_TMP_FILE=""
+  return 0
+}
+
+# 既存の完成レポートを一時ファイルへコピーして標準入力の追記ブロックを足し、原子的に置き換える
+append_report_block_atomic() {
+  local block_file
+  if [[ -n "${WORK_DIR:-}" && -d "$WORK_DIR" ]]; then
+    block_file="${WORK_DIR}/append_block.tmp"
+  else
+    block_file="${OUTPUT_DIR%/}/.cleanup_block.$$"
+  fi
+  if ! cat > "$block_file"; then
+    rm -f -- "$block_file" 2>/dev/null || true
+    return 1
+  fi
+  local tmp=""
+  if ! tmp="$(mktemp "${OUTPUT_DIR%/}/.cleanup_report.tmp.XXXXXXXXXX")"; then
+    rm -f -- "$block_file" 2>/dev/null || true
+    return 1
+  fi
+  REPORT_TMP_FILE="$tmp"
+  if ! cat -- "$OUTPUT_FILE" "$block_file" > "$tmp"; then
+    rm -f -- "$tmp" "$block_file" 2>/dev/null || true
+    REPORT_TMP_FILE=""
+    return 1
+  fi
+  rm -f -- "$block_file" 2>/dev/null || true
+  if ! replace_report_file_atomic "$tmp"; then
+    rm -f -- "$tmp" 2>/dev/null || true
+    REPORT_TMP_FILE=""
+    return 1
+  fi
+  return 0
+}
+
+# ------------------------------------------------------------------------------
+# 削除対象一覧ファイル出力 (一時ファイルへ書いてから原子的に置き換え)
 # ------------------------------------------------------------------------------
 write_initial_report_file() {
   local disk_before="$1"
+  local tmp=""
+  if ! tmp="$(mktemp "${OUTPUT_DIR%/}/.cleanup_report.tmp.XXXXXXXXXX")"; then
+    err "レポート用の一時ファイルを作成できません: ${OUTPUT_DIR}"
+    exit 1
+  fi
+  REPORT_TMP_FILE="$tmp"
 
   {
     printf '%s\n' "$SEPARATOR_LINE"
@@ -1219,8 +1979,12 @@ write_initial_report_file() {
     printf '削除基準                : %s 00:00:00 より前に更新されたファイル\n' "$TODAY_STR"
     printf '除外ルール              : current シンボリックリンク自体は削除対象外\n'
     printf '                          current シンボリックリンクの指すディレクトリおよびその配下すべてを削除対象外\n'
-    printf '削除対象ファイル総数    : %d 件\n' "${#ALL_DEL_FILES[@]}"
-    printf '削除対象ディレクトリ総数: %d 件\n' "${#ALL_DEL_DIRS[@]}"
+    printf '対象範囲                : ベース配下の front/logs および back/logs の各 4 サービス (計 8 ディレクトリ) のみ\n'
+    printf '                          mid 以外は古いファイル・シンボリックリンクのみ削除し、ディレクトリは残します\n'
+    printf '                          mid 配下のみ、削除により空になるディレクトリおよび既存の古い空ディレクトリを削除します (mid 自身は残します)\n'
+    printf '                          FIFO・ソケット・デバイスファイルは残します。存在しないサービス行は [ディレクトリなし] (エラーではありません)\n'
+    printf '削除対象ファイル総数    : %d 件\n' "$TOTAL_DEL_FILES"
+    printf '削除対象ディレクトリ総数: %d 件\n' "$TOTAL_DEL_DIRS"
     printf 'スキャン警告件数        : %d\n' "$SCAN_WARNINGS"
     printf '\n'
 
@@ -1228,7 +1992,8 @@ write_initial_report_file() {
       printf '%s\n' "[スキャン警告詳細]"
       local wmsg
       for wmsg in "${WARN_MESSAGES[@]}"; do
-        printf '  %s\n' "$wmsg"
+        escape_tsv_value "$wmsg"
+        printf '  %s\n' "$ESCAPED"
       done
       printf '\n'
     fi
@@ -1237,19 +2002,41 @@ write_initial_report_file() {
     if (( ${#CURRENT_LINK_RECORDS[@]} > 0 )); then
       local rec
       for rec in "${CURRENT_LINK_RECORDS[@]}"; do
-        printf '  %s\n' "$rec"
+        escape_tsv_value "$rec"
+        printf '  %s\n' "$ESCAPED"
       done
     else
       printf '%s\n' "  (検出されませんでした)"
     fi
     printf '\n'
 
-    if (( ${#PROTECTION_NOTES[@]} > 0 )); then
+    if (( ${#INTERMEDIATE_LINK_RECORDS[@]} > 0 )); then
+      printf '%s\n' "[多段リンクの途中]"
+      local irec
+      for irec in "${INTERMEDIATE_LINK_RECORDS[@]}"; do
+        escape_tsv_value "$irec"
+        printf '  %s\n' "$ESCAPED"
+      done
+      printf '\n'
+    fi
+
+    if (( ${#INTERMEDIATE_LINK_RECORDS[@]} > 0 )); then
+    printf '%s\n' "[多段リンクの途中]"
+    local irec
+    for irec in "${INTERMEDIATE_LINK_RECORDS[@]}"; do
+      printf '  %s\n' "$irec"
+    done
+    printf '\n'
+  fi
+
+  if (( ${#PROTECTION_NOTES[@]} > 0 )); then
       printf '%s\n' "[保護範囲の注意]"
       local pnote
       for pnote in "${PROTECTION_NOTES[@]}"; do
-        printf '  %s\n' "$pnote"
+        escape_tsv_value "$pnote"
+        printf '  %s\n' "$ESCAPED"
       done
+      printf '%s\n' "  ※ これはスキャンエラーではありません。current が mid の外を守っている記録です。"
       printf '\n'
     fi
 
@@ -1260,27 +2047,19 @@ write_initial_report_file() {
     printf '%s\n' "$disk_before"
     printf '\n'
 
-    printf '[削除対象ファイル一覧 (フルパス) : %d 件]\n' "${#ALL_DEL_FILES[@]}"
-    if (( ${#ALL_DEL_FILES[@]} > 0 )); then
-      printf '%s\0' "${ALL_DEL_FILES[@]}" | LC_ALL=C sort -z | tr '\0' '\n'
-    else
-      printf '%s\n' "(なし)"
-    fi
+    printf '[削除対象ファイル一覧 (フルパス) : %d 件]\n' "$TOTAL_DEL_FILES"
+    write_sorted_escaped_path_list "$DEL_FILES_NUL" "$TOTAL_DEL_FILES"
     printf '\n'
 
-    printf '[削除対象ディレクトリ一覧 (フルパス) : %d 件]\n' "${#ALL_DEL_DIRS[@]}"
-    if (( ${#ALL_DEL_DIRS[@]} > 0 )); then
-      printf '%s\0' "${ALL_DEL_DIRS[@]}" | LC_ALL=C sort -z | tr '\0' '\n'
-    else
-      printf '%s\n' "(なし)"
-    fi
+    printf '[削除対象ディレクトリ一覧 (フルパス) : %d 件]\n' "$TOTAL_DEL_DIRS"
+    write_sorted_escaped_path_list "$DEL_DIRS_NUL" "$TOTAL_DEL_DIRS"
     printf '\n'
 
     printf '%s\n' "$SEPARATOR_LINE"
     printf '%s\n' "[ディレクトリ構造・ファイルサイズ・ディレクトリサイズ]"
     printf '%s\n' "$SEPARATOR_LINE"
     printf '%s\n' "取得時点            : 削除実行前"
-    printf '%s\n' "サイズの定義        : ファイルとシンボリックリンクの見かけバイト数 (リンク先は辿らない。ディレクトリ自身のメタデータサイズは合計に含めない)"
+    printf '%s\n' "サイズの定義        : ファイルとシンボリックリンクの見かけバイト数 (起点のファイルシステムのみ走査。構造パス以外のシンボリックリンク先は辿らない。ディレクトリ自身のメタデータサイズは合計に含めない)"
     printf '%s\n' "並び順              : パスの階層順 (親ディレクトリの直後にその配下が続く)"
     if [[ -n "$INVENTORY_MAX_DEPTH" ]]; then
       printf '構造一覧の最大深さ  : %s (ベースディレクトリ自身は 0)\n' "$INVENTORY_MAX_DEPTH"
@@ -1313,7 +2092,14 @@ write_initial_report_file() {
       cat -- "$INV_ROWS_FILE"
     fi
     printf '%s\n' "INVENTORY_TSV_END"
-  } > "$OUTPUT_FILE"
+  } > "$tmp"
+
+  if ! replace_report_file_atomic "$tmp"; then
+    rm -f -- "$tmp" 2>/dev/null || true
+    REPORT_TMP_FILE=""
+    err "レポートファイルの書き出しに失敗しました: ${OUTPUT_FILE}"
+    exit 1
+  fi
   REPORT_WRITTEN=1
 }
 
@@ -1352,6 +2138,15 @@ display_summary_before_prompt() {
     printf '%s\n' "  (対象配下に current シンボリックリンクは検出されませんでした)"
   fi
   printf '\n'
+
+  if (( ${#INTERMEDIATE_LINK_RECORDS[@]} > 0 )); then
+    printf '%s\n' "[多段リンクの途中]"
+    local irec
+    for irec in "${INTERMEDIATE_LINK_RECORDS[@]}"; do
+      printf '  %s\n' "$irec"
+    done
+    printf '\n'
+  fi
 
   if (( ${#PROTECTION_NOTES[@]} > 0 )); then
     printf '%s\n' "[保護範囲の注意]"
@@ -1403,6 +2198,7 @@ record_delete_issue() {
 
 # find の例外出力 (「記号 TAB パス」の NUL 区切り) を連想配列 DELETE_OUTCOME へ読む
 read_delete_outcomes() {
+  local LC_ALL=C
   local result_file="$1"
   local rec
   DELETE_OUTCOME=()
@@ -1413,15 +2209,69 @@ read_delete_outcomes() {
 }
 declare -A DELETE_OUTCOME=()
 
+# 親ディレクトリの物理パスをキャッシュして高速にエントリの物理パスを解決する
+declare -A ENTRY_PARENT_REAL_CACHE=()
+resolve_entry_real_path_cached() {
+  local LC_ALL=C
+  local entry_path="$1"
+  local parent_dir base_name parent_real
+  if [[ "$entry_path" == */* ]]; then
+    parent_dir="${entry_path%/*}"
+    [[ -n "$parent_dir" ]] || parent_dir="/"
+  else
+    parent_dir="."
+  fi
+  base_name="${entry_path##*/}"
+  if [[ -n "${ENTRY_PARENT_REAL_CACHE["$parent_dir"]+x}" ]]; then
+    parent_real="${ENTRY_PARENT_REAL_CACHE["$parent_dir"]}"
+  else
+    parent_real="$(readlink -m -- "$parent_dir" 2>/dev/null || printf '%s' "$parent_dir")"
+    ENTRY_PARENT_REAL_CACHE["$parent_dir"]="$parent_real"
+  fi
+  RESOLVED_ENTRY_REAL="${parent_real%/}/${base_name}"
+}
+RESOLVED_ENTRY_REAL=""
+
+# コマンドを別プロセスグループ (可能なら setsid) でバックグラウンド実行し wait で待つ
+# SIGTERM 等で即座にトラップへ入り、子プロセスグループごと止められるようにする
+run_delete_bg() {
+  local chunk_file="$1"
+  local result_file="$2"
+  shift 2
+  local rc=0
+  if command -v setsid >/dev/null 2>&1; then
+    setsid "$@" < "$chunk_file" > "$result_file" &
+    BG_PID=$!
+    BG_PGID=$BG_PID
+  else
+    "$@" < "$chunk_file" > "$result_file" &
+    BG_PID=$!
+    BG_PGID=""
+  fi
+  wait "$BG_PID" || rc=$?
+  BG_PID=""
+  BG_PGID=""
+  return "$rc"
+}
+
 # ------------------------------------------------------------------------------
 # ファイルをまとめて削除する
-# 直前に存在と更新日時を確かめる。スキャン後に本日更新されたものは削除しない。
+# 直前に存在と更新日時、current 張り替えによる保護を確かめる。
 # find -delete は失敗したパスだけ記号付きで出力する (成功は出力しない)。
 # ------------------------------------------------------------------------------
 delete_file_chunk() {
   local -a present=()
   local f code xrc=0
+  local chunk_total=$#
   for f in "$@"; do
+    if (( RECHECK_NEW_PROTECTIONS == 1 )); then
+      resolve_entry_real_path_cached "$f"
+      if is_protected_real_path "$RESOLVED_ENTRY_REAL"; then
+        record_delete_issue 'F' 'スキップ' "$f" '削除直前の current のリンク先に入ったため'
+        DEL_FILES_SKIPPED=$(( DEL_FILES_SKIPPED + 1 ))
+        continue
+      fi
+    fi
     if [[ -e "$f" || -L "$f" ]]; then
       present+=("$f")
     else
@@ -1430,16 +2280,24 @@ delete_file_chunk() {
     fi
   done
   if (( ${#present[@]} == 0 )); then
+    PROCESSED_DEL_FILES=$(( PROCESSED_DEL_FILES + chunk_total ))
     return 0
   fi
 
+  local chunk_file="${WORK_DIR}/delete_files.chunk.0"
   local result_file="${WORK_DIR}/delete_files.result"
   local fresh_ref="@$(( TODAY_EPOCH - 1 )).999999999"
+  printf '%s\0' "${present[@]}" > "$chunk_file"
+  : > "$result_file"
+
+  IN_DELETE_CHUNK=1
+  IN_DELETE_CHUNK_KIND='F'
+  IN_DELETE_CHUNK_TOTAL=$chunk_total
+  IN_DELETE_CHUNK_COUNT=${#present[@]}
   # 絶対パスなので find の式と取り違えない。-P でリンクは辿らずリンク自体を消す。
   # shellcheck disable=SC2016
-  printf '%s\0' "${present[@]}" |
-    xargs -0 -r sh -c 'ref=$1; shift; exec find -P "$@" -maxdepth 0 \( -type d -printf "X\t%p\0" \) -o \( -newermt "$ref" -printf "N\t%p\0" \) -o -delete -o -printf "F\t%p\0"' sh "$fresh_ref" \
-    > "$result_file" || xrc=$?
+  run_delete_bg "$chunk_file" "$result_file" \
+    xargs -0 -r sh -c 'ref=$1; shift; exec find -P "$@" -maxdepth 0 \( -type d -printf "X\t%p\0" \) -o \( -newermt "$ref" -printf "N\t%p\0" \) -o -delete -o -printf "F\t%p\0"' sh "$fresh_ref" || xrc=$?
   read_delete_outcomes "$result_file"
 
   for f in "${present[@]}"; do
@@ -1458,7 +2316,7 @@ delete_file_chunk() {
         DEL_FILES_FAILED=$(( DEL_FILES_FAILED + 1 ))
         ;;
       *)
-        if [[ -e "$f" || -L "$f" ]]; then
+        if (( xrc != 0 )) && [[ -e "$f" || -L "$f" ]]; then
           record_delete_issue 'F' '失敗' "$f" "削除後も残っています (xargs/find 終了コード ${xrc})"
           DEL_FILES_FAILED=$(( DEL_FILES_FAILED + 1 ))
         else
@@ -1466,17 +2324,31 @@ delete_file_chunk() {
         fi
         ;;
     esac
+    IN_DELETE_CHUNK_COUNT=$(( IN_DELETE_CHUNK_COUNT - 1 ))
   done
+  PROCESSED_DEL_FILES=$(( PROCESSED_DEL_FILES + chunk_total ))
+  IN_DELETE_CHUNK=0
+  IN_DELETE_CHUNK_COUNT=0
+  IN_DELETE_CHUNK_TOTAL=0
 }
 
 # ------------------------------------------------------------------------------
 # 空ディレクトリをまとめて削除する (渡す順は深い階層から親の順)
-# 空でなくなったものは残してスキップにする (配下の削除失敗も含む)。
+# 空でなくなったものや直前に保護されたものは残してスキップにする。
 # ------------------------------------------------------------------------------
 delete_dir_chunk() {
   local -a present=()
   local d code xrc=0
+  local chunk_total=$#
   for d in "$@"; do
+    if (( RECHECK_NEW_PROTECTIONS == 1 )); then
+      resolve_entry_real_path_cached "$d"
+      if is_protected_real_path "$RESOLVED_ENTRY_REAL"; then
+        record_delete_issue 'D' 'スキップ' "$d" '削除直前の current のリンク先に入ったため'
+        DEL_DIRS_SKIPPED=$(( DEL_DIRS_SKIPPED + 1 ))
+        continue
+      fi
+    fi
     if [[ -e "$d" || -L "$d" ]]; then
       present+=("$d")
     else
@@ -1485,14 +2357,23 @@ delete_dir_chunk() {
     fi
   done
   if (( ${#present[@]} == 0 )); then
+    PROCESSED_DEL_DIRS=$(( PROCESSED_DEL_DIRS + chunk_total ))
     return 0
   fi
 
+  local chunk_file="${WORK_DIR}/delete_dirs.chunk.0"
   local result_file="${WORK_DIR}/delete_dirs.result"
+  printf '%s\0' "${present[@]}" > "$chunk_file"
+  : > "$result_file"
+
+  IN_DELETE_CHUNK=1
+  IN_DELETE_CHUNK_KIND='D'
+  IN_DELETE_CHUNK_TOTAL=$chunk_total
+  IN_DELETE_CHUNK_COUNT=${#present[@]}
+  # -empty は opendir 権限エラー (EACCES) で false になるため、先に ! -readable / ! -executable を失敗として振り分ける
   # shellcheck disable=SC2016
-  printf '%s\0' "${present[@]}" |
-    xargs -0 -r sh -c 'exec find -P "$@" -maxdepth 0 \( ! -type d -printf "X\t%p\0" \) -o \( ! -empty -printf "E\t%p\0" \) -o -delete -o -printf "F\t%p\0"' sh \
-    > "$result_file" || xrc=$?
+  run_delete_bg "$chunk_file" "$result_file" \
+    xargs -0 -r sh -c 'exec find -P "$@" -maxdepth 0 \( ! -type d -printf "X\t%p\0" \) -o \( ! -readable -printf "F\t%p\0" \) -o \( ! -executable -printf "F\t%p\0" \) -o \( ! -empty -printf "E\t%p\0" \) -o -delete -o -printf "F\t%p\0"' sh || xrc=$?
   read_delete_outcomes "$result_file"
 
   for d in "${present[@]}"; do
@@ -1511,7 +2392,7 @@ delete_dir_chunk() {
         DEL_DIRS_FAILED=$(( DEL_DIRS_FAILED + 1 ))
         ;;
       *)
-        if [[ -e "$d" || -L "$d" ]]; then
+        if (( xrc != 0 )) && [[ -e "$d" || -L "$d" ]]; then
           record_delete_issue 'D' '失敗' "$d" "削除後も残っています (xargs/find 終了コード ${xrc})"
           DEL_DIRS_FAILED=$(( DEL_DIRS_FAILED + 1 ))
         else
@@ -1519,7 +2400,12 @@ delete_dir_chunk() {
         fi
         ;;
     esac
+    IN_DELETE_CHUNK_COUNT=$(( IN_DELETE_CHUNK_COUNT - 1 ))
   done
+  PROCESSED_DEL_DIRS=$(( PROCESSED_DEL_DIRS + chunk_total ))
+  IN_DELETE_CHUNK=0
+  IN_DELETE_CHUNK_COUNT=0
+  IN_DELETE_CHUNK_TOTAL=0
 }
 
 # 削除結果のステータス文言
@@ -1534,38 +2420,70 @@ deletion_status_text() {
 }
 
 # ------------------------------------------------------------------------------
-# 削除実行
+# 削除実行 (NUL 区切りファイルから DELETE_CHUNK_SIZE 件ずつ読む)
 # ------------------------------------------------------------------------------
 execute_deletion() {
   DELETION_STARTED=1
-  local total_files=${#ALL_DEL_FILES[@]}
-  local total_dirs=${#ALL_DEL_DIRS[@]}
-  local i done_count start_seconds=$SECONDS last_progress=$SECONDS
+  PROCESSED_DEL_FILES=0
+  PROCESSED_DEL_DIRS=0
+  ENTRY_PARENT_REAL_CACHE=()
+  local total_files=$TOTAL_DEL_FILES
+  local total_dirs=$TOTAL_DEL_DIRS
+  local start_seconds=$SECONDS last_progress=$SECONDS
+  local list_file list_delim item
+  local -a chunk=()
+
+  # 確認待ちの間に張り替えられた current を削除直前に再解決して保護へ追加する
+  refresh_current_protections_before_delete
 
   # 1. 対象ファイルの削除
   if (( total_files > 0 )); then
     progress "$(printf 'ファイルを削除しています: %d 件' "$total_files")"
-    for (( i = 0; i < total_files; i += DELETE_CHUNK_SIZE )); do
-      delete_file_chunk "${ALL_DEL_FILES[@]:i:DELETE_CHUNK_SIZE}"
-      done_count=$(( i + DELETE_CHUNK_SIZE < total_files ? i + DELETE_CHUNK_SIZE : total_files ))
-      if (( SECONDS - last_progress >= PROGRESS_INTERVAL )); then
-        progress "$(printf 'ファイルを削除中: %d / %d 件 (経過 %d 秒)' "$done_count" "$total_files" "$(( SECONDS - start_seconds ))")"
-        last_progress=$SECONDS
+    prepare_records "$DEL_FILES_NUL"
+    list_file="$RECORDS_FILE"
+    list_delim="$RECORDS_DELIM"
+    chunk=()
+    while IFS= read -r -d "$list_delim" item; do
+      chunk+=("$item")
+      if (( ${#chunk[@]} >= DELETE_CHUNK_SIZE )); then
+        delete_file_chunk "${chunk[@]}"
+        chunk=()
+        if (( SECONDS - last_progress >= PROGRESS_INTERVAL )); then
+          progress "$(printf 'ファイルを削除中: %d / %d 件 (経過 %d 秒)' "$PROCESSED_DEL_FILES" "$total_files" "$(( SECONDS - start_seconds ))")"
+          last_progress=$SECONDS
+        fi
       fi
-    done
+    done < "$list_file"
+    if (( ${#chunk[@]} > 0 )); then
+      delete_file_chunk "${chunk[@]}"
+      chunk=()
+    fi
   fi
 
-  # 2. 空ディレクトリの削除 (ALL_DEL_DIRS は -depth 順のため深い階層から親の順)
+  # 2. 空ディレクトリの削除 (DEL_DIRS_NUL は -depth 順のため深い階層から親の順)
   if (( total_dirs > 0 )); then
+    refresh_current_protections_before_delete
+    ENTRY_PARENT_REAL_CACHE=()
     progress "$(printf '空ディレクトリを削除しています: %d 件' "$total_dirs")"
-    for (( i = 0; i < total_dirs; i += DELETE_CHUNK_SIZE )); do
-      delete_dir_chunk "${ALL_DEL_DIRS[@]:i:DELETE_CHUNK_SIZE}"
-      done_count=$(( i + DELETE_CHUNK_SIZE < total_dirs ? i + DELETE_CHUNK_SIZE : total_dirs ))
-      if (( SECONDS - last_progress >= PROGRESS_INTERVAL )); then
-        progress "$(printf '空ディレクトリを削除中: %d / %d 件 (経過 %d 秒)' "$done_count" "$total_dirs" "$(( SECONDS - start_seconds ))")"
-        last_progress=$SECONDS
+    prepare_records "$DEL_DIRS_NUL"
+    list_file="$RECORDS_FILE"
+    list_delim="$RECORDS_DELIM"
+    chunk=()
+    while IFS= read -r -d "$list_delim" item; do
+      chunk+=("$item")
+      if (( ${#chunk[@]} >= DELETE_CHUNK_SIZE )); then
+        delete_dir_chunk "${chunk[@]}"
+        chunk=()
+        if (( SECONDS - last_progress >= PROGRESS_INTERVAL )); then
+          progress "$(printf '空ディレクトリを削除中: %d / %d 件 (経過 %d 秒)' "$PROCESSED_DEL_DIRS" "$total_dirs" "$(( SECONDS - start_seconds ))")"
+          last_progress=$SECONDS
+        fi
       fi
-    done
+    done < "$list_file"
+    if (( ${#chunk[@]} > 0 )); then
+      delete_dir_chunk "${chunk[@]}"
+      chunk=()
+    fi
   fi
 
   local finish_ts disk_after status_text
@@ -1574,8 +2492,8 @@ execute_deletion() {
   disk_after="$(capture_disk_usage "削除後のディスク容量")"
   status_text="$(deletion_status_text)"
 
-  # 出力ファイルへ削除結果と削除後ディスク容量を追記
-  {
+  # 出力ファイルへ削除結果と削除後ディスク容量を原子的に追記・置き換え
+  if {
     printf '\n'
     printf '%s\n' "$SEPARATOR_LINE"
     printf '%s\n' "[削除実行結果]"
@@ -1592,8 +2510,11 @@ execute_deletion() {
       printf '\n'
     fi
     printf '%s\n' "$disk_after"
-  } >> "$OUTPUT_FILE"
-  RESULT_WRITTEN=1
+  } | append_report_block_atomic; then
+    RESULT_WRITTEN=1
+  else
+    err "削除結果のレポート追記に失敗しました: ${OUTPUT_FILE}"
+  fi
 
   # 画面にも削除結果と削除後ディスク容量を表示
   printf '\n'
@@ -1621,17 +2542,20 @@ execute_deletion() {
 }
 
 # ------------------------------------------------------------------------------
-# 削除前に終わるときの [削除実行結果] を追記する
+# 削除前に終わるときの [削除実行結果] を原子的に追記する
 # ------------------------------------------------------------------------------
 append_result_status() {
   local status="$1"
-  {
+  if {
     printf '\n'
     printf '%s\n' "$SEPARATOR_LINE"
     printf '%s\n' "[削除実行結果]"
     printf 'ステータス: %s\n' "$status"
-  } >> "$OUTPUT_FILE"
-  RESULT_WRITTEN=1
+  } | append_report_block_atomic; then
+    RESULT_WRITTEN=1
+  else
+    err "削除結果ステータスのレポート追記に失敗しました: ${OUTPUT_FILE}"
+  fi
 }
 
 # ------------------------------------------------------------------------------
@@ -1639,7 +2563,7 @@ append_result_status() {
 # ------------------------------------------------------------------------------
 finish_report_only() {
   printf '\n'
-  if (( ${#ALL_DEL_FILES[@]} == 0 && ${#ALL_DEL_DIRS[@]} == 0 )); then
+  if (( TOTAL_DEL_FILES == 0 && TOTAL_DEL_DIRS == 0 )); then
     printf '%s\n' "削除対象のファイルおよびディレクトリはありません。"
   fi
   printf '%s\n' "レポート出力のみのため、削除は実行しませんでした。ファイルおよびディレクトリは削除されていません。"
@@ -1650,14 +2574,17 @@ finish_report_only() {
 # 同じベースディレクトリへの同時実行ロック
 # 優先: /var/lock (書き込み可能なとき)。次点: 出力先ディレクトリ。
 # flock があれば flock -n。無ければ mkdir によるロック (古い PID なら回収する)。
+# シンボリックリンク差し替え競合 (TOCTOU) を防ぐため、オープン後にも実パスを確認する。
 # ------------------------------------------------------------------------------
 release_run_lock() {
   if [[ -n "${LOCK_FD:-}" ]]; then
     exec {LOCK_FD}>&- || true
     LOCK_FD=""
   fi
-  if [[ -n "${LOCK_DIR:-}" && -d "$LOCK_DIR" ]]; then
-    rm -f -- "${LOCK_DIR}/pid"
+  if [[ -n "${LOCK_DIR:-}" && -d "$LOCK_DIR" && ! -L "$LOCK_DIR" ]]; then
+    if [[ ! -L "${LOCK_DIR}/pid" ]]; then
+      rm -f -- "${LOCK_DIR}/pid" 2>/dev/null || true
+    fi
     rmdir -- "$LOCK_DIR" 2>/dev/null || true
     LOCK_DIR=""
   fi
@@ -1686,8 +2613,25 @@ protect_lock_path() {
   SAVED_FILE_PATHS+=("$p" "$p_real")
 }
 
+verify_lock_fd_path() {
+  local expected="$1"
+  local fd_real=""
+  if [[ -L "$LOCK_FILE" ]]; then
+    return 1
+  fi
+  # /proc/self/fd により、オープン直後に実際に開いた先が期待する実パスか確認する
+  # (bash のリダイレクトでは O_NOFOLLOW を指定できないため、TOCTOU 対策として検査する)
+  if [[ -e "/proc/self/fd/${LOCK_FD}" ]]; then
+    fd_real="$(readlink -f -- "/proc/self/fd/${LOCK_FD}" 2>/dev/null || true)"
+    if [[ -z "$fd_real" || "$fd_real" != "$expected" ]]; then
+      return 1
+    fi
+  fi
+  return 0
+}
+
 acquire_run_lock() {
-  local hash candidate
+  local hash candidate lock_expected
   hash="$(base_dir_lock_hash)"
   if [[ -d /var/lock && -w /var/lock ]]; then
     candidate="/var/lock/cleanup_logs.${hash}.lock"
@@ -1696,23 +2640,37 @@ acquire_run_lock() {
   fi
   LOCK_FILE="$candidate"
 
-  # /var/lock が誰でも書ける環境もある。シンボリックリンクを辿って別のファイルを
-  # 開かないよう拒否し、開くときも切り詰めない (追記モード)。
-  if [[ -L "$LOCK_FILE" ]]; then
-    err "ロックファイルがシンボリックリンクのため使用できません: ${LOCK_FILE}"
+  # /var/lock が誰でも書ける環境もある。シンボリックリンクや FIFO 等の非通常ファイルを
+  # 拒否し、開くときも切り詰めない (追記モードで何も書かない)。
+  if [[ -L "$LOCK_FILE" ]] || { [[ -e "$LOCK_FILE" && ! -f "$LOCK_FILE" ]]; }; then
+    err "ロックファイルがシンボリックリンクまたは非通常ファイルのため使用できません: ${LOCK_FILE}"
     exit 1
   fi
 
+  lock_expected="$(resolve_entry_real_path "$LOCK_FILE")"
+
   if command -v flock >/dev/null 2>&1; then
-    if ! : >> "$LOCK_FILE"; then
+    if ! exec {LOCK_FD}>>"$LOCK_FILE"; then
+      LOCK_FD=""
       err "ロックファイルを作成できません: ${LOCK_FILE}"
       exit 1
     fi
-    exec {LOCK_FD}>>"$LOCK_FILE"
+    if ! verify_lock_fd_path "$lock_expected"; then
+      exec {LOCK_FD}>&- || true
+      LOCK_FD=""
+      err "ロックファイルがシンボリックリンク等に差し替えられたため使用できません: ${LOCK_FILE}"
+      exit 1
+    fi
     if ! flock -n "$LOCK_FD"; then
       err "同じベースディレクトリに対する別の実行が進行中です。終了を待つか、ロックファイルを確認してください: ${LOCK_FILE}"
       exec {LOCK_FD}>&- || true
       LOCK_FD=""
+      exit 1
+    fi
+    if ! verify_lock_fd_path "$lock_expected"; then
+      exec {LOCK_FD}>&- || true
+      LOCK_FD=""
+      err "ロック取得後にロックファイルのパスが一致しなくなったため中断します: ${LOCK_FILE}"
       exit 1
     fi
     protect_lock_path "$LOCK_FILE"
@@ -1720,17 +2678,39 @@ acquire_run_lock() {
   fi
 
   LOCK_DIR="${LOCK_FILE}.dir"
+  if [[ -L "$LOCK_DIR" ]]; then
+    LOCK_DIR=""
+    err "ロックディレクトリがシンボリックリンクのため使用できません: ${LOCK_FILE}.dir"
+    exit 1
+  fi
   if mkdir -- "$LOCK_DIR" 2>/dev/null; then
     printf '%s\n' "$$" > "${LOCK_DIR}/pid"
     protect_lock_path "${LOCK_DIR}/pid"
     return 0
   fi
+  if [[ ! -d "$LOCK_DIR" || -L "$LOCK_DIR" ]]; then
+    LOCK_DIR=""
+    err "ロックディレクトリが不正 (シンボリックリンクまたは非ディレクトリ) のため使用できません: ${LOCK_FILE}.dir"
+    exit 1
+  fi
   local oldpid=""
-  oldpid="$(cat "${LOCK_DIR}/pid" 2>/dev/null || true)"
-  if [[ "$oldpid" =~ ^[0-9]+$ ]] && ! kill -0 "$oldpid" 2>/dev/null; then
-    rm -f -- "${LOCK_DIR}/pid"
-    rmdir -- "$LOCK_DIR" 2>/dev/null || true
-    if mkdir -- "$LOCK_DIR" 2>/dev/null; then
+  if [[ ! -L "${LOCK_DIR}/pid" ]]; then
+    oldpid="$(cat "${LOCK_DIR}/pid" 2>/dev/null || true)"
+  fi
+  local old_alive=0
+  if [[ "$oldpid" =~ ^[0-9]+$ ]]; then
+    if kill -0 "$oldpid" 2>/dev/null || [[ -d "/proc/${oldpid}" ]]; then
+      old_alive=1
+    fi
+  fi
+  if [[ "$oldpid" =~ ^[0-9]+$ ]] && (( old_alive == 0 )); then
+    if [[ -d "$LOCK_DIR" && ! -L "$LOCK_DIR" ]]; then
+      if [[ ! -L "${LOCK_DIR}/pid" ]]; then
+        rm -f -- "${LOCK_DIR}/pid"
+      fi
+      rmdir -- "$LOCK_DIR" 2>/dev/null || true
+    fi
+    if [[ ! -L "$LOCK_DIR" ]] && mkdir -- "$LOCK_DIR" 2>/dev/null; then
       printf '%s\n' "$$" > "${LOCK_DIR}/pid"
       protect_lock_path "${LOCK_DIR}/pid"
       return 0
@@ -1745,11 +2725,23 @@ acquire_run_lock() {
 # ------------------------------------------------------------------------------
 # 終了・中断の後始末
 # ------------------------------------------------------------------------------
-on_exit() {
+stop_bg_job() {
+  if [[ -n "${BG_PGID:-}" ]]; then
+    kill -TERM -- "-${BG_PGID}" 2>/dev/null || true
+  fi
   if [[ -n "${BG_PID:-}" ]]; then
-    kill "$BG_PID" 2>/dev/null || true
+    kill -TERM "$BG_PID" 2>/dev/null || true
     wait "$BG_PID" 2>/dev/null || true
     BG_PID=""
+  fi
+  BG_PGID=""
+}
+
+on_exit() {
+  stop_bg_job
+  if [[ -n "${REPORT_TMP_FILE:-}" && -e "$REPORT_TMP_FILE" ]]; then
+    rm -f -- "$REPORT_TMP_FILE" 2>/dev/null || true
+    REPORT_TMP_FILE=""
   fi
   release_run_lock
   if [[ -n "${WORK_DIR:-}" && -d "$WORK_DIR" ]]; then
@@ -1757,38 +2749,126 @@ on_exit() {
   fi
 }
 
+# 中断時に未着手だった候補を「中断のため未実行」としてスキップ記録する
+record_interrupted_unstarted() {
+  local LC_ALL=C
+  local nul_file="$1" kind="$2" skip_count="$3"
+  if [[ -z "$nul_file" || ! -s "$nul_file" ]]; then
+    return 0
+  fi
+  prepare_records "$nul_file"
+  local list_file="$RECORDS_FILE" list_delim="$RECORDS_DELIM"
+  local idx=0 p row
+  while IFS= read -r -d "$list_delim" p; do
+    idx=$(( idx + 1 ))
+    if (( idx <= skip_count )); then
+      continue
+    fi
+    escape_tsv_value "$p"
+    printf -v row '%s\tスキップ\t%s\t中断のため未実行' "$kind" "$ESCAPED"
+    DELETE_ISSUE_ROWS+=("$row")
+    if [[ "$kind" == "F" ]]; then
+      DEL_FILES_SKIPPED=$(( DEL_FILES_SKIPPED + 1 ))
+    else
+      DEL_DIRS_SKIPPED=$(( DEL_DIRS_SKIPPED + 1 ))
+    fi
+  done < "$list_file"
+}
+
 # Ctrl+C などで止まったとき、レポートに中断を記録する (削除の途中かどうかを分ける)
 on_signal() {
   local sig="$1"
   local code="$2"
   trap - INT TERM HUP
-  if [[ -n "${BG_PID:-}" ]]; then
-    kill "$BG_PID" 2>/dev/null || true
+  stop_bg_job
+  if [[ -n "${REPORT_TMP_FILE:-}" && -e "$REPORT_TMP_FILE" ]]; then
+    rm -f -- "$REPORT_TMP_FILE" 2>/dev/null || true
+    REPORT_TMP_FILE=""
   fi
   if (( REPORT_WRITTEN == 1 && RESULT_WRITTEN == 0 )); then
-    {
-      printf '\n'
-      printf '%s\n' "$SEPARATOR_LINE"
-      printf '%s\n' "[削除実行結果]"
-      if (( DELETION_STARTED == 1 )); then
-        printf 'ステータス: 中断 (削除の途中でシグナル %s を受信しました。一部のファイルまたはディレクトリは削除済みです)\n' "$sig"
+    if (( DELETION_STARTED == 1 )); then
+      local file_skip_offset=$PROCESSED_DEL_FILES
+      local dir_skip_offset=$PROCESSED_DEL_DIRS
+      local uncounted_note=""
+      if (( IN_DELETE_CHUNK == 1 )); then
+        if [[ "$IN_DELETE_CHUNK_KIND" == "F" ]]; then
+          file_skip_offset=$(( PROCESSED_DEL_FILES + IN_DELETE_CHUNK_TOTAL ))
+          if (( IN_DELETE_CHUNK_COUNT > 0 )); then
+            uncounted_note="ファイル ${IN_DELETE_CHUNK_COUNT} 件 (中断により実行中チャンクは未集計)"
+          fi
+        else
+          dir_skip_offset=$(( PROCESSED_DEL_DIRS + IN_DELETE_CHUNK_TOTAL ))
+          if (( IN_DELETE_CHUNK_COUNT > 0 )); then
+            uncounted_note="ディレクトリ ${IN_DELETE_CHUNK_COUNT} 件 (中断により実行中チャンクは未集計)"
+          fi
+        fi
+      fi
+      # 未着手の候補をスキップ (中断のため未実行) として記録
+      if (( file_skip_offset < TOTAL_DEL_FILES )); then
+        record_interrupted_unstarted "$DEL_FILES_NUL" "F" "$file_skip_offset"
+      fi
+      if (( dir_skip_offset < TOTAL_DEL_DIRS )); then
+        record_interrupted_unstarted "$DEL_DIRS_NUL" "D" "$dir_skip_offset"
+      fi
+
+      local status_line
+      if (( DEL_FILES_DELETED + DEL_DIRS_DELETED > 0 )); then
+        status_line="中断 (削除の途中でシグナル ${sig} を受信しました。一部のファイルまたはディレクトリは削除済みです)"
+      else
+        status_line="中断 (削除の途中でシグナル ${sig} を受信しました。削除を開始したあと、件数に残る削除はありません)"
+      fi
+      if [[ -n "$uncounted_note" ]]; then
+        status_line="${status_line%)}。実行中チャンクは未集計です)"
+      fi
+
+      if {
+        printf '\n'
+        printf '%s\n' "$SEPARATOR_LINE"
+        printf '%s\n' "[削除実行結果]"
+        printf 'ステータス: %s\n' "$status_line"
         printf '中断日時                : %s\n' "$(date '+%Y-%m-%d %H:%M:%S %Z')"
         printf '削除済みファイル数      : %d 件 (スキップ: %d 件, 失敗: %d 件)\n' \
           "$DEL_FILES_DELETED" "$DEL_FILES_SKIPPED" "$DEL_FILES_FAILED"
         printf '削除済みディレクトリ数  : %d 件 (スキップ: %d 件, 失敗: %d 件)\n' \
           "$DEL_DIRS_DELETED" "$DEL_DIRS_SKIPPED" "$DEL_DIRS_FAILED"
+        if [[ -n "$uncounted_note" ]]; then
+          printf '未集計チャンク          : %s\n' "$uncounted_note"
+        fi
         if (( ${#DELETE_ISSUE_ROWS[@]} > 0 )); then
           printf '\n%s\n' "[削除失敗・スキップ詳細]"
           printf '%s\n' "${DELETE_ISSUE_ROWS[@]}"
         fi
+      } | append_report_block_atomic 2>/dev/null; then
+        RESULT_WRITTEN=1
       else
-        printf 'ステータス: 中断 (削除前にシグナル %s を受信しました。削除は実行していません)\n' "$sig"
+        err "中断ステータスのレポート追記に失敗しました: ${OUTPUT_FILE}"
       fi
-    } >> "$OUTPUT_FILE" 2>/dev/null || true
-    RESULT_WRITTEN=1
+    else
+      if {
+        printf '\n'
+        printf '%s\n' "$SEPARATOR_LINE"
+        printf '%s\n' "[削除実行結果]"
+        printf 'ステータス: 中断 (削除前にシグナル %s を受信しました。削除は実行していません)\n' "$sig"
+      } | append_report_block_atomic 2>/dev/null; then
+        RESULT_WRITTEN=1
+      else
+        err "中断ステータスのレポート追記に失敗しました: ${OUTPUT_FILE}"
+      fi
+    fi
   fi
-  printf '\n[WARN] シグナル %s を受信したため終了します。\n' "$sig" >&2
+  printf '\n[WARN] シグナル %s を受信したため終了します。\n' "$sig" >&2 || true
   exit "$code"
+}
+
+exit_with_status() {
+  local base_rc="${1:-0}"
+  if (( base_rc != 0 )); then
+    exit "$base_rc"
+  fi
+  if (( FAIL_ON_SCAN_WARNING == 1 && SCAN_WARNINGS > 0 )); then
+    exit 3
+  fi
+  exit 0
 }
 
 # ------------------------------------------------------------------------------
@@ -1804,35 +2884,28 @@ main() {
   acquire_run_lock
   create_work_dir
 
-  # 実行開始時点の日付を固定 (日跨ぎによる基準ズレ防止)
-  TODAY_STR="$(date +%Y-%m-%d)"
-  TODAY_EPOCH="$(date -d "${TODAY_STR} 00:00:00" +%s)"
+  # 実行開始時点の日付を 1 回の date 呼び出しで固定 (23:59:59 の日跨ぎズレ防止)
   EXEC_TIMESTAMP="$(date '+%Y-%m-%d %H:%M:%S %Z')"
+  TODAY_STR="${EXEC_TIMESTAMP%% *}"
+  TODAY_EPOCH="$(date -d "${TODAY_STR} 00:00:00" +%s)"
 
-  # 1. すべてのサービスの mid 配下から current シンボリックリンクとリンク先を保護登録
+  # 1. 構造パス上のシンボリックリンクとファイルシステム境界を検査
+  prepare_structural_paths
+
+  # 2. すべてのサービスの mid 配下から current シンボリックリンクとリンク先を保護登録
   progress 'current シンボリックリンクを確認しています。'
-  collect_all_current_protections
+  collect_all_current_protections "scan"
   build_protection_index
 
-  # 2. front / back x 全 ECS サービスをスキャン
-  local tier service slot_no=0 slot_total=$(( ${#TIERS[@]} * ${#ECS_SERVICES[@]} ))
-  for tier in "${TIERS[@]}"; do
-    for service in "${ECS_SERVICES[@]}"; do
-      slot_no=$(( slot_no + 1 ))
-      progress "$(printf '削除対象をスキャンしています (%d/%d): %s/%s' "$slot_no" "$slot_total" "$tier" "$service")"
-      scan_service "$tier" "$service"
-    done
-  done
-
-  # 3. ディレクトリ構造・ファイルサイズ・ディレクトリサイズ・ECSサービス別情報
-  collect_size_inventory
+  # 3. ベース配下のディレクトリ構造・サイズと 8 サービスの削除対象を 1 回の走査で収集
+  collect_inventory_and_scan
 
   # 4. 削除前のディスク容量取得
   local disk_before
   progress '削除前のディスク容量を取得中です。'
   disk_before="$(capture_disk_usage "削除前のディスク容量")"
 
-  # 5. 削除対象一覧ファイル出力 (同名ファイルがある場合は上書き)
+  # 5. 削除対象一覧ファイル出力 (一時ファイルへ書いて原子的に置き換え)
   progress 'レポートを書き出しています。'
   write_initial_report_file "$disk_before"
 
@@ -1842,21 +2915,21 @@ main() {
   # 6b. レポート出力のみ。確認プロンプトも削除も行わない
   if (( REPORT_ONLY == 1 )); then
     finish_report_only
-    exit 0
+    exit_with_status 0
   fi
 
   # 7. 削除対象が 0 件の場合
-  if (( ${#ALL_DEL_FILES[@]} == 0 && ${#ALL_DEL_DIRS[@]} == 0 )); then
+  if (( TOTAL_DEL_FILES == 0 && TOTAL_DEL_DIRS == 0 )); then
     printf '\n%s\n' "削除対象のファイルおよびディレクトリはありません。削除処理をスキップします。"
     append_result_status "削除対象なしのため削除処理スキップ"
-    exit 0
+    exit_with_status 0
   fi
 
   # 8. ユーザーへ削除実行確認
   printf '\n'
   local answer=""
   printf '削除対象ファイル (%d 件) およびディレクトリ (%d 件) を削除しますか？ [y/N]: ' \
-    "${#ALL_DEL_FILES[@]}" "${#ALL_DEL_DIRS[@]}"
+    "$TOTAL_DEL_FILES" "$TOTAL_DEL_DIRS"
   if ! read -r answer; then
     answer=""
   fi
@@ -1864,12 +2937,14 @@ main() {
   case "$answer" in
     y|Y|yes|YES|Yes)
       printf '\n%s\n' "削除処理を開始します..."
-      execute_deletion
+      local del_rc=0
+      execute_deletion || del_rc=$?
+      exit_with_status "$del_rc"
       ;;
     *)
       printf '\n%s\n' "削除をキャンセルしました。ファイルおよびディレクトリは削除されていません。"
       append_result_status "ユーザー確認によりキャンセル (削除未実行)"
-      exit 0
+      exit_with_status 0
       ;;
   esac
 }

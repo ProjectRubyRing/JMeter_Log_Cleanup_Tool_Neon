@@ -209,7 +209,7 @@ $findingText = [string]($report.Analytics.Findings -join "`n")
 Assert-True ($findingText.Contains('6 バイト')) '所見に削除見込'
 Assert-True ($findingText.Contains('20.0%')) '所見に割合'
 Assert-True ($findingText.Contains('1〜7日前')) '所見に経過'
-Assert-True ($findingText.Contains('成功してサイズも分かる対象は 0 バイトです。サイズ不明の成功分があるため、空いた合計は確定できません。')) '実回収は未確定'
+Assert-True ($findingText.Contains('削除に成功し、サイズも分かるファイルとリンクは 0 バイトです。')) '空ディレクトリはファイル実回収サイズに含めない'
 Assert-Equal ([int]$report.Analytics.Retention.CandidateCount) 1 '保持内訳の削除対象件数'
 Assert-Equal ([int64]$report.Analytics.Retention.CandidateBytes) ([int64]6) '保持内訳の削除対象サイズ'
 Assert-Equal ([int]$report.Analytics.Retention.FreshCount) 2 '基準日以降は2件'
@@ -562,16 +562,19 @@ try {
     Assert-Equal ([int]$overview.Range('A1').Interior.Color) $accent 'タイトルアクセント'
     Assert-Equal $overview.Range('B5').Font.Name 'Meiryo UI' '本文フォント'
     Assert-Equal ([int]$overview.Range('B5').Font.Color) $textColor '本文文字色'
-    Assert-Equal ([int]$overview.Range('B11').Font.Color) $warnColor 'スキャン警告の文字色'
-    Assert-Equal ([int]$overview.Range('D15').Font.Color) $warnColor '注意件数の文字色'
-    Assert-True ([int]$overview.Range('D15').Value2 -gt 0) '注意件数は1以上'
-    Assert-Equal $overview.Range('A12').Value2 '実行モード' '実行モードのラベル'
-    Assert-Equal $overview.Range('B12').Value2 '（記載なし）' '実行モードが無いとき'
-    Assert-Equal $overview.Range('C14').Value2 'ベース全体のサイズ(バイト)' 'ベースサイズの見出し'
-    Assert-Equal ([double]$overview.Range('C15').Value2) 30 'ベースサイズ'
-    Assert-Equal $overview.Range('E14').Value2 '削除見込サイズ(バイト)' '見込の見出し'
-    Assert-Equal ([double]$overview.Range('E15').Value2) 6 '見込バイト'
-    Assert-Equal $overview.Range('F15').Value2 '20.0%' '見込の割合'
+    Assert-Equal $overview.Range('A7').Value2 'ベースの実パス' '概要の 7 行目はベースの実パス'
+    Assert-Equal $overview.Range('B7').Value2 '（論理パスと同じ）' '実パス未指定時は論理パスと同じと表示'
+    Assert-Equal ([int]$overview.Range('B12').Font.Color) $warnColor 'スキャン警告の文字色'
+    Assert-Equal $overview.Range('D15').Value2 '解析上の注意' 'KPI 見出しは解析上の注意'
+    Assert-Equal ([int]$overview.Range('D16').Font.Color) $warnColor '注意件数の文字色'
+    Assert-True ([int]$overview.Range('D16').Value2 -gt 0) '注意件数は1以上'
+    Assert-Equal $overview.Range('A13').Value2 '実行モード' '実行モードのラベル'
+    Assert-Equal $overview.Range('B13').Value2 '（記載なし）' '実行モードが無いとき'
+    Assert-Equal $overview.Range('C15').Value2 'ベース全体のサイズ(バイト)' 'ベースサイズの見出し'
+    Assert-Equal ([double]$overview.Range('C16').Value2) 30 'ベースサイズ'
+    Assert-Equal $overview.Range('E15').Value2 '削除見込サイズ(バイト)' '見込の見出し'
+    Assert-Equal ([double]$overview.Range('E16').Value2) 6 '見込バイト'
+    Assert-Equal $overview.Range('F16').Value2 '20.0%' '見込の割合'
     $foundFinding = $false
     $overviewText = ''
     for ($row = 1; $row -le 80; $row++) {
@@ -667,9 +670,9 @@ try {
     Assert-Equal $resultSheet.Cells.Item(1, 3).Value2 '理由・補足' '削除結果に理由の列がある'
 
     # --- 表示の修正の回帰テスト ---
-    Assert-Equal $overview.Range('A10').Value2 '削除対象ディレクトリ総数' '概要の 10 行目は削除対象ディレクトリ総数'
-    Assert-Equal $overview.Range('B10').Value2 '1 件' '概要に削除対象ディレクトリ総数を表示する (以前は（なし）だった)'
-    Assert-Equal $overview.Range('B11').Text '2' 'スキャン警告件数を文字列としてそろえて表示'
+    Assert-Equal $overview.Range('A11').Value2 '削除対象ディレクトリ総数' '概要の 11 行目は削除対象ディレクトリ総数'
+    Assert-Equal $overview.Range('B11').Value2 '1 件' '概要に削除対象ディレクトリ総数を表示する (以前は（なし）だった)'
+    Assert-Equal $overview.Range('B12').Text '2' 'スキャン警告件数を文字列としてそろえて表示'
     $foundDate = $false
     for ($row = 2; $row -le 30; $row++) {
         if ([string]$tree.Cells.Item($row, 6).Value2 -eq '/mnt/logs/front/logs/intra-web/mid/old.log') {
@@ -982,7 +985,7 @@ try {
         Assert-Equal ([string]$tree1.Cells.Item(4, 6).Value2) '' '深さ3・ディレクトリのみは3行目以降なし'
         Assert-True (-not [bool]$tree1.AutoFilterMode) '条件付き書式・オートフィルタスキップ時はオートフィルタ無し'
         $ov1 = $wb1.Worksheets.Item('概要')
-        Assert-Equal ([double]$ov1.Range('E15').Value2) 6 'ツリー深さ制限でも概要の削除見込は全件から正確に算出'
+        Assert-Equal ([double]$ov1.Range('E16').Value2) 6 'ツリー深さ制限でも概要の削除見込は全件から正確に算出'
         $ov1Text = ''
         for ($r = 1; $r -le 90; $r++) { $ov1Text += [string]$ov1.Cells.Item($r, 1).Value2 }
         Assert-True ($ov1Text.Contains('Excel出力条件')) 'カスタム出力時は概要に Excel出力条件 を記録'
@@ -994,9 +997,10 @@ try {
         foreach ($sh in $wb2.Worksheets) { $names2 += $sh.Name }
         Assert-Equal ($names2 -join ',') '概要,ECSサービス,ディスク容量,currentリンク,削除結果' 'スキップ指定したシートが除外されている'
         $ov2 = $wb2.Worksheets.Item('概要')
-        Assert-Equal ([string]$ov2.Range('E15').Value2) '（分析スキップ）' '詳細分析スキップ時の概要見込表示'
+        Assert-Equal ([string]$ov2.Range('E16').Value2) '（分析スキップ）' '詳細分析スキップ時の概要見込表示'
         $svc2 = $wb2.Worksheets.Item('ECSサービス')
         Assert-Equal ([string]$svc2.Cells.Item(2, 15).Value2) '' '詳細分析スキップ時はサービス削除見込を空欄にする'
+        Assert-True ([string]$svc2.Cells.Item(1, 15).Value2 -match '分析スキップ') '詳細分析スキップ時は削除見込見出しに分析スキップと明記'
         $wb2.Close($false)
         $wb2 = $null
 
@@ -1040,6 +1044,648 @@ try {
 finally {
     Remove-Item -LiteralPath $previewFile -Force -ErrorAction SilentlyContinue
     Remove-Item -LiteralPath $previewLimitedFile -Force -ErrorAction SilentlyContinue
+}
+
+# ------------------------------------------------------------------------------
+# 追加回帰テスト (バグ修正・機能改善・高速化 C#/PS 一致・レポート項目明確化)
+# ------------------------------------------------------------------------------
+
+# Bug 2: 特殊文字 (\n, \r, \t, \\) のエスケープ復元と突合
+$escapedFixture = @'
+実行日時                : 2026-11-28 10:00:00 JST
+対象ベースディレクトリ  : /mnt/logs
+削除基準                : 2026-11-28 00:00:00 より前に更新されたファイル
+削除対象ファイル総数    : 1 件
+削除対象ディレクトリ総数: 1 件
+スキャン警告件数        : 1
+
+[対象範囲]
+  対象は front/back の 8 サービス配下のみ
+
+[スキャン警告詳細]
+  /mnt/logs/front/logs/intra-web/warn\nline: 読み取り不可
+
+[検出された current シンボリックリンク (除外対象)]
+  /mnt/logs/front/logs/intra-web/mid/current -> /mnt/logs/front/logs/intra-web/mid/cur\tdir
+
+[多段リンクの途中]
+  /mnt/logs/front/logs/intra-web/mid/hop1 -> /mnt/logs/front/logs/intra-web/mid/cur\tdir
+
+[保護範囲の注意]
+  current のリンク先が mid の外です。リンク先とその配下は削除しません: /mnt/logs/front/logs/intra-web/mid/current -> /mnt/logs/front/logs/intra-web/mid/cur\tdir
+  ※ これはスキャンエラーではありません。current が mid の外を指しているため、削除対象から除外した範囲のお知らせです。
+
+[サービス別 削除対象ファイル・ディレクトリ件数]
+  対象パス                                        ファイル合計     mid 以外      mid 配下  空になるディレクトリ(mid)
+  ----------------------------------------------  -------------  ------------  ------------  --------------------------
+  /mnt/logs/front/logs/intra-web                        1 件         0 件         1 件                  1 件
+  合計                                                  1 件         0 件         1 件                  1 件
+
+[削除対象ファイル一覧 (フルパス) : 1 件]
+/mnt/logs/front/logs/intra-web/mid/bad\nname\r\t\\end.log
+
+[削除対象ディレクトリ一覧 (フルパス) : 1 件]
+/mnt/logs/front/logs/intra-web/mid/bad\ndir
+
+INVENTORY_TSV_BEGIN
+H	base_dir	/mnt/logs
+H	entry_count	6
+S	front	intra-web	/mnt/logs/front/logs/intra-web	1	120	1	3	2	0
+E	-	-	D	/mnt/logs		0	120	2026-11-28 00:00:00	0
+E	front	intra-web	D	/mnt/logs/front/logs/intra-web		0	120	2026-11-28 00:00:00	3
+E	front	intra-web	D	/mnt/logs/front/logs/intra-web/mid/cur\tdir		0	50	2026-11-27 00:00:00	5
+E	front	intra-web	L	/mnt/logs/front/logs/intra-web/mid/hop1	/mnt/logs/front/logs/intra-web/mid/cur\tdir	20	20	2026-11-20 00:00:00	5
+E	front	intra-web	L	/mnt/logs/front/logs/intra-web/mid/current	/mnt/logs/front/logs/intra-web/mid/cur\tdir	25	25	2026-11-20 00:00:00	5
+E	front	intra-web	F	/mnt/logs/front/logs/intra-web/mid/bad\nname\r\t\\end.log		75	75	2026-11-20 00:00:00	5
+E	front	intra-web	D	/mnt/logs/front/logs/intra-web/mid/bad\ndir		4096	0	2026-11-20 00:00:00	5
+INVENTORY_TSV_END
+'@
+$escReport = ConvertFrom-CleanupReportText -Text $escapedFixture
+$expectedBadFile = "/mnt/logs/front/logs/intra-web/mid/bad`nname`r`t\end.log"
+$expectedBadDir = "/mnt/logs/front/logs/intra-web/mid/bad`ndir"
+Assert-Equal $escReport.DeleteFiles.Count 1 'エスケープ済み削除ファイルは1件として読む'
+Assert-Equal $escReport.DeleteFiles[0] $expectedBadFile '削除ファイルパスの \n \r \t \\ を復元'
+Assert-Equal $escReport.DeleteDirs[0] $expectedBadDir '削除ディレクトリパスの \n を復元'
+Assert-Equal ([int64]$escReport.Analytics.ReclaimFileBytes) ([int64]75) '復元した削除ファイルが構造一覧と一致してサイズを取得'
+Assert-Equal ([int]$escReport.Analytics.ReclaimFileMissing) 0 '復元した削除ファイルがサイズ不明にならない'
+Assert-Equal $escReport.CurrentLinks[0].Target ("/mnt/logs/front/logs/intra-web/mid/cur`tdir") 'currentリンク先の \t を復元'
+Assert-Equal $escReport.IntermediateLinks.Count 1 '多段リンクの途中セクションを読む'
+Assert-Equal ([int]$escReport.Analytics.Retention.IntermediateLinkCount) 1 '多段リンクの途中は独立区分に分類'
+Assert-Equal ([int64]$escReport.Analytics.Retention.IntermediateLinkBytes) ([int64]20) '多段リンクの途中のサイズ'
+Assert-Equal ([int]$escReport.Analytics.Retention.UnexplainedCount) 0 '多段リンクの途中は理由不明に入らない'
+Assert-Equal $escReport.ProtectionNotes.Count 1 '保護範囲の注意の補足フッター行は保護ノートに含めない'
+Assert-Equal (@($escReport.ServiceSummaries | Where-Object { -not $_.IsTotal }).Count) 1 '空になるディレクトリ(mid) 列名の見出し行はデータ行として読まない'
+Assert-True ($escReport.ScanWarningDetails[0].Contains("`n")) 'スキャン警告詳細の \n を復元'
+
+# Bug 8: 空ディレクトリ st_size を実回収に含めない + サイズ不明の成功ファイルは未確定
+$bug8DirOnly = @'
+実行日時                : 2026-11-28 10:00:00 JST
+対象ベースディレクトリ  : /mnt/logs
+削除基準                : 2026-11-28 00:00:00 より前に更新されたファイル
+削除対象ファイル総数    : 1 件
+削除対象ディレクトリ総数: 1 件
+
+[削除対象ファイル一覧 (フルパス) : 1 件]
+/mnt/logs/front/logs/intra-web/mid/ok.log
+
+[削除対象ディレクトリ一覧 (フルパス) : 1 件]
+/mnt/logs/front/logs/intra-web/mid/empty
+
+INVENTORY_TSV_BEGIN
+H	base_dir	/mnt/logs
+E	-	-	D	/mnt/logs		4096	100	2026-11-28 00:00:00	0
+E	front	intra-web	F	/mnt/logs/front/logs/intra-web/mid/ok.log		100	100	2026-11-20 00:00:00	5
+E	front	intra-web	D	/mnt/logs/front/logs/intra-web/mid/empty		4096	0	2026-11-20 00:00:00	5
+INVENTORY_TSV_END
+
+[削除実行結果]
+ステータス: 削除を実行しました
+削除済みファイル数      : 1 件 (スキップ: 0 件, 失敗: 0 件)
+削除済みディレクトリ数  : 1 件 (スキップ: 0 件, 失敗: 0 件)
+'@
+$b8a = ConvertFrom-CleanupReportText -Text $bug8DirOnly
+Assert-Equal ([int64]$b8a.Analytics.FreedBytes) ([int64]100) '空ディレクトリ OwnBytes(4096) は実回収サイズに含めない'
+Assert-True ([bool]$b8a.Analytics.FreedComplete) '全削除対象ファイルのサイズが分かれば FreedComplete=true'
+
+$bug8UnknownFile = @'
+実行日時                : 2026-11-28 10:00:00 JST
+対象ベースディレクトリ  : /mnt/logs
+削除基準                : 2026-11-28 00:00:00 より前に更新されたファイル
+削除対象ファイル総数    : 2 件
+削除対象ディレクトリ総数: 0 件
+
+[削除対象ファイル一覧 (フルパス) : 2 件]
+/mnt/logs/front/logs/intra-web/mid/ok.log
+/mnt/logs/front/logs/intra-web/mid/unindexed.log
+
+[削除対象ディレクトリ一覧 (フルパス) : 0 件]
+(なし)
+
+INVENTORY_TSV_BEGIN
+H	base_dir	/mnt/logs
+S	front	intra-web	/mnt/logs/front/logs/intra-web	1	200	1	1	0	0
+E	-	-	D	/mnt/logs		0	200	2026-11-28 00:00:00	0
+E	front	intra-web	D	/mnt/logs/front/logs/intra-web		0	200	2026-11-28 00:00:00	3
+E	front	intra-web	F	/mnt/logs/front/logs/intra-web/mid/ok.log		100	100	2026-11-20 00:00:00	5
+INVENTORY_TSV_END
+
+[削除実行結果]
+ステータス: 削除を実行しました
+削除済みファイル数      : 2 件 (スキップ: 0 件, 失敗: 0 件)
+削除済みディレクトリ数  : 0 件 (スキップ: 0 件, 失敗: 0 件)
+'@
+$b8b = ConvertFrom-CleanupReportText -Text $bug8UnknownFile
+Assert-True (-not [bool]$b8b.Analytics.FreedComplete) '構造に無い成功ファイルがあれば FreedComplete=false'
+$b8bFind = [string]($b8b.Analytics.Findings -join "`n")
+Assert-True ($b8bFind.Contains('サイズ不明の成功分があるため、空いた合計は確定できません')) 'サイズ不明成功ファイルがあるときの所見'
+# Bug 9: ReclaimFileMissing > 0 のときの割合は 一部不明
+Assert-Equal (Get-ReclaimPercentText -ReclaimBytes 100 -TotalBytes 200 -MissingCount 1) '一部不明' 'ReclaimMissing>0 は一部不明'
+Assert-Equal (Get-ReclaimPercentText -ReclaimBytes 100 -TotalBytes 200 -MissingCount 0) '50.0%' 'ReclaimMissing=0 は割合を返す'
+$b8bFront = @($b8b.Analytics.TierRows | Where-Object { $_.Tier -eq 'front' })[0]
+Assert-Equal ([int]$b8bFront.ReclaimMissing) 1 'TierRows に ReclaimMissing が伝搬'
+Assert-True ($b8bFind.Contains('割合は一部不明です。')) 'サイズ不明がある削除見込の所見に割合一部不明'
+
+# Bug 10: depth-0 E 行が無いとき SnapshotBytes は $null (S 行合計で代用しない)
+$bug10Fixture = @'
+実行日時                : 2026-11-28 10:00:00 JST
+対象ベースディレクトリ  : /mnt/logs
+削除基準                : 2026-11-28 00:00:00 より前に更新されたファイル
+削除対象ファイル総数    : 0 件
+削除対象ディレクトリ総数: 0 件
+
+INVENTORY_TSV_BEGIN
+H	base_dir	/mnt/logs
+S	front	intra-web	/mnt/logs/front/logs/intra-web	1	500	1	1	0	0
+E	front	intra-web	D	/mnt/logs/front/logs/intra-web		0	500	2026-11-28 00:00:00	3
+E	front	intra-web	F	/mnt/logs/front/logs/intra-web/today.log		500	500	2026-11-28 01:00:00	4
+INVENTORY_TSV_END
+'@
+$b10 = ConvertFrom-CleanupReportText -Text $bug10Fixture
+Assert-True ($null -eq $b10.Analytics.SnapshotBytes) 'depth-0 が無ければ SnapshotBytes は null'
+$b10Find = [string]($b10.Analytics.Findings -join "`n")
+Assert-True ($b10Find.Contains('ベース全体のサイズは記録されていません。')) 'depth-0 欠損時の所見'
+Assert-True (-not $b10Find.Contains('ベース全体と同じです')) 'depth-0 欠損時はベース全体と同じと誤記しない'
+
+# Bug 11: current が / やベース親を指すとき全ファイルを保護扱い + 未対応保護先の品質ノート
+$bug11Fixture = @'
+実行日時                : 2026-11-28 10:00:00 JST
+対象ベースディレクトリ  : /mnt/logs
+削除基準                : 2026-11-28 00:00:00 より前に更新されたファイル
+削除対象ファイル総数    : 0 件
+削除対象ディレクトリ総数: 0 件
+
+[検出された current シンボリックリンク (除外対象)]
+  /mnt/logs/front/logs/intra-web/mid/current -> /
+  /mnt/logs/front/logs/intra-api/mid/current -> /var/external_target
+
+INVENTORY_TSV_BEGIN
+H	base_dir	/mnt/logs
+S	front	intra-web	/mnt/logs/front/logs/intra-web	1	50	1	1	1	0
+E	-	-	D	/mnt/logs		0	50	2026-11-28 00:00:00	0
+E	front	intra-web	D	/mnt/logs/front/logs/intra-web		0	50	2026-11-28 00:00:00	3
+E	front	intra-web	F	/mnt/logs/front/logs/intra-web/old.log		50	50	2026-11-20 00:00:00	4
+INVENTORY_TSV_END
+'@
+$b11 = ConvertFrom-CleanupReportText -Text $bug11Fixture
+Assert-Equal ([int]$b11.Analytics.Retention.ProtectedOldCount) 1 'current -> / で古いサービスファイルが保護扱いになる'
+Assert-Equal ([int]$b11.Analytics.Retention.UnexplainedCount) 0 'current -> / で古いファイルが理由不明にならない'
+Assert-True (([string]($b11.Analytics.QualityNotes -join "`n")).Contains('保護先を構造一覧のパスへ対応できませんでした: /var/external_target')) '未対応の保護先がデータ品質に記録される'
+
+# Bug 12: パス判定の大文字小文字区別 (Ordinal)
+Assert-True (-not (Test-UnixPathWithin -Child '/logs/Foo/a.log' -Parent '/logs/foo')) 'Test-UnixPathWithin は大小文字を区別する'
+Assert-True (Test-UnixPathWithin -Child '/logs/Foo/a.log' -Parent '/logs/Foo') 'Test-UnixPathWithin の完全一致プレフィックス'
+Assert-Equal (Get-TierServiceFromPath '/FRONT/logs/intra-web/a.log').Tier '-' '大文字 /FRONT/ は front サービスと誤認しない'
+$bug12Fixture = @'
+実行日時                : 2026-11-28 10:00:00 JST
+対象ベースディレクトリ  : /mnt/logs
+削除基準                : 2026-11-28 00:00:00 より前に更新されたファイル
+削除対象ファイル総数    : 0 件
+削除対象ディレクトリ総数: 0 件
+
+[検出された current シンボリックリンク (除外対象)]
+  /mnt/logs/front/logs/intra-web/mid/current -> /mnt/logs/Foo
+  /mnt/logs/front/logs/intra-api/mid/current -> /mnt/logs/foo
+
+INVENTORY_TSV_BEGIN
+H	base_dir	/mnt/logs
+E	-	-	D	/mnt/logs		0	300	2026-11-28 00:00:00	0
+E	-	-	D	/mnt/logs/Foo		0	100	2026-11-20 00:00:00	1
+E	-	-	D	/mnt/logs/foo		0	200	2026-11-20 00:00:00	1
+INVENTORY_TSV_END
+'@
+$b12 = ConvertFrom-CleanupReportText -Text $bug12Fixture
+Assert-Equal ([int64]$b12.Analytics.ProtectedBytes) ([int64]300) '大小文字違いの保護先 (/Foo と /foo) は両方合算する'
+Assert-Equal ([int]$b12.Analytics.ProtectedNestedSkipped) 0 '大小文字違いの保護先は入れ子扱いしない'
+
+# Perf 3: C# 版と PowerShell フォールバック版で Get-CleanupAnalytics の結果が完全一致
+$parityFixture = @'
+実行日時                : 2026-11-28 10:00:00 JST
+対象ベースディレクトリ  : /mnt/logs
+削除基準                : 2026-11-28 00:00:00 より前に更新されたファイル
+削除対象ファイル総数    : 3 件
+削除対象ディレクトリ総数: 1 件
+
+[検出された current シンボリックリンク (除外対象)]
+  /mnt/logs/front/logs/intra-web/mid/current -> /mnt/logs/front/logs/intra-web/mid/keep
+
+[多段リンクの途中]
+  /mnt/logs/front/logs/intra-web/mid/hop -> /mnt/logs/front/logs/intra-web/mid/keep
+
+[サービス別 削除対象ファイル・ディレクトリ件数]
+  /mnt/logs/front/logs/intra-web                        2 件         1 件         1 件                  1 件
+  合計                                                  2 件         1 件         1 件                  1 件
+
+[削除対象ファイル一覧 (フルパス) : 3 件]
+/mnt/logs/front/logs/intra-web/old1.log
+/mnt/logs/front/logs/intra-web/old1.log
+/mnt/logs/front/logs/intra-web/mid/keep/contradict.log
+
+[削除対象ディレクトリ一覧 (フルパス) : 1 件]
+/mnt/logs/front/logs/intra-web/mid/empty
+
+INVENTORY_TSV_BEGIN
+H	base_dir	/mnt/logs
+S	front	intra-web	/mnt/logs/front/logs/intra-web	1	360	4	3	2	0
+E	-	-	D	/mnt/logs		0	370	2026-11-28 00:00:00	0
+E	-	-	F	/mnt/logs/outside_today.log		10	10	2026-11-28 01:00:00	1
+E	front	intra-web	D	/mnt/logs/front/logs/intra-web		0	360	2026-11-28 00:00:00	3
+E	front	intra-web	F	/mnt/logs/front/logs/intra-web/old1.log		120	120	2026-11-10 00:00:00	4
+E	front	intra-web	F	/mnt/logs/front/logs/intra-web/today.log		30	30	2026-11-28 02:00:00	4
+E	front	intra-web	D	/mnt/logs/front/logs/intra-web/mid/keep		0	150	2026-11-15 00:00:00	5
+E	front	intra-web	F	/mnt/logs/front/logs/intra-web/mid/keep/prot.log		100	100	2026-11-15 00:00:00	6
+E	front	intra-web	F	/mnt/logs/front/logs/intra-web/mid/keep/contradict.log		50	50	2026-11-15 00:00:00	6
+E	front	intra-web	L	/mnt/logs/front/logs/intra-web/mid/hop	/mnt/logs/front/logs/intra-web/mid/keep	20	20	2026-11-15 00:00:00	5
+E	front	intra-web	L	/mnt/logs/front/logs/intra-web/mid/current	/mnt/logs/front/logs/intra-web/mid/keep	40	40	2026-11-15 00:00:00	5
+E	front	intra-web	D	/mnt/logs/front/logs/intra-web/mid/empty		4096	0	2026-11-15 00:00:00	5
+INVENTORY_TSV_END
+
+[削除実行結果]
+ステータス: 削除を実行しました
+削除済みファイル数      : 2 件 (スキップ: 0 件, 失敗: 1 件)
+削除済みディレクトリ数  : 1 件 (スキップ: 0 件, 失敗: 0 件)
+
+[削除失敗・スキップ詳細]
+F	失敗	/mnt/logs/front/logs/intra-web/mid/keep/contradict.log	Permission denied
+'@
+$csRes = ConvertFrom-CleanupReportText -Text $parityFixture
+try {
+    Initialize-ReportFast -ForcePowerShell
+    $psRes = ConvertFrom-CleanupReportText -Text $parityFixture
+}
+finally {
+    Initialize-ReportFast
+}
+Assert-Equal ([int64]$psRes.Analytics.ReclaimFileBytes) ([int64]$csRes.Analytics.ReclaimFileBytes) 'C#/PS 分析一致: ReclaimFileBytes'
+Assert-Equal ([int64]$psRes.Analytics.FreedBytes) ([int64]$csRes.Analytics.FreedBytes) 'C#/PS 分析一致: FreedBytes'
+Assert-Equal ([int]$psRes.Analytics.Retention.CandidateCount) ([int]$csRes.Analytics.Retention.CandidateCount) 'C#/PS 分析一致: CandidateCount'
+Assert-Equal ([int]$psRes.Analytics.Retention.FreshCount) ([int]$csRes.Analytics.Retention.FreshCount) 'C#/PS 分析一致: FreshCount'
+Assert-Equal ([int]$psRes.Analytics.Retention.ProtectedOldCount) ([int]$csRes.Analytics.Retention.ProtectedOldCount) 'C#/PS 分析一致: ProtectedOldCount'
+Assert-Equal ([int]$psRes.Analytics.Retention.IntermediateLinkCount) ([int]$csRes.Analytics.Retention.IntermediateLinkCount) 'C#/PS 分析一致: IntermediateLinkCount'
+Assert-Equal ([int]$psRes.Analytics.Retention.OutsideCount) ([int]$csRes.Analytics.Retention.OutsideCount) 'C#/PS 分析一致: OutsideCount'
+Assert-Equal ([string]($psRes.Analytics.QualityNotes -join '|')) ([string]($csRes.Analytics.QualityNotes -join '|')) 'C#/PS 分析一致: QualityNotes'
+Assert-Equal ([string]($psRes.Analytics.Findings -join '|')) ([string]($csRes.Analytics.Findings -join '|')) 'C#/PS 分析一致: Findings'
+Assert-Equal ([string]$psRes.Analytics.OldestFile.Path) ([string]$csRes.Analytics.OldestFile.Path) 'C#/PS 分析一致: OldestFile'
+Assert-Equal ([string]$psRes.Analytics.LargestFile.Path) ([string]$csRes.Analytics.LargestFile.Path) 'C#/PS 分析一致: LargestFile'
+
+# Report Fixes 1-7 & Bugs 13-14 の Excel ブック出力検証
+$reportFixesFixture = @'
+実行日時                : 2026-11-28 10:00:00 JST
+対象ベースディレクトリ  : /link/logs
+ベースの実パス          : /real/logs
+削除基準                : 2026-11-28 00:00:00 より前に更新されたファイル
+削除対象ファイル総数    : 3 件
+削除対象ディレクトリ総数: 0 件
+スキャン警告件数        : 0
+
+[検出された current シンボリックリンク (除外対象)]
+  /link/logs/front/logs/intra-web/mid/current -> /real/logs/shared
+  /link/logs/front/logs/intra-api/mid/current -> /real/logs/shared
+  current -> /real/logs/shared
+
+[保護範囲の注意]
+  current のリンク先が mid の外です。リンク先とその配下は削除しません: /link/logs/front/logs/intra-web/mid/current -> /real/logs/shared
+  ※ これはスキャンエラーではありません。current が mid の外を指しているため、削除対象から除外した範囲のお知らせです。
+
+[削除前のディスク容量]
+--- df -hP (マウント全体) ---
+Filesystem      Size  Used Avail Use% Mounted on
+/dev/sda1       100G   40G   60G  40% /link/logs
+--- du -sh -D (ベースディレクトリ) ---
+12K	/link/logs
+注意: 権限不足などで一部を読めなかったため概算の可能性があります。
+
+[削除対象ファイル一覧 (フルパス) : 3 件]
+/link/logs/front/logs/intra-web/dirA/dup.log
+/link/logs/front/logs/intra-web/dirB/dup.log
+/link/logs/shared/contradict1.log
+
+[削除対象ディレクトリ一覧 (フルパス) : 0 件]
+(なし)
+
+INVENTORY_TSV_BEGIN
+H	base_dir	/link/logs
+H	base_dir_real	/real/logs
+H	max_depth	unlimited
+S	front	intra-web	/link/logs/front/logs/intra-web	1	1000	2	2	0	0
+S	front	intra-api	/link/logs/front/logs/intra-api	1	50	1	1	0	0
+E	-	-	D	/link/logs		0	1300	2026-11-28 00:00:00	0
+E	-	-	F	/link/logs/outside_today.log		10	10	2026-11-28 03:00:00	1
+E	-	-	D	/link/logs/shared		0	200	2026-11-10 00:00:00	1
+E	-	-	F	/link/logs/shared/contradict1.log		200	200	2026-11-10 00:00:00	2
+E	front	intra-web	D	/link/logs/front/logs/intra-web		0	900	2026-11-28 00:00:00	3
+E	front	intra-web	F	/link/logs/front/logs/intra-web/dirA/dup.log		600	600	2026-11-05 00:00:00	5
+E	front	intra-web	F	/link/logs/front/logs/intra-web/dirB/dup.log		300	300	2026-11-01 00:00:00	5
+E	front	intra-api	D	/link/logs/front/logs/intra-api		0	40	2026-11-28 00:00:00	3
+E	front	intra-api	F	/link/logs/front/logs/intra-api/today.log		40	40	2026-11-28 01:00:00	4
+INVENTORY_TSV_END
+'@
+$rfParsed = ConvertFrom-CleanupReportText -Text $reportFixesFixture
+$rfFindings = [string]($rfParsed.Analytics.Findings -join "`n")
+Assert-True ($rfFindings.Contains('/link/logs/front/logs/intra-web/dirA/dup.log')) '最大ファイルの所見にフルパスが含まれる'
+Assert-True ($rfFindings.Contains('/link/logs/front/logs/intra-web/dirB/dup.log')) '最古ファイルの所見にフルパスが含まれる'
+Assert-True ($rfFindings.Contains('8サービスの配下か、current の保護対象に限る')) '基準日以降の所見にサービス配下または保護対象に限る明記'
+Assert-True ($rfParsed.Analytics.QualityNotes.Count -ge 3) '品質ノートが3件以上生成される'
+$rfQualityWarnCount = @($rfParsed.Warnings | Where-Object { $_ -like 'データ品質（*' }).Count
+Assert-True ($rfQualityWarnCount -gt 0 -and $rfQualityWarnCount -lt $rfParsed.Analytics.QualityNotes.Count) '概要のデータ品質警告は種類別に集約される'
+Assert-True ([bool]$rfParsed.Analytics.DuBeforeApproximate) '概算注記を検出する'
+
+$rfDepth4Fixture = $reportFixesFixture -replace 'H\tmax_depth\tunlimited', "H`tmax_depth`t4"
+
+$rfTxt1 = Join-Path $env:TEMP ('cleanup-rf1-' + [guid]::NewGuid().ToString('N') + '.txt')
+$rfXlsx1 = Join-Path $env:TEMP ('cleanup-rf1-' + [guid]::NewGuid().ToString('N') + '.xlsx')
+$rfTxt2 = Join-Path $env:TEMP ('cleanup-rf2-' + [guid]::NewGuid().ToString('N') + '.txt')
+$rfXlsx2 = Join-Path $env:TEMP ('cleanup-rf2-' + [guid]::NewGuid().ToString('N') + '.xlsx')
+$rfExcel = $null
+$rfWb1 = $null
+$rfWb2 = $null
+$rfSpawned = @()
+try {
+    $utf8NoBom = New-Object System.Text.UTF8Encoding $false
+    [System.IO.File]::WriteAllText($rfTxt1, $reportFixesFixture, $utf8NoBom)
+    [System.IO.File]::WriteAllText($rfTxt2, $rfDepth4Fixture, $utf8NoBom)
+    $beforeRfExcel = @(Get-Process -Name excel -ErrorAction SilentlyContinue | ForEach-Object { $_.Id })
+    [void](Export-CleanupReportToExcel -InputFile $rfTxt1 -OutputFile $rfXlsx1 -Options (New-ExportOptions -SkipPageSetup $true))
+    [void](Export-CleanupReportToExcel -InputFile $rfTxt2 -OutputFile $rfXlsx2 -Options (New-ExportOptions -SkipPageSetup $true -SkipSheets @('ディレクトリ構造', 'ディスク容量', '削除対象ファイル', '削除対象ディレクトリ', 'currentリンク', '削除結果')))
+
+    $rfOpenBefore = @(Get-Process -Name excel -ErrorAction SilentlyContinue | ForEach-Object { $_.Id })
+    $rfExcel = New-Object -ComObject Excel.Application
+    Start-Sleep -Milliseconds 300
+    $rfOpenAfter = @(Get-Process -Name excel -ErrorAction SilentlyContinue | ForEach-Object { $_.Id })
+    foreach ($id in $rfOpenAfter) { if ($rfOpenBefore -notcontains $id) { $rfSpawned += [int]$id } }
+    $rfExcel.Visible = $false
+    $rfExcel.DisplayAlerts = $false
+
+    $rfWb1 = $rfExcel.Workbooks.Open($rfXlsx1)
+    $rfOv = $rfWb1.Worksheets.Item('概要')
+    $textColorRf = 0x33 + (0x33 * 256) + (0x33 * 65536)
+    $warnColorRf = 0x80 + (0x20 * 65536)
+    Assert-Equal $rfOv.Range('B7').Value2 '/real/logs' 'シンボリックリンクのベース実パスを概要に表示'
+    Assert-Equal $rfOv.Range('B12').Text '0' 'スキャン警告0件は0と表示'
+    Assert-Equal ([int]$rfOv.Range('B12').Font.Color) $textColorRf 'スキャン警告0件は通常色'
+    Assert-True ([int]$rfOv.Range('D16').Value2 -ge 1) 'スキャン警告0件でも解析上の注意は1以上'
+    $foundProtRow = $false
+    for ($r = 17; $r -le 60; $r++) {
+        $v = [string]$rfOv.Cells.Item($r, 1).Value2
+        if ($v -like '保護範囲（エラーではない）:*') {
+            $foundProtRow = $true
+            Assert-Equal ([int]$rfOv.Cells.Item($r, 1).Font.Color) $textColorRf '保護範囲の注意はバーガンディではなく本文色'
+            Assert-True ([bool]$rfOv.Cells.Item($r, 1).Font.Bold) '保護範囲の注意は太字'
+            break
+        }
+    }
+    Assert-True $foundProtRow '概要に保護範囲（エラーではない）行がある'
+
+    # Bug 13: currentリンクシートで完全一致のみ mid の外
+    $rfLink = $rfWb1.Worksheets.Item('currentリンク')
+    Assert-Equal ([string]$rfLink.Cells.Item(2, 3).Value2) '保護 (mid の外。リンク先とその配下を削除しません)' '完全一致する current リンクは mid の外'
+    Assert-Equal ([string]$rfLink.Cells.Item(3, 3).Value2) '保護 (リンク先とその配下を削除しません)' '別パスの current リンクは mid の外に誤判定しない'
+    Assert-Equal ([string]$rfLink.Cells.Item(4, 3).Value2) '保護 (リンク先とその配下を削除しません)' '末尾一致だけの current リンクは mid の外に誤判定しない'
+
+    # Bug 14: S 行のみ (ServiceSummaries なし) の ECSサービス合計行
+    $rfSvc = $rfWb1.Worksheets.Item('ECSサービス')
+    Assert-Equal ([string]$rfSvc.Cells.Item(4, 1).Value2) '存在するサービスの合計' 'ECSサービス合計行ラベルは存在するサービスの合計'
+    Assert-Equal ([string]$rfSvc.Cells.Item(4, 11).Value2) '' 'ServiceSummaries 無し時は削除対象ファイル合計(11列目)を空欄にする'
+    Assert-Equal ([string]$rfSvc.Cells.Item(4, 14).Value2) '' 'ServiceSummaries 無し時は削除対象ディレクトリ合計(14列目)を空欄にする'
+    Assert-True (-not ([string]$rfSvc.Cells.Item(1, 7).Value2 -match '深さ')) '無制限時は ECSサービス見出しに深さ制限が付かない'
+
+    # Report Fixes 5, 6, 7: 分析シートの検算行、層見出し、上位ディレクトリ注記、du -sh -D 概算、データ品質全件
+    $rfAn = $rfWb1.Worksheets.Item('分析')
+    $anAll = ''
+    $anQualityRows = 0
+    $inQualitySec = $false
+    for ($r = 1; $r -le 120; $r++) {
+        $c1 = [string]$rfAn.Cells.Item($r, 1).Value2
+        $rowVals = @()
+        for ($c = 1; $c -le 7; $c++) { $rowVals += [string]$rfAn.Cells.Item($r, $c).Value2 }
+        $anAll += ($rowVals -join "`t") + "`n"
+        if ($c1 -eq 'データ品質') { $inQualitySec = $true; continue }
+        if ($inQualitySec) {
+            if ([string]::IsNullOrWhiteSpace($c1)) { $inQualitySec = $false }
+            elseif ($c1 -ne '項目' -and $c1 -ne '内容') { $anQualityRows++ }
+        }
+    }
+    Assert-True ($anAll.Contains('合計（検算: 一致）')) '分析シートに保持内訳の検算一致行がある'
+    Assert-True ($anAll.Contains('4サービスの合計(バイト)')) '分析シートの層比較に4サービスの合計見出しがある'
+    Assert-True ($anAll.Contains('4サービスの削除見込(バイト)')) '分析シートの層比較に4サービスの削除見込見出しがある'
+    Assert-True ($anAll.Contains('front と back の差は計算していません')) '分析シートの層比較に差を計算していない注記がある'
+    Assert-True ($anAll.Contains('親と子が両方出ることがあります')) '分析シートの上位ディレクトリに重なり注記がある'
+    Assert-True ($anAll.Contains('削除前の du -sh -D')) '分析シートのディスク要約に du -sh -D が明記されている'
+    Assert-True ($anAll.Contains('一部は概算の可能性')) '概算注記があるとき分析シートに一部は概算の可能性を表示'
+    Assert-Equal $anQualityRows $rfParsed.Analytics.QualityNotes.Count '分析シートのデータ品質は全件出力される'
+    $rfWb1.Close($false)
+    $rfWb1 = $null
+
+    # Report Fix 4: max_depth=4 の ECSサービス見出し
+    $rfWb2 = $rfExcel.Workbooks.Open($rfXlsx2)
+    $rfSvc2 = $rfWb2.Worksheets.Item('ECSサービス')
+    Assert-True ([string]$rfSvc2.Cells.Item(1, 5).Value2 -match '全深度') 'max_depth=4 のサイズ見出しに全深度'
+    Assert-True ([string]$rfSvc2.Cells.Item(1, 7).Value2 -match '深さ 4 まで') 'max_depth=4 のファイル数見出しに深さ 4 まで'
+    Assert-True ([string]$rfSvc2.Cells.Item(1, 11).Value2 -match '全深度') 'max_depth=4 の削除対象ファイル数見出し(11列目)に全深度'
+    Assert-True ([string]$rfSvc2.Cells.Item(1, 15).Value2 -match '深さ 4 まで') 'max_depth=4 の削除見込サイズ見出し(15列目)に深さ 4 まで'
+    $rfWb2.Close($false)
+    $rfWb2 = $null
+
+    # Phase 2 独立監査回帰テスト: ボーダー・折り返し・見出し高さ・マージ・旧形式E16・未集計チャンク・別FS未走査
+    $rfWb1Check = $rfExcel.Workbooks.Open($rfXlsx1)
+    try {
+        $accentColorP2 = 0x1A + (0x2B * 256) + (0x4C * 65536)
+        $svcCheck = $rfWb1Check.Worksheets.Item('ECSサービス')
+        Assert-Equal ([int]$svcCheck.Cells.Item(4, 1).Borders.Item(8).Weight) -4138 'ECSサービス合計行の上罫線が中太線(xlMedium=-4138)のまま残る'
+        Assert-Equal ([int]$svcCheck.Cells.Item(4, 1).Borders.Item(8).Color) $accentColorP2 'ECSサービス合計行の上罫線色がアクセント色のまま残る'
+        $dfCheck = $rfWb1Check.Worksheets.Item('削除対象ファイル')
+        Assert-Equal ([int]$dfCheck.Cells.Item(5, 1).Borders.Item(8).Weight) -4138 '削除対象ファイル合計行の上罫線が中太線(xlMedium=-4138)のまま残る'
+        Assert-Equal ([int]$dfCheck.Cells.Item(5, 1).Borders.Item(8).Color) $accentColorP2 '削除対象ファイル合計行の上罫線色がアクセント色のまま残る'
+        $anCheck = $rfWb1Check.Worksheets.Item('分析')
+        $foundWrappedRet = $false
+        $foundMergedQuality = $false
+        $foundMergedLimit = $false
+        $foundTierHeaderH = 0.0
+        for ($r = 1; $r -le 120; $r++) {
+            $c1 = [string]$anCheck.Cells.Item($r, 1).Value2
+            if ($c1 -eq '理由がレポートに無い古いもの') {
+                $foundWrappedRet = ([bool]$anCheck.Cells.Item($r, 2).WrapText -and [double]$anCheck.Rows.Item($r).RowHeight -gt 18.0)
+            }
+            if ($c1 -eq 'データ品質') {
+                $foundMergedQuality = ([bool]$anCheck.Cells.Item($r + 2, 1).MergeCells -and [int]$anCheck.Cells.Item($r + 2, 1).MergeArea.Columns.Count -eq 7)
+            }
+            if ($c1 -eq '層' -and [string]$anCheck.Cells.Item($r, 6).Value2 -eq '4サービスの削除見込(バイト)') {
+                $foundTierHeaderH = [double]$anCheck.Rows.Item($r).RowHeight
+            }
+            if ($c1 -eq '分析の限界') {
+                $foundMergedLimit = ([bool]$anCheck.Cells.Item($r + 2, 2).MergeCells -and [int]$anCheck.Cells.Item($r + 2, 2).MergeArea.Columns.Count -eq 6)
+            }
+        }
+        Assert-True $foundWrappedRet '分析シートの保持内訳の長文行が折り返し有効で行高拡張される'
+        Assert-True $foundMergedQuality '分析シートのデータ品質行が全7列に結合されている'
+        Assert-True $foundMergedLimit '分析シートの分析の限界内容が2〜7列(6列)に結合されている'
+        Assert-True ($foundTierHeaderH -gt 22.0) '分析シートの層比較ヘッダ(4サービスの削除見込)が折り返し高さに拡張される'
+    }
+    finally {
+        $rfWb1Check.Close($false)
+    }
+}
+catch {
+    Write-Fail ('追加回帰Excel検証で例外: ' + $_.Exception.Message)
+}
+finally {
+    foreach ($wbObj in @($rfWb1, $rfWb2)) {
+        if ($null -ne $wbObj) { try { $wbObj.Close($false) } catch {} }
+    }
+    if ($null -ne $rfExcel) {
+        try { $rfExcel.Quit() } catch {}
+        try { [void][System.Runtime.InteropServices.Marshal]::ReleaseComObject($rfExcel) } catch {}
+    }
+    foreach ($f in @($rfTxt1, $rfXlsx1, $rfTxt2, $rfXlsx2)) {
+        Remove-Item -LiteralPath $f -Force -ErrorAction SilentlyContinue
+    }
+    [GC]::Collect()
+    [GC]::WaitForPendingFinalizers()
+    Start-Sleep -Milliseconds 300
+    foreach ($id in $rfSpawned) {
+        $proc = Get-Process -Id $id -ErrorAction SilentlyContinue
+        if ($null -ne $proc -and -not $proc.HasExited) {
+            Stop-Process -Id $id -Force -ErrorAction SilentlyContinue
+        }
+    }
+}
+
+# Phase 2 ユニット回帰テスト (純粋関数・パーサ・分析・プレビュー・結果シート・旧形式E16)
+Assert-Equal (ConvertFrom-TsvEscaped '\T\N\R\t\n\r\\') ("\T\N\R`t`n`r\") 'ConvertFrom-TsvEscaped は大文字 \T \N \R を誤変換しない'
+Assert-Equal (Get-UnixLeaf '/') '/' 'Get-UnixLeaf はルートパス / を / として返す'
+Assert-Equal ([CleanupReportFastPs]::GetLeaf('/')) '/' 'CleanupReportFastPs::GetLeaf は / を返す'
+if ($script:ReportFastCompiled) {
+    Assert-Equal ($script:ReportFast::GetLeaf('/')) '/' 'CleanupReportFastV1::GetLeaf は / を返す'
+}
+
+$p2Fixture = ([char]0xFEFF) + @'
+実行日時                : 2026-12-08 10:00:00 JST
+対象ベースディレクトリ  : /mnt/logs
+削除基準                : 2026-12-08 00:00:00 より前に更新されたファイル
+削除対象ファイル総数    : 2 件
+削除対象ディレクトリ総数: 0 件
+スキャン警告件数        : 0
+
+[サービス別 削除対象ファイル・空ディレクトリ集計]
+/mnt/logs/front/logs/intra-web          2 件      1 件      1 件      0 件
+/mnt/logs/front/logs/intra-api          0 件      0 件      0 件      0 件  [別FSのため未走査]
+/mnt/logs/back/logs/sf-api              0 件      0 件      0 件      0 件  [リンク異常のため未走査]
+
+[削除対象ファイル一覧 (フルパス) : 2 件]
+/mnt/logs/front/logs/intra-web/a.log
+/mnt/logs/front/logs/intra-web/b.log
+
+[削除対象ディレクトリ一覧 (フルパス) : 0 件]
+(なし)
+
+[削除実行結果]
+中断日時                : 2026-12-08 10:00:05 JST
+ステータス              : シグナルにより中断 (未集計チャンクあり)
+削除済みファイル数      : 0 件 (スキップ: 0 件, 失敗: 0 件)
+削除済みディレクトリ数  : 0 件 (スキップ: 0 件, 失敗: 0 件)
+未集計チャンク          : ファイル 1 件 (中断時点のチャンク処理結果は未確定)
+
+[削除失敗・スキップ詳細]
+(なし)
+===
+単独1列行
+'@
+$p2Parsed = ConvertFrom-CleanupReportText -Text $p2Fixture
+Assert-Equal $p2Parsed.Headers['実行日時'] '2026-12-08 10:00:00 JST' 'Text先頭BOMを除去して実行日時ヘッダを読む'
+Assert-Equal $p2Parsed.Deletion.UncountedChunk 'ファイル 1 件 (中断時点のチャンク処理結果は未確定)' '未集計チャンク行をパースできる'
+Assert-True (-not [bool]$p2Parsed.Analytics.CanAttributeFreed) '未集計チャンクがある場合は CanAttributeFreed=false'
+Assert-Equal $p2Parsed.DeleteIssues.Count 0 '列数不足の1列行や (なし)/=== は DeleteIssues に誤登録されない'
+Assert-True (([string]($p2Parsed.ParseNotes -join "`n")).Contains('列数が不足')) '列数不足の1列行は StrictMode でクラッシュせず ParseNotes に記録される'
+$p2Find = [string]($p2Parsed.Analytics.Findings -join "`n")
+Assert-True ($p2Find.Contains('件数に計上された削除はありません')) '0件削除の中断時は「削除は実行されています」と誤記しない'
+Assert-True ($p2Find.Contains('未集計チャンクがあります')) '未集計チャンクに関する所見を出す'
+Assert-True (-not $p2Find.Contains('S行とE行の照合')) '構造一覧が無いレポートでS行とE行一致の誤所見を出さない'
+Assert-True (([string]($p2Parsed.Warnings -join "`n")).Contains('未集計チャンク')) '概要の警告に未集計チャンクが出る'
+Assert-True (([string]($p2Parsed.Warnings -join "`n")).Contains('別FSのため未走査')) '概要の警告に別FS未走査が出る'
+
+$p2Txt = Join-Path $env:TEMP ('cleanup-p2-' + [guid]::NewGuid().ToString('N') + '.txt')
+$p2Xlsx = Join-Path $env:TEMP ('cleanup-p2-' + [guid]::NewGuid().ToString('N') + '.xlsx')
+$p2Excel = $null
+$p2Wb = $null
+$p2Spawned = @()
+try {
+    $utf8NoBom2 = New-Object System.Text.UTF8Encoding $false
+    [System.IO.File]::WriteAllText($p2Txt, $p2Fixture, $utf8NoBom2)
+
+    # Preview C# / PS 一致と DeleteIssueCount カウント検証
+    $prevCs = Get-CleanupReportPreview -Path $p2Txt
+    $origComp = $script:ReportFastCompiled
+    try {
+        $script:ReportFastCompiled = $false
+        $prevPs = Get-CleanupReportPreview -Path $p2Txt
+    }
+    finally {
+        $script:ReportFastCompiled = $origComp
+    }
+    Assert-Equal ([int]$prevCs.DeleteIssueCount) 1 'Preview(C#) で (なし)/=== を除いた DeleteIssueCount=1'
+    Assert-Equal ([int]$prevPs.DeleteIssueCount) 1 'Preview(PS) で (なし)/=== を除いた DeleteIssueCount=1'
+    Assert-Equal ([int]$prevCs.DeleteFileCount) ([int]$prevPs.DeleteFileCount) 'Preview C#/PS DeleteFileCount 一致'
+
+    # 既存ファイル保護 (キャンセル時の原子保存検証)
+    [System.IO.File]::WriteAllText($p2Xlsx, 'ORIGINAL-SENTINEL', $utf8NoBom2)
+    $cancelSync2 = [hashtable]::Synchronized(@{ CancelRequested = $true; Percent = 0; Status = '' })
+    $caughtCancel2 = $false
+    try {
+        [void](Export-CleanupReportToExcel -InputFile $p2Txt -OutputFile $p2Xlsx -Options (New-ExportOptions -SkipPageSetup $true) -ProgressState $cancelSync2)
+    }
+    catch [System.OperationCanceledException] {
+        $caughtCancel2 = $true
+    }
+    Assert-True $caughtCancel2 '既存出力ファイルがあってもキャンセル時は例外送出'
+    Assert-Equal ([System.IO.File]::ReadAllText($p2Xlsx, $utf8NoBom2)) 'ORIGINAL-SENTINEL' 'キャンセル時に既存出力ファイルを破壊しない'
+
+    # 旧形式レポート (構造一覧なし) + 未集計チャンク + 別FS未走査の Excel 出力検証
+    [void](Export-CleanupReportToExcel -InputFile $p2Txt -OutputFile $p2Xlsx -Options (New-ExportOptions -SkipPageSetup $true -SkipSheets @('ディレクトリ構造', 'ディスク容量', '削除対象ファイル', '削除対象ディレクトリ', 'currentリンク')))
+    $p2OpenBefore = @(Get-Process -Name excel -ErrorAction SilentlyContinue | ForEach-Object { $_.Id })
+    $p2Excel = New-Object -ComObject Excel.Application
+    Start-Sleep -Milliseconds 250
+    $p2OpenAfter = @(Get-Process -Name excel -ErrorAction SilentlyContinue | ForEach-Object { $_.Id })
+    foreach ($id in $p2OpenAfter) { if ($p2OpenBefore -notcontains $id) { $p2Spawned += [int]$id } }
+    $p2Excel.Visible = $false
+    $p2Excel.DisplayAlerts = $false
+    $p2Wb = $p2Excel.Workbooks.Open($p2Xlsx)
+
+    $p2Ov = $p2Wb.Worksheets.Item('概要')
+    Assert-Equal ([string]$p2Ov.Range('E16').Value2) '（サイズ情報なし）' '構造一覧なし・削除対象あり時は概要E16に（サイズ情報なし）を表示'
+    $p2Svc = $p2Wb.Worksheets.Item('ECSサービス')
+    Assert-Equal ([string]$p2Svc.Cells.Item(3, 4).Value2) '別FSのため未走査' 'ECSサービスシートで別FS未走査ステータスを表示'
+    Assert-Equal ([string]$p2Svc.Cells.Item(4, 4).Value2) 'リンク異常のため未走査' 'ECSサービスシートでリンク異常未走査ステータスを表示'
+    $p2Res = $p2Wb.Worksheets.Item('削除結果')
+    $warnColorP2 = 0x80 + (0x20 * 65536)
+    Assert-Equal ([int]$p2Res.Tab.Color) $warnColorP2 '未集計チャンク・失敗詳細あり時は削除結果タブが警告色'
+    $foundUncountedRow = $false
+    for ($r = 2; $r -le 20; $r++) {
+        if ([string]$p2Res.Cells.Item($r, 1).Value2 -eq '未集計チャンク') {
+            $foundUncountedRow = $true
+            Assert-Equal ([int]$p2Res.Cells.Item($r, 2).Font.Color) $warnColorP2 '削除結果シートの未集計チャンク値が警告色'
+            break
+        }
+    }
+    Assert-True $foundUncountedRow '削除結果シートに未集計チャンク行が出力される'
+    $p2Wb.Close($false)
+    $p2Wb = $null
+}
+catch {
+    Write-Fail ('Phase 2 Excel検証で例外: ' + $_.Exception.Message)
+}
+finally {
+    if ($null -ne $p2Wb) { try { $p2Wb.Close($false) } catch {} }
+    if ($null -ne $p2Excel) {
+        try { $p2Excel.Quit() } catch {}
+        try { [void][System.Runtime.InteropServices.Marshal]::ReleaseComObject($p2Excel) } catch {}
+    }
+    foreach ($f in @($p2Txt, $p2Xlsx)) { Remove-Item -LiteralPath $f -Force -ErrorAction SilentlyContinue }
+    [GC]::Collect()
+    [GC]::WaitForPendingFinalizers()
+    Start-Sleep -Milliseconds 250
+    foreach ($id in $p2Spawned) {
+        $proc = Get-Process -Id $id -ErrorAction SilentlyContinue
+        if ($null -ne $proc -and -not $proc.HasExited) { Stop-Process -Id $id -Force -ErrorAction SilentlyContinue }
+    }
 }
 
 Write-Host ''

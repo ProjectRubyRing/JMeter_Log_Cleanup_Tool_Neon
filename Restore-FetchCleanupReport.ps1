@@ -135,7 +135,7 @@ function ConvertFrom-GitHubCopiedBase64 {
     $lines = $normalized -split "`n", -1
 
     $declaredSha = ''
-    $declaredLength = -1
+    $declaredLength = [int64]-1
     $payload = New-Object System.Text.StringBuilder
     foreach ($line in $lines) {
         $trim = $line.Trim()
@@ -151,7 +151,14 @@ function ConvertFrom-GitHubCopiedBase64 {
                 $declaredSha = $found
             }
             elseif ($trim -match '^#\s*byte-length:\s*(\d+)\s*$') {
-                $declaredLength = [int]$Matches[1]
+                $parsedLength = [int64]0
+                if (-not [int64]::TryParse($Matches[1], [ref]$parsedLength)) {
+                    throw 'byte-length 行の数値が範囲外です。ファイル全体をコピーし直してください。'
+                }
+                if ($declaredLength -ge 0 -and $declaredLength -ne $parsedLength) {
+                    throw 'byte-length 行が複数あり、値が一致しません。ファイル全体をコピーし直してください。'
+                }
+                $declaredLength = $parsedLength
             }
             continue
         }
@@ -220,27 +227,43 @@ function ConvertFrom-GitHubCopiedBase64 {
     }
 }
 
+function Resolve-ProviderPath {
+    param([string]$Path)
+    if ([string]::IsNullOrWhiteSpace($Path)) {
+        return ''
+    }
+    if ($null -ne $ExecutionContext -and $null -ne $ExecutionContext.SessionState) {
+        return $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($Path)
+    }
+    return [System.IO.Path]::GetFullPath($Path)
+}
+
 function Write-FetchCleanupReportTtl {
     param(
         [byte[]]$Bytes,
         [string]$Path
     )
-    $directory = [System.IO.Path]::GetDirectoryName($Path)
+    $fullPath = Resolve-ProviderPath -Path $Path
+    if ([string]::IsNullOrWhiteSpace($fullPath)) {
+        throw '書き出し先のパスを指定してください。'
+    }
+    if (Test-Path -LiteralPath $fullPath -PathType Container) {
+        throw "書き出し先がフォルダになっています。ファイルパスを指定してください: $fullPath"
+    }
+    $directory = [System.IO.Path]::GetDirectoryName($fullPath)
     if ([string]::IsNullOrWhiteSpace($directory)) {
         throw '書き出し先のフォルダを決められません。'
     }
-    if (-not (Test-Path -LiteralPath $directory)) {
-        New-Item -ItemType Directory -Path $directory -Force | Out-Null
-    }
-    $temp = $Path + '.tmp'
-    [System.IO.File]::WriteAllBytes($temp, $Bytes)
+    [void][System.IO.Directory]::CreateDirectory($directory)
+    $temp = Join-Path $directory ('.restore-' + [guid]::NewGuid().ToString('N').Substring(0, 12) + '.tmp')
     try {
-        if (Test-Path -LiteralPath $Path) {
+        [System.IO.File]::WriteAllBytes($temp, $Bytes)
+        if (Test-Path -LiteralPath $fullPath) {
             # $null は空文字になる。NullString だとバックアップ無しの Replace になる。
-            [System.IO.File]::Replace($temp, $Path, [NullString]::Value)
+            [System.IO.File]::Replace($temp, $fullPath, [NullString]::Value)
         }
         else {
-            [System.IO.File]::Move($temp, $Path)
+            [System.IO.File]::Move($temp, $fullPath)
         }
     }
     catch {
@@ -249,7 +272,7 @@ function Write-FetchCleanupReportTtl {
         }
         throw
     }
-    $written = [System.IO.File]::ReadAllBytes($Path)
+    $written = [System.IO.File]::ReadAllBytes($fullPath)
     if (-not (Test-SameBytes -Left $written -Right $Bytes)) {
         throw '書き込んだ ttl ファイルを読み戻すと、デコード結果と一致しませんでした。'
     }
@@ -259,15 +282,22 @@ if ($MyInvocation.InvocationName -ne '.') {
     Set-StrictMode -Version 2.0
     $ErrorActionPreference = 'Stop'
     try {
+        if (-not [string]::IsNullOrWhiteSpace($SourceFile) -and $FromClipboard) {
+            throw '-SourceFile と -FromClipboard は同時に指定できません。'
+        }
         if ([string]::IsNullOrWhiteSpace($Destination)) {
             $Destination = Join-Path $PSScriptRoot 'Fetch-CleanupReport.ttl'
         }
+        else {
+            $Destination = Resolve-ProviderPath -Path $Destination
+        }
         $text = ''
         if (-not [string]::IsNullOrWhiteSpace($SourceFile)) {
-            if (-not (Test-Path -LiteralPath $SourceFile -PathType Leaf)) {
+            $resolvedSource = Resolve-ProviderPath -Path $SourceFile
+            if (-not (Test-Path -LiteralPath $resolvedSource -PathType Leaf)) {
                 throw "Base64 ファイルが見つかりません: $SourceFile"
             }
-            $text = [System.IO.File]::ReadAllText($SourceFile)
+            $text = [System.IO.File]::ReadAllText($resolvedSource)
         }
         else {
             $text = Get-ClipboardTextRaw

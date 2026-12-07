@@ -1305,7 +1305,7 @@ run_test_18_mkdir_lock_fallback() {
   local fakebin="${TEST_ROOT}/t18/bin"
   mkdir -p -- "$base" "$out_dir" "$fakebin"
   local cmd cmd_path
-  for cmd in bash sh env find xargs sort tr wc cut paste cat cp mktemp readlink dirname basename \
+  for cmd in bash sh env find xargs sort tr wc cut paste cat cp mv chmod mktemp readlink dirname basename \
     date df du sha256sum cksum rm rmdir mkdir sleep head; do
     cmd_path="$(command -v "$cmd")"
     ln -s -- "$cmd_path" "${fakebin}/${cmd}"
@@ -1448,6 +1448,523 @@ run_test_22_unreadable_dir_not_empty() {
 }
 
 # ==============================================================================
+# Test 23: 別サービス全体保護のスキャン警告 (Bug 1) と --fail-on-scan-warning (改善 3)
+# ==============================================================================
+run_test_23_other_service_warning_and_exit3() {
+  printf '\n=== Test 23: 別サービス全体保護の警告と --fail-on-scan-warning ===\n'
+
+  # 1. 兄弟サービス全体 (front/intra-web -> front/intra-api)
+  local base1="${TEST_ROOT}/t23/logs1" out1="${TEST_ROOT}/t23/out1"
+  make_old_file "${base1}/front/logs/intra-web/own_old.log" "${TWO_DAYS_AGO} 08:00:00"
+  make_old_file "${base1}/front/logs/intra-api/sibling_old.log" "${TWO_DAYS_AGO} 08:00:00"
+  mkdir -p -- "${base1}/front/logs/intra-web/mid"
+  make_old_symlink "../../intra-api" "${base1}/front/logs/intra-web/mid/current"
+
+  local rc=0
+  printf 'y\n' | bash "$TARGET_SCRIPT" -d "$base1" -o "$out1" >/dev/null 2>&1 || rc=$?
+  assert_eq "$rc" "0" "Test23: 兄弟サービス全体保護 (既定) は exit 0"
+  assert_exists "${base1}/front/logs/intra-api/sibling_old.log" "Test23: 兄弟サービスの古いファイルは残る"
+  assert_not_exists "${base1}/front/logs/intra-web/own_old.log" "Test23: 自サービスの古いファイルは削除"
+  assert_file_contains "${out1}/delete_target_list.txt" "別のサービスディレクトリ全体" "Test23: 兄弟サービス全体保護の警告文"
+  assert_file_contains "${out1}/delete_target_list.txt" "front/intra-api" "Test23: 対象サービス名を列挙"
+  assert_file_contains "${out1}/delete_target_list.txt" "スキャン警告件数        : 1" "Test23: スキャン警告 1 件"
+  assert_file_not_contains "${out1}/delete_target_list.txt" "[保護範囲の注意]" "Test23: 兄弟サービス全体は保護範囲の注意に入れない"
+
+  # --fail-on-scan-warning 有りで exit 3
+  rc=0
+  bash "$TARGET_SCRIPT" -n --fail-on-scan-warning -d "$base1" -o "$out1" >/dev/null 2>&1 || rc=$?
+  assert_eq "$rc" "3" "Test23: --fail-on-scan-warning 指定で警告ありは exit 3"
+
+  # 2. 別 tier の logs (back/intra-web -> front/logs)
+  local base2="${TEST_ROOT}/t23/logs2" out2="${TEST_ROOT}/t23/out2"
+  make_old_file "${base2}/front/logs/intra-web/f1.log" "${TWO_DAYS_AGO} 08:00:00"
+  make_old_file "${base2}/front/logs/sf-api/f2.log" "${TWO_DAYS_AGO} 08:00:00"
+  make_old_file "${base2}/back/logs/intra-web/b1.log" "${TWO_DAYS_AGO} 08:00:00"
+  mkdir -p -- "${base2}/back/logs/intra-web/mid"
+  make_old_symlink "../../../../front/logs" "${base2}/back/logs/intra-web/mid/current"
+
+  rc=0
+  printf 'y\n' | bash "$TARGET_SCRIPT" -d "$base2" -o "$out2" >/dev/null 2>&1 || rc=$?
+  assert_eq "$rc" "0" "Test23: 別 tier logs 保護は exit 0"
+  assert_exists "${base2}/front/logs/intra-web/f1.log" "Test23: front/intra-web が残る"
+  assert_exists "${base2}/front/logs/sf-api/f2.log" "Test23: front/sf-api が残る"
+  assert_not_exists "${base2}/back/logs/intra-web/b1.log" "Test23: back 側は削除"
+  assert_file_contains "${out2}/delete_target_list.txt" "別のサービスディレクトリ全体" "Test23: 別 tier logs も別サービス全体警告"
+  assert_file_contains "${out2}/delete_target_list.txt" "スキャン警告件数        : 1" "Test23: 複数サービスでも警告 1 件にまとめる"
+  assert_file_not_contains "${out2}/delete_target_list.txt" "[保護範囲の注意]" "Test23: 別 tier logs は注意ではない"
+
+  # 3. 別サービスの一部サブディレクトリのみ -> [保護範囲の注意]、警告 0、--fail-on-scan-warning でも exit 0
+  local base3="${TEST_ROOT}/t23/logs3" out3="${TEST_ROOT}/t23/out3"
+  make_old_file "${base3}/front/logs/intra-api/sub/keep.log" "${TWO_DAYS_AGO} 08:00:00"
+  make_old_file "${base3}/front/logs/intra-api/remove.log" "${TWO_DAYS_AGO} 08:00:00"
+  mkdir -p -- "${base3}/front/logs/intra-web/mid"
+  make_old_symlink "../../intra-api/sub" "${base3}/front/logs/intra-web/mid/current"
+
+  rc=0
+  printf 'y\n' | bash "$TARGET_SCRIPT" --fail-on-scan-warning -d "$base3" -o "$out3" >/dev/null 2>&1 || rc=$?
+  assert_eq "$rc" "0" "Test23: 別サービスの一部だけなら警告 0 で --fail-on-scan-warning も exit 0"
+  assert_exists "${base3}/front/logs/intra-api/sub/keep.log" "Test23: サブディレクトリ配下は残る"
+  assert_not_exists "${base3}/front/logs/intra-api/remove.log" "Test23: サブディレクトリ外は削除"
+  assert_file_contains "${out3}/delete_target_list.txt" "[保護範囲の注意]" "Test23: 一部サブディレクトリは保護範囲の注意"
+  assert_file_contains "${out3}/delete_target_list.txt" "これはスキャンエラーではありません" "Test23: ファイル側にもスキャンエラーでない旨を書く"
+  assert_file_contains "${out3}/delete_target_list.txt" "スキャン警告件数        : 0" "Test23: スキャン警告 0"
+
+  # 4. ヘルプに終了コード表があること
+  local help_txt
+  help_txt="$(bash "$TARGET_SCRIPT" --help)"
+  assert_contains "$help_txt" "--fail-on-scan-warning" "Test23: ヘルプに --fail-on-scan-warning"
+  assert_contains "$help_txt" "終了コード:" "Test23: ヘルプに終了コード表"
+}
+
+# ==============================================================================
+# Test 24: 改行・CR・TAB・バックスラッシュを含むパスの一覧エスケープ (Bug 2) と出力項目 (出力 1)
+# ==============================================================================
+run_test_24_escaped_lists_and_report_header() {
+  printf '\n=== Test 24: 特殊文字パスの一覧 1 行エスケープとレポート対象範囲 ===\n'
+  local base="${TEST_ROOT}/t24/logs" out="${TEST_ROOT}/t24/out"
+  local svc="${base}/front/logs/intra-web"
+  local report="${out}/delete_target_list.txt"
+  local f_lf="${svc}/has"$'\n'"lf.log"
+  local f_cr="${svc}/has"$'\r'"cr.log"
+  local f_tab="${svc}/has"$'\t'"tab.log"
+  local f_bs="${svc}/has\\bs.log"
+  local d_cr="${svc}/mid/dir"$'\r'"cr"
+  make_old_file "$f_lf" "${TWO_DAYS_AGO} 08:00:00"
+  make_old_file "$f_cr" "${TWO_DAYS_AGO} 08:00:00"
+  make_old_file "$f_tab" "${TWO_DAYS_AGO} 08:00:00"
+  make_old_file "$f_bs" "${TWO_DAYS_AGO} 08:00:00"
+  make_old_file "${d_cr}/inner.log" "${TWO_DAYS_AGO} 08:00:00"
+  touch -d "${TWO_DAYS_AGO} 08:00:00" -- "$d_cr"
+
+  bash "$TARGET_SCRIPT" -n -d "$base" -o "$out" >/dev/null 2>&1
+  assert_file_contains "$report" "削除対象ファイル総数    : 5 件" "Test24: ファイル総数 5 件"
+  assert_file_contains "$report" "削除対象ディレクトリ総数: 1 件" "Test24: ディレクトリ総数 1 件"
+  assert_file_contains "$report" "対象範囲                :" "Test24: レポート先頭に対象範囲を記載"
+  assert_file_contains "$report" "空になるディレクトリ(mid)" "Test24: サービス別表の列名変更"
+
+  local file_lines dir_lines
+  file_lines="$(awk '/^\[削除対象ファイル一覧/{f=1;next} /^$/{if(f) exit} f{c++} END{print c+0}' "$report")"
+  dir_lines="$(awk '/^\[削除対象ディレクトリ一覧/{f=1;next} /^$/{if(f) exit} f{c++} END{print c+0}' "$report")"
+  assert_eq "$file_lines" "5" "Test24: 削除対象ファイル一覧の行数が総数 5 と厳密一致"
+  assert_eq "$dir_lines" "1" "Test24: 削除対象ディレクトリ一覧の行数が総数 1 と厳密一致"
+  assert_file_contains "$report" "${svc}/has\\nlf.log" "Test24: LF が \\n にエスケープ"
+  assert_file_contains "$report" "${svc}/has\\rcr.log" "Test24: CR が \\r にエスケープ"
+  assert_file_contains "$report" "${svc}/has\\ttab.log" "Test24: TAB が \\t にエスケープ"
+  assert_file_contains "$report" "${svc}/has\\\\bs.log" "Test24: \\ が \\\\ にエスケープ"
+}
+
+# ==============================================================================
+# Test 25: 確認待ち中の current 張り替え保護 (Bug 3)
+# ==============================================================================
+run_test_25_retarget_current_during_prompt() {
+  printf '\n=== Test 25: 確認待ち中の current 張り替え ===\n'
+  local base="${TEST_ROOT}/t25/logs" out="${TEST_ROOT}/t25/out"
+  local svc="${base}/front/logs/intra-web"
+  local report="${out}/delete_target_list.txt"
+
+  make_old_file "${svc}/mid/gen1/a.log" "${TWO_DAYS_AGO} 08:00:00"
+  make_old_file "${svc}/mid/gen2/b.log" "${TWO_DAYS_AGO} 08:00:00"
+  make_old_file "${svc}/mid/gen3/c.log" "${TWO_DAYS_AGO} 08:00:00"
+  touch -d "${TWO_DAYS_AGO} 08:00:00" -- "${svc}/mid/gen1" "${svc}/mid/gen2" "${svc}/mid/gen3"
+  make_old_symlink "gen1" "${svc}/mid/current"
+
+  local rc=0
+  {
+    wait_for_report_end "$report" || true
+    # 確認待ち中に current を gen1 -> gen2 へ張り替える
+    ln -sfn -- "gen2" "${svc}/mid/current"
+    printf 'y\n'
+  } | bash "$TARGET_SCRIPT" -d "$base" -o "$out" >/dev/null 2>&1 || rc=$?
+
+  assert_eq "$rc" "0" "Test25: exit 0"
+  assert_exists "${svc}/mid/gen1/a.log" "Test25: スキャン時のリンク先 gen1 は残る"
+  assert_exists "${svc}/mid/gen2/b.log" "Test25: 張り替え先 gen2 の古いファイルも残る"
+  assert_exists "${svc}/mid/gen2" "Test25: 張り替え先 gen2 ディレクトリも残る"
+  assert_not_exists "${svc}/mid/gen3" "Test25: 無関係な gen3 は削除される"
+  assert_file_contains "$report" "削除直前の current のリンク先に入ったため" "Test25: スキップ理由を記録"
+}
+
+# ==============================================================================
+# Test 26: 構造パス上のシンボリックリンク (mid / front) と深いリンク非追跡 (Bug 4)
+# ==============================================================================
+run_test_26_structural_symlinks() {
+  printf '\n=== Test 26: 構造パス上のシンボリックリンク (mid / front) ===\n'
+  local base="${TEST_ROOT}/t26/logs" out="${TEST_ROOT}/t26/out"
+  local ext_mid="${TEST_ROOT}/t26/ext_mid"
+  local ext_deep="${TEST_ROOT}/t26/ext_deep"
+  local svc="${base}/front/logs/intra-web"
+  local report="${out}/delete_target_list.txt"
+
+  mkdir -p -- "$svc" "$ext_mid" "$ext_deep"
+  make_old_file "${ext_mid}/old_in_mid.log" "${TWO_DAYS_AGO} 08:00:00"
+  make_old_file "${ext_deep}/deep_outside.log" "${TWO_DAYS_AGO} 08:00:00"
+  ln -s -- "$ext_mid" "${svc}/mid"
+  # 深い無関係なリンク (辿ってはいけない)
+  ln -s -- "$ext_deep" "${svc}/unrelated_link"
+  touch -h -d "${TODAY} 01:00:00" -- "${svc}/unrelated_link"
+
+  bash "$TARGET_SCRIPT" -n -d "$base" -o "$out" >/dev/null 2>&1
+  local expected_mid_file_size expected_link_size expected_svc_size
+  expected_mid_file_size="$(stat -c '%s' -- "${ext_mid}/old_in_mid.log")"
+  expected_link_size="$(stat -c '%s' -- "${svc}/unrelated_link")"
+  expected_svc_size=$(( expected_mid_file_size + expected_link_size ))
+
+  assert_contains "$(delete_target_section "$report")" "${svc}/mid/old_in_mid.log" "Test26: リンク mid 先の古いファイルが削除対象"
+  assert_file_contains "$report" $'E\tfront\tintra-web\tF\t'"${svc}/mid/old_in_mid.log"$'\t' "Test26: リンク mid 先のファイルが E 行に含まれる"
+  assert_file_contains "$report" $'S\tfront\tintra-web\t'"${svc}"$'\t1\t'"${expected_svc_size}"$'\t' "Test26: サービスサイズがリンク mid 先のファイルサイズを含む"
+  assert_file_not_contains "$report" "deep_outside.log" "Test26: 無関係な深いリンク先は構造に含めない"
+
+  # front がシンボリックリンクの場合
+  local base2="${TEST_ROOT}/t26/logs2" out2="${TEST_ROOT}/t26/out2"
+  local ext_front="${TEST_ROOT}/t26/ext_front"
+  local report2="${out2}/delete_target_list.txt"
+  mkdir -p -- "$base2" "${ext_front}/logs/sf-api"
+  make_old_file "${ext_front}/logs/sf-api/a.log" "${TWO_DAYS_AGO} 08:00:00"
+  ln -s -- "$ext_front" "${base2}/front"
+  local a_sz
+  a_sz="$(stat -c '%s' -- "${ext_front}/logs/sf-api/a.log")"
+
+  bash "$TARGET_SCRIPT" -n -d "$base2" -o "$out2" >/dev/null 2>&1
+  assert_file_contains "$report2" "削除対象ファイル総数    : 1 件" "Test26: リンク front 先の古いファイルを削除対象に数える"
+  assert_file_contains "$report2" $'S\tfront\tsf-api\t'"${base2}/front/logs/sf-api"$'\t1\t'"${a_sz}"$'\t' "Test26: リンク front 先のサービスサイズと一致"
+
+  # 壊れたサービスパスリンク -> スキャン警告
+  local base3="${TEST_ROOT}/t26/logs3" out3="${TEST_ROOT}/t26/out3"
+  mkdir -p -- "${base3}/front/logs/intra-web"
+  ln -s -- "${TEST_ROOT}/t26/no_such_target" "${base3}/front/logs/intra-web/mid"
+  bash "$TARGET_SCRIPT" -n -d "$base3" -o "$out3" >/dev/null 2>&1
+  assert_file_contains "${out3}/delete_target_list.txt" "サービスパス上のシンボリックリンク" "Test26: 壊れた mid リンクはスキャン警告"
+}
+
+# ==============================================================================
+# Test 27: パス途中リンクの保護と [多段リンクの途中] (Bug 5 + 改善 6)
+# ==============================================================================
+run_test_27_intermediate_path_symlink() {
+  printf '\n=== Test 27: パス途中のシンボリックリンク保護と [多段リンクの途中] ===\n'
+  local base="${TEST_ROOT}/t27/logs" out="${TEST_ROOT}/t27/out"
+  local svc="${base}/front/logs/intra-web"
+  local report="${out}/delete_target_list.txt"
+
+  make_old_file "${svc}/mid/real_parent/child/keep.log" "${TWO_DAYS_AGO} 08:00:00"
+  make_old_symlink "real_parent" "${svc}/mid/linkdir"
+  make_old_symlink "linkdir/child" "${svc}/mid/current"
+  make_old_file "${svc}/mid/unrelated/drop.log" "${TWO_DAYS_AGO} 08:00:00"
+  touch -d "${TWO_DAYS_AGO} 08:00:00" -- "${svc}/mid/real_parent" "${svc}/mid/real_parent/child" "${svc}/mid/unrelated"
+
+  local rc=0
+  printf 'y\n' | bash "$TARGET_SCRIPT" -d "$base" -o "$out" >/dev/null 2>&1 || rc=$?
+  assert_eq "$rc" "0" "Test27: exit 0"
+  assert_exists "${svc}/mid/linkdir" "Test27: 途中リンク linkdir 自体が残る"
+  assert_exists "${svc}/mid/real_parent/child/keep.log" "Test27: child 配下が残る"
+  assert_not_exists "${svc}/mid/unrelated" "Test27: 無関係な古いファイル・ディレクトリは削除"
+  assert_file_contains "$report" "[多段リンクの途中]" "Test27: [多段リンクの途中] セクションを出力"
+  assert_file_contains "$report" "${svc}/mid/linkdir -> real_parent" "Test27: 途中リンクが明示される"
+  assert_file_contains "$report" "スキャン警告件数        : 0" "Test27: 途中リンクはスキャン警告に含めない"
+}
+
+# ==============================================================================
+# Test 28: 削除ループ中の中断 (SIGTERM) と件数整合 (Bug 6)
+# ==============================================================================
+run_test_28_interrupt_during_deletion() {
+  printf '\n=== Test 28: 削除ループ中の中断 (SIGTERM) ===\n'
+  local base="${TEST_ROOT}/t28/logs" out="${TEST_ROOT}/t28/out"
+  local svc="${base}/front/logs/intra-web"
+  local report="${out}/delete_target_list.txt"
+  local bin="${TEST_ROOT}/t28/bin"
+  mkdir -p -- "$svc" "$bin"
+
+  local i
+  for (( i = 1; i <= 20; i++ )); do
+    make_old_file "${svc}/f_${i}.log" "${TWO_DAYS_AGO} 08:00:00"
+  done
+
+  # 削除時の find -P -delete だけ少し遅らせて SIGTERM を確実に削除中へ届ける
+  local marker="${TEST_ROOT}/t28/deleting.started"
+  cat > "${bin}/find" <<EOF
+#!/bin/bash
+if [[ "\$1" == "-P" ]]; then
+  : > "${marker}"
+  sleep 5
+fi
+exec /usr/bin/find "\$@"
+EOF
+  chmod +x "${bin}/find"
+
+  PATH="${bin}:$PATH" bash "$TARGET_SCRIPT" -d "$base" -o "$out" <<< $'y\n' >/dev/null 2>&1 &
+  local pid=$!
+  local waited=0
+  while [[ ! -e "$marker" && $waited -lt 100 ]]; do
+    sleep 0.1
+    waited=$(( waited + 1 ))
+  done
+  kill -TERM "$pid" 2>/dev/null || true
+  local rc=0
+  wait "$pid" || rc=$?
+
+  assert_eq "$rc" "143" "Test28: 削除中の SIGTERM は exit 143"
+  local remaining
+  remaining="$(find "$svc" -maxdepth 1 -name 'f_*.log' | wc -l)"
+  if (( remaining > 0 )); then
+    pass "Test28: 全件削除する前に止められた (残存 ${remaining} / 20 件)"
+  else
+    fail "Test28: 中断したのに全件削除されてしまった"
+  fi
+  local reported_del actual_del
+  reported_del="$(awk -F'[: ]+' '/^削除済みファイル数/{print $2; exit}' "$report")"
+  actual_del=$(( 20 - remaining ))
+  if [[ -n "$reported_del" ]] && (( reported_del <= actual_del )); then
+    pass "Test28: レポート削除済み件数 (${reported_del}) が実削除件数 (${actual_del}) を超えていない"
+  else
+    fail "Test28: レポート削除済み件数 (${reported_del:-空}) が実削除件数 (${actual_del}) を超過"
+  fi
+  assert_file_contains "$report" "未集計" "Test28: 中断時の実行中チャンクを未集計と記載"
+  assert_file_contains "$report" "件数に残る削除はありません" "Test28: 0 件時は削除済みですと誤記しない"
+}
+
+# ==============================================================================
+# Test 29: TMPDIR がベース配下でも構造一覧に含めない (Bug 7)
+# ==============================================================================
+run_test_29_tmpdir_inside_base() {
+  printf '\n=== Test 29: TMPDIR がベース配下のとき構造一覧から除外 ===\n'
+  local base="${TEST_ROOT}/t29/logs" out="${TEST_ROOT}/t29/out"
+  local inner_tmp="${base}/inner_tmp"
+  mkdir -p -- "${base}/front/logs/intra-web" "$inner_tmp"
+  make_today_file "${base}/front/logs/intra-web/ok.log"
+  local report="${out}/delete_target_list.txt"
+
+  TMPDIR="$inner_tmp" bash "$TARGET_SCRIPT" -n -d "$base" -o "$out" >/dev/null 2>&1
+  assert_file_not_contains "$report" "cleanup_logs." "Test29: 作業ディレクトリが E 行・レポートに含まれない"
+  assert_exists "$inner_tmp" "Test29: inner_tmp 自体は残る"
+}
+
+# ==============================================================================
+# Test 30: 原子的レポート置換 (改善 1)、LC_ALL=C (改善 2)、-xdev (改善 4)、ロックリンク拒否 (改善 5)
+# ==============================================================================
+run_test_30_hardening_improvements() {
+  printf '\n=== Test 30: 原子的置換・ロケール・-xdev・ロックリンク対策 ===\n'
+
+  # 1. 原子的置換失敗時に元レポートが残る
+  local base="${TEST_ROOT}/t30/logs" out="${TEST_ROOT}/t30/out"
+  local bin="${TEST_ROOT}/t30/bin_nomv"
+  mkdir -p -- "${base}/front/logs/intra-web" "$out" "$bin"
+  printf 'ORIGINAL_COMPLETED_REPORT\n' > "${out}/delete_target_list.txt"
+  cat > "${bin}/mv" <<'EOF'
+#!/bin/bash
+exit 1
+EOF
+  chmod +x "${bin}/mv"
+  local rc=0
+  PATH="${bin}:$PATH" bash "$TARGET_SCRIPT" -n -d "$base" -o "$out" >/dev/null 2>&1 || rc=$?
+  assert_eq "$rc" "1" "Test30: mv 失敗時は exit 1"
+  assert_file_contains "${out}/delete_target_list.txt" "ORIGINAL_COMPLETED_REPORT" "Test30: 置換失敗時も元レポートを壊さない"
+  local leftover_tmps
+  leftover_tmps="$(find "$out" -name '.cleanup_report.tmp.*' | wc -l)"
+  assert_eq "$leftover_tmps" "0" "Test30: 置換失敗時に一時ファイルを残さない"
+
+  # 2. -xdev が find に渡されること (およびヘルプ記載)
+  local bin_xdev="${TEST_ROOT}/t30/bin_xdev"
+  local find_log="${TEST_ROOT}/t30/find_args.log"
+  mkdir -p -- "$bin_xdev"
+  cat > "${bin_xdev}/find" <<EOF
+#!/bin/bash
+printf '%s\n' "\$*" >> "${find_log}"
+exec /usr/bin/find "\$@"
+EOF
+  chmod +x "${bin_xdev}/find"
+  PATH="${bin_xdev}:$PATH" bash "$TARGET_SCRIPT" -n -d "$base" -o "$out" >/dev/null 2>&1
+  assert_file_contains "$find_log" "-xdev" "Test30: find に -xdev を渡している"
+  assert_contains "$(bash "$TARGET_SCRIPT" --help)" "-xdev" "Test30: ヘルプに -xdev の走査範囲を記載"
+  assert_file_contains "${out}/delete_target_list.txt" "Filesystem" "Test30: df は C ロケール (Filesystem ヘッダ)"
+
+  # 3. ロックパスがシンボリックリンクなら拒否しリンク先を変えない
+  local lock_base="${TEST_ROOT}/t30/lock_base" lock_out="${TEST_ROOT}/t30/lock_out"
+  mkdir -p -- "$lock_base" "$lock_out"
+  local victim="${TEST_ROOT}/t30/victim.txt"
+  printf 'DO_NOT_TOUCH\n' > "$victim"
+  local lb_real lb_hash lock_path
+  lb_real="$(readlink -f -- "$lock_base")"
+  lb_hash="$(printf '%s' "$lb_real" | sha256sum | awk '{print $1}')"
+  if [[ -d /var/lock && -w /var/lock ]]; then
+    lock_path="/var/lock/cleanup_logs.${lb_hash}.lock"
+  else
+    lock_path="${lock_out}/.cleanup_logs.${lb_hash}.lock"
+  fi
+  rm -f -- "$lock_path"
+  ln -s -- "$victim" "$lock_path"
+  rc=0
+  bash "$TARGET_SCRIPT" -n -d "$lock_base" -o "$lock_out" >/dev/null 2>&1 || rc=$?
+  rm -f -- "$lock_path"
+  assert_eq "$rc" "1" "Test30: シンボリックリンクのロックファイルは exit 1"
+  assert_eq "$(cat "$victim")" "DO_NOT_TOUCH" "Test30: リンク先のファイル内容が変わっていない"
+}
+
+# ==============================================================================
+# Test 31: current -> / はスキャン警告になり --fail-on-scan-warning で exit 3
+# ==============================================================================
+run_test_31_current_root_warning() {
+  printf '\n=== Test 31: current -> / のスキャン警告 ===\n'
+  local base="${TEST_ROOT}/t31/logs" out="${TEST_ROOT}/t31/out"
+  mkdir -p -- "${base}/front/logs/intra-web/mid" "$out"
+  ln -s / "${base}/front/logs/intra-web/mid/current"
+  make_old_file "${base}/front/logs/intra-web/old.log" "${YESTERDAY} 12:00:00"
+
+  local rc=0
+  bash "$TARGET_SCRIPT" -n --fail-on-scan-warning -d "$base" -o "$out" >/dev/null 2>&1 || rc=$?
+  assert_eq "$rc" "3" "Test31: current -> / で --fail-on-scan-warning は exit 3"
+  local rep="${out}/delete_target_list.txt"
+  assert_contains "$(cat "$rep")" "削除対象ファイル総数    : 0 件" "Test31: 削除対象は 0 件"
+  assert_contains "$(cat "$rep")" "スキャン警告件数        : 1" "Test31: スキャン警告 1 件"
+  assert_contains "$(cat "$rep")" "ベースディレクトリ以上を含む" "Test31: ベース以上を含む警告本文が出る"
+}
+
+# ==============================================================================
+# Test 32: 壊れた mid リンクは削除されない & 壊れた current -> missing/.. で誤保護しない
+# ==============================================================================
+run_test_32_broken_mid_and_dotdot_current() {
+  printf '\n=== Test 32: 壊れた mid リンク非削除 & missing/.. の current 非誤保護 ===\n'
+  local base="${TEST_ROOT}/t32/logs" out="${TEST_ROOT}/t32/out"
+  mkdir -p -- "${base}/front/logs/intra-web" "${base}/front/logs/intra-api/mid" "$out"
+
+  # 1) 古い mtime の壊れた mid シンボリックリンク
+  ln -s /nonexistent_t32_mid "${base}/front/logs/intra-web/mid"
+  touch -h -d "${YESTERDAY} 12:00:00" "${base}/front/logs/intra-web/mid"
+
+  # 2) missing_dir/.. を指す壊れた current リンク (readlink -m だと mid を指してしまう)
+  ln -s "missing_dir/.." "${base}/front/logs/intra-api/mid/current"
+  make_old_file "${base}/front/logs/intra-api/mid/old_should_delete.log" "${YESTERDAY} 12:00:00"
+
+  local rc=0
+  printf 'y\n' | bash "$TARGET_SCRIPT" -d "$base" -o "$out" >/dev/null 2>&1 || rc=$?
+  assert_eq "$rc" "0" "Test32: 正常終了"
+  assert_exists "${base}/front/logs/intra-web/mid" "Test32: 壊れた mid リンク自身は削除されない"
+  assert_not_exists "${base}/front/logs/intra-api/mid/old_should_delete.log" "Test32: 壊れた current(missing/..) で mid 配下が誤保護されず削除される"
+  assert_exists "${base}/front/logs/intra-api/mid/current" "Test32: 壊れた current リンク自体は残る"
+  local rep
+  rep="$(cat "${out}/delete_target_list.txt")"
+  assert_contains "$rep" "リンク先が存在しません: リンク自体を除外" "Test32: 壊れた current の記録が残る"
+  assert_not_contains "$rep" "[保護範囲の注意]" "Test32: 壊れた current で不要な保護範囲の注意を出さない"
+}
+
+# ==============================================================================
+# Test 33: ベース内別パスを指す構造シンボリックリンクは重複走査しない
+# ==============================================================================
+run_test_33_overlapping_structural_symlink() {
+  printf '\n=== Test 33: ベース内重複の構造シンボリックリンク拒否 ===\n'
+  local base="${TEST_ROOT}/t33/logs" out="${TEST_ROOT}/t33/out"
+  mkdir -p -- "${base}/front/logs/intra-api/mid" "${base}/front/logs/intra-web" "$out"
+  make_old_file "${base}/front/logs/intra-api/mid/one.log" "${YESTERDAY} 12:00:00"
+  ln -s ../intra-api/mid "${base}/front/logs/intra-web/mid"
+
+  local rc=0
+  bash "$TARGET_SCRIPT" -n -d "$base" -o "$out" >/dev/null 2>&1 || rc=$?
+  assert_eq "$rc" "0" "Test33: -n 正常終了"
+  local rep
+  rep="$(cat "${out}/delete_target_list.txt")"
+  assert_contains "$rep" "削除対象ファイル総数    : 1 件" "Test33: ファイルが二重計上されない (1件)"
+  assert_contains "$rep" "重複するため辿りません" "Test33: 重複構造リンクのスキャン警告が出る"
+
+  # サービス自身が無効な構造リンクのとき [ディレクトリなし] ではなく [リンク異常のため未走査]
+  local base2="${TEST_ROOT}/t33/logs2" out2="${TEST_ROOT}/t33/out2"
+  mkdir -p -- "${base2}/front/logs" "$out2"
+  ln -s /nonexistent_t33_svc "${base2}/front/logs/intra-web"
+  bash "$TARGET_SCRIPT" -n -d "$base2" -o "$out2" >/dev/null 2>&1
+  local rep2
+  rep2="$(cat "${out2}/delete_target_list.txt")"
+  assert_contains "$rep2" "[リンク異常のため未走査]" "Test33: リンク異常サービスは [リンク異常のため未走査] 表示"
+  assert_contains "$rep2" "リンク異常(未走査)" "Test33: ECSサービス表でも リンク異常(未走査)"
+}
+
+# ==============================================================================
+# Test 34: 削除時に chmod 000 になった空ディレクトリはスキップではなく失敗 (exit 1)
+# ==============================================================================
+run_test_34_unreadable_empty_dir_fails() {
+  printf '\n=== Test 34: chmod 000 空ディレクトリ削除は失敗 ===\n'
+  if (( $(id -u) == 0 )); then
+    printf '  [SKIP] root 実行のため chmod 000 権限テストをスキップ\n'
+    return 0
+  fi
+  local base="${TEST_ROOT}/t34/logs" out="${TEST_ROOT}/t34/out"
+  mkdir -p -- "${base}/front/logs/intra-web/mid/lockme" "$out"
+  touch -d "${YESTERDAY} 12:00:00" "${base}/front/logs/intra-web/mid/lockme"
+
+  local fifo="${TEST_ROOT}/t34/in.fifo"
+  mkfifo "$fifo"
+  local rc=0
+  bash "$TARGET_SCRIPT" -d "$base" -o "$out" < "$fifo" >/dev/null 2>&1 &
+  local spid=$!
+  exec 3>"$fifo"
+  local i
+  for (( i = 0; i < 100; i++ )); do
+    if [[ -f "${out}/delete_target_list.txt" ]]; then
+      break
+    fi
+    sleep 0.1
+  done
+  chmod 000 "${base}/front/logs/intra-web/mid/lockme"
+  printf 'y\n' >&3
+  exec 3>&-
+  wait "$spid" || rc=$?
+  chmod 755 "${base}/front/logs/intra-web/mid/lockme" 2>/dev/null || true
+
+  assert_eq "$rc" "1" "Test34: chmod 000 空ディレクトリは exit 1 (失敗)"
+  local rep
+  rep="$(cat "${out}/delete_target_list.txt")"
+  assert_contains "$rep" "削除済みディレクトリ数  : 0 件 (スキップ: 0 件, 失敗: 1 件)" "Test34: スキップではなく失敗 1 件"
+  assert_contains "$rep" $'D\t失敗\t' "Test34: 削除失敗詳細に D 失敗 として記録"
+}
+
+# ==============================================================================
+# Test 35: TMPDIR が mid 配下でも TMPDIR 自身を削除対象にしない & LC_ALL=C の表整列
+# ==============================================================================
+run_test_35_tmpdir_in_mid_and_c_locale_align() {
+  printf '\n=== Test 35: mid 配下の TMPDIR 保護 & LC_ALL=C 表整列 ===\n'
+  local base="${TEST_ROOT}/t35/logs" out="${TEST_ROOT}/t35/out"
+  local mid_tmp="${base}/front/logs/intra-web/mid/my_tmp"
+  mkdir -p -- "$mid_tmp" "$out"
+  make_old_file "${mid_tmp}/old.log" "${YESTERDAY} 12:00:00"
+  touch -d "${YESTERDAY} 12:00:00" "$mid_tmp"
+
+  local rc=0
+  LC_ALL=C TMPDIR="$mid_tmp" bash "$TARGET_SCRIPT" -n -d "$base" -o "$out" >/dev/null 2>&1 || rc=$?
+  assert_eq "$rc" "0" "Test35: LC_ALL=C + TMPDIR in mid で正常終了"
+  local rep
+  rep="$(cat "${out}/delete_target_list.txt")"
+  assert_contains "$rep" "削除対象ファイル総数    : 1 件" "Test35: 古いファイルは削除対象"
+  assert_contains "$rep" "削除対象ディレクトリ総数: 0 件" "Test35: TMPDIR 親ディレクトリは削除対象に入らない"
+  local hdr_line total_line
+  hdr_line="$(grep '^対象ディレクトリ' "${out}/delete_target_list.txt" | head -n 1)"
+  total_line="$(grep '^合計' "${out}/delete_target_list.txt" | head -n 1)"
+  assert_contains "$hdr_line" "  空になるディレクトリ(mid)" "Test35: LC_ALL=C でも見出し列間に余白がある"
+  if [[ "$total_line" == *"合計  "* ]]; then
+    pass "Test35: LC_ALL=C でも合計ラベルが適切にパディングされる"
+  else
+    fail "Test35: LC_ALL=C で合計ラベルのパディングが壊れている ($total_line)"
+  fi
+}
+
+# ==============================================================================
+# Test 36: 構造リンク配下の多段 current で論理パスへ読み替え & 画面表示に出る
+# ==============================================================================
+run_test_36_struct_link_intermediate_display() {
+  printf '\n=== Test 36: 構造リンク配下の多段 current 論理パス表示 ===\n'
+  local base="${TEST_ROOT}/t36/logs" ext_mid="${TEST_ROOT}/t36/ext_mid" out="${TEST_ROOT}/t36/out"
+  mkdir -p -- "${base}/front/logs/intra-web" "${ext_mid}/keep_dir" "$out"
+  ln -s "$ext_mid" "${base}/front/logs/intra-web/mid"
+  ln -s keep_dir "${ext_mid}/hop1"
+  ln -s hop1 "${ext_mid}/current"
+  make_old_file "${ext_mid}/keep_dir/k.log" "${YESTERDAY} 12:00:00"
+  touch -h -d "${YESTERDAY} 12:00:00" "${ext_mid}/hop1" "${ext_mid}/current"
+
+  local stdout_out
+  stdout_out="$(bash "$TARGET_SCRIPT" -n -d "$base" -o "$out" 2>/dev/null)"
+  local rep
+  rep="$(cat "${out}/delete_target_list.txt")"
+  assert_contains "$rep" "${base}/front/logs/intra-web/mid/hop1 -> keep_dir" "Test36: 構造リンク配下の途中リンクが論理パスへ読み替えられる"
+  assert_contains "$stdout_out" "[多段リンクの途中]" "Test36: 画面表示にも [多段リンクの途中] が出る"
+  assert_contains "$stdout_out" "${base}/front/logs/intra-web/mid/hop1 -> keep_dir" "Test36: 画面表示の途中リンクも論理パス"
+}
+
+# ==============================================================================
 # テスト実行
 # ==============================================================================
 run_test_1_full_e2e
@@ -1472,6 +1989,20 @@ run_test_19_base_real_path
 run_test_20_trailing_slash_chain
 run_test_21_batch_delete
 run_test_22_unreadable_dir_not_empty
+run_test_23_other_service_warning_and_exit3
+run_test_24_escaped_lists_and_report_header
+run_test_25_retarget_current_during_prompt
+run_test_26_structural_symlinks
+run_test_27_intermediate_path_symlink
+run_test_28_interrupt_during_deletion
+run_test_29_tmpdir_inside_base
+run_test_30_hardening_improvements
+run_test_31_current_root_warning
+run_test_32_broken_mid_and_dotdot_current
+run_test_33_overlapping_structural_symlink
+run_test_34_unreadable_empty_dir_fails
+run_test_35_tmpdir_in_mid_and_c_locale_align
+run_test_36_struct_link_intermediate_display
 
 printf '\n================================================================================\n'
 printf 'テスト結果サマリ: PASS=%d, FAIL=%d\n' "$PASS_COUNT" "$FAIL_COUNT"

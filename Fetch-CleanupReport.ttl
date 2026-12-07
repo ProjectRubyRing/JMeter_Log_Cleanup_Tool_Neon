@@ -1,9 +1,12 @@
 ; Fetch-CleanupReport.ttl
 ; Tera Term 4.78 以降の SSH SCP で cleanup_logs.sh のレポートを受信し、
 ; Windows PowerShell 5.1 で Excel へ変換する。
-; パスの正規表現は Shift_JIS で解釈する。受信前に保存先の同名ファイルを削除する。
-; 受信の完了は、ファイルサイズが 3 秒変わらず、かつ末尾近くに INVENTORY_TSV_END の行が
-; あることで確かめる (回線が一時的に止まった途中のファイルを完了と誤認しない)。
+; パスの正規表現は Tera Term 5 系では UTF8、4 系では SJIS で解釈する。
+; 受信前に保存先の同名ファイルを削除する。
+; 受信の完了は、ファイルサイズが 3 秒変わらず、かつ INVENTORY_TSV_END の行のあとに
+; [削除実行結果] とステータス行 (末尾改行まで) があることで確かめる
+; (回線が一時的に止まった途中ファイルや確認待ちファイルを完了と誤認しない)。
+; タイムアウトは最後にサイズが増えてから 600 秒のアイドル時間とする。
 ;
 ; 起動例:
 ;   ttpmacro.exe Fetch-CleanupReport.ttl 10.0.0.5 ec2-user /var/tmp/cleanup_reports/delete_target_list.txt C:\Temp\delete_target_list.txt 22
@@ -18,13 +21,25 @@
 ;
 ; パスワードはマクロに書かない。/ask4passwd により Tera Term のダイアログで入力する。
 
-host = param2
-user = param3
-remote = param4
-local = param5
+host = ''
+user = ''
+remote = ''
+local = ''
 port = '22'
 keyfile = ''
 
+if paramcnt >= 2 then
+  host = param2
+endif
+if paramcnt >= 3 then
+  user = param3
+endif
+if paramcnt >= 4 then
+  remote = param4
+endif
+if paramcnt >= 5 then
+  local = param5
+endif
 if paramcnt >= 6 then
   if param6 <> '' then
     port = param6
@@ -35,32 +50,45 @@ if paramcnt >= 7 then
 endif
 
 if host = '' then
+  inputstr = ''
   inputbox 'SSHホスト名またはIPアドレス' 'ログクリーンアップレポート取得' ''
-  if result = 0 then
+  if inputstr = '' then
     end
   endif
   host = inputstr
 endif
 if user = '' then
+  inputstr = ''
   inputbox 'SSHユーザー' 'ログクリーンアップレポート取得' ''
-  if result = 0 then
+  if inputstr = '' then
     end
   endif
   user = inputstr
 endif
 if remote = '' then
+  inputstr = ''
   inputbox 'リモートのレポートファイル（フルパス）' 'ログクリーンアップレポート取得' '/var/tmp/cleanup_reports/delete_target_list.txt'
-  if result = 0 then
+  if inputstr = '' then
     end
   endif
   remote = inputstr
 endif
 if local = '' then
+  inputstr = ''
   inputbox 'Windows側の保存ファイル（フルパス）' 'ログクリーンアップレポート取得' 'C:\Temp\delete_target_list.txt'
-  if result = 0 then
+  if inputstr = '' then
     end
   endif
   local = inputstr
+endif
+
+; Tera Term 5 系は内部 UTF-8 のため UTF8 正規表現、4 系は Shift_JIS のため SJIS 正規表現を使う。
+; 4 系での「表」対策 (2 バイト目が 0x5C) と 5 系での UTF-8 誤解釈防止を両立する。
+getver ttver '5.0'
+if result >= 0 then
+  regexoption 'UTF8'
+else
+  regexoption 'SJIS'
 endif
 
 localnorm = local
@@ -70,12 +98,13 @@ if result = 1 then
   goto slashloop
 endif
 
-; 表 など、Shift_JIS の 2 バイト目が 0x5C の文字をバックスラッシュと誤らない。
-regexoption 'SJIS'
-strmatch localnorm '^(.*)\\[^\\]+$'
+strmatch localnorm '^([A-Za-z]:\\.*|\\\\[^\\]+\\[^\\]+.*)\\[^\\]+$'
 if result = 0 then
-  messagebox 'ローカルファイルはフルパスで指定してください。' 'パス'
-  end
+  strmatch localnorm '^([A-Za-z]:\\)[^\\]+$'
+  if result = 0 then
+    messagebox 'ローカルファイルはドライブ文字または UNC のフルパスで指定してください。' 'パス'
+    end
+  endif
 endif
 localdir = groupmatchstr1
 foldersearch localdir
@@ -88,6 +117,14 @@ if result = 0 then
   end
 endif
 
+hostarg = host
+strmatch hostarg ':'
+if result > 0 then
+  strmatch hostarg '^\[.*\]$'
+  if result = 0 then
+    sprintf2 hostarg '[%s]' host
+  endif
+endif
 userarg = user
 strmatch userarg '\s'
 if result > 0 then
@@ -101,9 +138,9 @@ if keyfile <> '' then
   endif
 endif
 if keyfile = '' then
-  sprintf2 connectcmd '%s:%s /ssh /2 /auth=password /user=%s /ask4passwd' host port userarg
+  sprintf2 connectcmd '%s:%s /ssh /2 /auth=password /user=%s /ask4passwd' hostarg port userarg
 else
-  sprintf2 connectcmd '%s:%s /ssh /2 /auth=publickey /user=%s /ask4passwd /keyfile=%s' host port userarg keyarg
+  sprintf2 connectcmd '%s:%s /ssh /2 /auth=publickey /user=%s /ask4passwd /keyfile=%s' hostarg port userarg keyarg
 endif
 connect connectcmd
 if result <> 2 then
@@ -112,7 +149,8 @@ if result <> 2 then
 endif
 
 timeout = 15
-wait '$' '#' '>'
+wait '$' '#' '>' '%'
+timeout = 0
 
 ; scprecv は転送完了を待たない。古いファイルが残っていると、転送前のサイズで完了と誤認する。
 filesearch localnorm
@@ -124,41 +162,102 @@ if result = 1 then
   endif
 endif
 
+; Tera Term 5 等で転送中ファイルに filestat が -1 を返す際、書き込み共有でサイズを取得する一時ファイル
+getenv 'TEMP' sztmpdir
+if sztmpdir = '' then
+  sztmpdir = localdir
+endif
+random szrnd 999999
+sprintf2 sztmpfile '%s\cleanup_scp_size_%d.tmp' sztmpdir szrnd
+
 scprecv remote localnorm
 
-; サイズが 3 秒変わらなくても、末尾に INVENTORY_TSV_END が無ければ途中とみなして待ち続ける。
-; 大きなレポートに備えて最大 600 秒待つ。
-retry = 0
-prevsize = -1
+; サイズが 3 秒変わらなくても、INVENTORY_TSV_END の後に [削除実行結果] とステータス行が
+; 揃うまで未完了とみなして待ち続ける。
+; タイムアウトは最後にサイズが増えてから 600 秒のアイドル時間とする。
+; scprecv が失敗して保存先ファイルが無い場合は 600 秒待たずに約 30 秒で終了する。
+idle = 0
+waitstart = 0
+seenfile = 0
+prevsize_str = ''
+cursize = -1
+cursize_str = ''
 stable = 0
 fullscanned = -1
 fullfound = 0
+openfailed = 0
 :waitloop
 mpause 1000
-retry = retry + 1
 filesearch localnorm
-if result = 0 goto waitnext
+if result = 0 then
+  if seenfile = 1 then
+    filedelete sztmpfile
+    messagebox 'SCP受信に失敗したため保存していません。リモートのパス、権限、接続状態を確認してください。' 'SCP'
+    end
+  endif
+  waitstart = waitstart + 1
+  if waitstart >= 30 then
+    filedelete sztmpfile
+    messagebox 'SCP受信に失敗したため保存していません。リモートのパス、権限、接続状態を確認してください。' 'SCP'
+    end
+  endif
+  goto waitloop
+endif
+seenfile = 1
+cursize = -1
+cursize_str = ''
+statok = 0
 filestat localnorm cursize mtime drive
-if result = -1 goto waitnext
-if cursize <= 0 goto waitnext
-if cursize <> prevsize goto sizenext
+if result = 0 then
+  statok = 1
+  openfailed = 0
+  if cursize >= 0 then
+    int2str cursize_str cursize
+  else
+    call getsharedsize
+    if cursize_str = '' then
+      int2str cursize_str cursize
+    endif
+  endif
+else
+  ; Tera Term 5 は SCP 書き込み中のファイルに対し filestat が -1 を返す。
+  ; 書き込み共有でサイズを取得し、転送が進んでいる間はアイドル時間をリセットする。
+  openfailed = 1
+  call getsharedsize
+endif
+if cursize_str = '' goto waitidle
+if cursize_str = '0' goto waitidle
+strcompare cursize_str prevsize_str
+if result <> 0 then
+  prevsize_str = cursize_str
+  idle = 0
+  stable = 0
+  goto waitloop
+endif
+idle = idle + 1
+if statok = 0 goto waitcheckidle
 stable = stable + 1
-if stable < 3 goto waitnext
+if stable < 3 goto waitcheckidle
 call checkcomplete
 if complete = 1 goto received
 stable = 0
-goto waitnext
-:sizenext
-prevsize = cursize
-stable = 0
-:waitnext
-if retry < 600 goto waitloop
-messagebox 'SCP受信の完了を確認できませんでした。レポートの末尾 (INVENTORY_TSV_END) が届いていません。保存先のファイルを確認してください。' 'SCP'
+goto waitcheckidle
+:waitidle
+idle = idle + 1
+:waitcheckidle
+if idle < 600 goto waitloop
+filedelete sztmpfile
+if openfailed = 1 then
+  messagebox 'SCP受信の完了を確認できませんでした。保存先ファイルを開けない状態が続きました（転送中または別プロセスがロック中の可能性があります）。保存先のファイルを確認してください。' 'SCP'
+else
+  messagebox 'SCP受信の完了を確認できませんでした。レポートの末尾 (INVENTORY_TSV_END と [削除実行結果] のステータス行) が届いていません。確認待ちのまま転送していないか、保存先のファイルを確認してください。' 'SCP'
+endif
 end
 
 :received
+filedelete sztmpfile
 ps1 = param1
-strreplace ps1 1 'Fetch-CleanupReport\.ttl$' 'Convert-CleanupReportToExcel.ps1'
+strreplace ps1 1 '(?i)Fetch-CleanupReport\.ttl$' 'Convert-CleanupReportToExcel.ps1'
 if result <> 1 then
   messagebox '変換スクリプトのパスを特定できませんでした。受信したテキストを手動で変換してください。' '変換'
   end
@@ -169,13 +268,28 @@ if result <> 1 then
   end
 endif
 
-ps_exe = 'C:\Windows\Sysnative\WindowsPowerShell\v1.0\powershell.exe'
+getenv 'SystemRoot' sysroot
+if sysroot = '' then
+  sysroot = 'C:\Windows'
+endif
+sprintf2 ps_exe '%s\Sysnative\WindowsPowerShell\v1.0\powershell.exe' sysroot
 filesearch ps_exe
 if result <> 1 then
-  ps_exe = 'C:\Windows\System32\WindowsPowerShell\v1.0\powershell.exe'
+  sprintf2 ps_exe '%s\System32\WindowsPowerShell\v1.0\powershell.exe' sysroot
 endif
 
-sprintf2 pscmd '"%s" -NoProfile -Sta -ExecutionPolicy Bypass -File "%s" -InputFile "%s"' ps_exe ps1 localnorm
+strlen ps_exe
+cmdlen = result
+strlen ps1
+cmdlen = cmdlen + result
+strlen localnorm
+cmdlen = cmdlen + result + 74
+if cmdlen > 505 then
+  messagebox 'パスが長すぎるため自動変換を起動できません。受信したテキストを手動で変換してください。' '変換'
+  end
+endif
+
+sprintf2 pscmd '"%s" -NoProfile -Sta -ExecutionPolicy Bypass -File "%s" -InputFile:"%s"' ps_exe ps1 localnorm
 exec pscmd 'show' 1
 if result <> 0 then
   messagebox 'Excel変換に失敗しました。PowerShellのメッセージを確認してください。' '変換エラー'
@@ -187,32 +301,105 @@ sendln 'exit'
 closett
 end
 
-; --- 受信したファイルに INVENTORY_TSV_END の行があれば complete = 1 ---
+; --- 書き込み共有でファイルサイズ文字列を cursize_str へ取得する (filestat 失敗時用) ---
+:getsharedsize
+cursize_str = ''
+szline = ''
+filedelete sztmpfile
+setenv 'TTL_CLEANUP_SZ_SRC' localnorm
+setenv 'TTL_CLEANUP_SZ_OUT' sztmpfile
+exec 'cmd.exe /d /v:off /c for %I in ("%TTL_CLEANUP_SZ_SRC%") do @>"%TTL_CLEANUP_SZ_OUT%" echo(%~zI' 'hide' 1
+fileopen szfh sztmpfile 0
+if szfh <> -1 then
+  filereadln szfh szline
+  szrc = result
+  fileclose szfh
+  if szrc = 0 then
+    strtrim szline ' '#9#13#10
+    strmatch szline '^[0-9]+$'
+    if result > 0 then
+      cursize_str = szline
+    endif
+  endif
+endif
+filedelete sztmpfile
+return
+
+; --- 受信したファイルに INVENTORY_TSV_END と [削除実行結果] のステータス行があれば complete = 1 ---
 ; 前後の改行も含めて探すので、同じ文字を含むパスの行とは一致しない。
+; 確認待ちのままのファイル (INVENTORY_TSV_END のみで [削除実行結果] が無い状態) は未完了とする。
+; レポート本体は UTF-8 のため、日本語マーカーは Tera Term 4/5 共通で一致する UTF-8 バイト列で探す。
 ; filestrseek は 1 MB に約 2 秒かかる。後ろに続くのは削除結果の節だけなので、まず末尾 1 MB を探し、
-; 無ければ同じサイズにつき 1 回だけ全体を探す。書き込み中で開けないときは未完了とみなす。
+; 無ければ同じサイズにつき 1 回だけ全体を探す。書き込み中で開けないときは openfailed = 1 で未完了とする。
 :checkcomplete
 complete = 0
-fileopen fh localnorm 0
-if fh = -1 return
-marker = #10'INVENTORY_TSV_END'#10
-; fileseek は負の位置を受け付けないため、先頭からの位置で指定する
-if cursize > 1048576 then
-  seekpos = cursize - 1048576
-  fileseek fh seekpos 0
+getver checkver '4.85'
+if result >= 0 then
+  fileopen fh localnorm 0 1
+else
+  fileopen fh localnorm 0
 endif
-filestrseek fh marker
-if result = 1 then
+if fh = -1 then
+  openfailed = 1
+  return
+endif
+openfailed = 0
+marker_end_lf = #10'INVENTORY_TSV_END'#10
+marker_end_cr = #10'INVENTORY_TSV_END'#13#10
+; UTF-8: "[削除実行結果]\n" / "[削除実行結果]\r\n"
+marker_res_lf = #91#229#137#138#233#153#164#229#174#159#232#161#140#231#181#144#230#158#156#93#10
+marker_res_cr = #91#229#137#138#233#153#164#229#174#159#232#161#140#231#181#144#230#158#156#93#13#10
+; UTF-8: "ステータス: "
+marker_stat = #227#130#185#227#131#134#227#131#188#227#130#191#227#130#185#58#32
+marker_nl = #10
+; fileseek は負の位置を受け付けないため、先頭からの位置で指定する (2GB超で負になった場合は 0 から探す)
+startpos = 0
+if cursize > 1048576 then
+  startpos = cursize - 1048576
+  fileseek fh startpos 0
+endif
+call findmarkers
+if foundmarkers = 1 then
   complete = 1
 elseif cursize > 1048576 then
   if cursize <> fullscanned then
     fullscanned = cursize
     fullfound = 0
+    startpos = 0
     fileseek fh 0 0
-    filestrseek fh marker
-    if result = 1 fullfound = 1
+    call findmarkers
+    if foundmarkers = 1 fullfound = 1
   endif
   complete = fullfound
 endif
 fileclose fh
+return
+
+:findmarkers
+foundmarkers = 0
+filestrseek fh marker_end_lf
+if result = 1 then
+  filestrseek fh marker_res_lf
+  if result = 1 then
+    filestrseek fh marker_stat
+    if result = 1 then
+      filestrseek fh marker_nl
+      if result = 1 then
+        foundmarkers = 1
+        return
+      endif
+    endif
+  endif
+endif
+; CRLF 改行で保存されたレポートも判定できるようフォールバックする
+fileseek fh startpos 0
+filestrseek fh marker_end_cr
+if result <> 1 return
+filestrseek fh marker_res_cr
+if result <> 1 return
+filestrseek fh marker_stat
+if result <> 1 return
+filestrseek fh marker_nl
+if result <> 1 return
+foundmarkers = 1
 return
