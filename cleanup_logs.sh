@@ -2020,16 +2020,7 @@ write_initial_report_file() {
       printf '\n'
     fi
 
-    if (( ${#INTERMEDIATE_LINK_RECORDS[@]} > 0 )); then
-    printf '%s\n' "[多段リンクの途中]"
-    local irec
-    for irec in "${INTERMEDIATE_LINK_RECORDS[@]}"; do
-      printf '  %s\n' "$irec"
-    done
-    printf '\n'
-  fi
-
-  if (( ${#PROTECTION_NOTES[@]} > 0 )); then
+    if (( ${#PROTECTION_NOTES[@]} > 0 )); then
       printf '%s\n' "[保護範囲の注意]"
       local pnote
       for pnote in "${PROTECTION_NOTES[@]}"; do
@@ -2493,6 +2484,7 @@ execute_deletion() {
   status_text="$(deletion_status_text)"
 
   # 出力ファイルへ削除結果と削除後ディスク容量を原子的に追記・置き換え
+  local report_rc=0
   if {
     printf '\n'
     printf '%s\n' "$SEPARATOR_LINE"
@@ -2514,6 +2506,7 @@ execute_deletion() {
     RESULT_WRITTEN=1
   else
     err "削除結果のレポート追記に失敗しました: ${OUTPUT_FILE}"
+    report_rc=1
   fi
 
   # 画面にも削除結果と削除後ディスク容量を表示
@@ -2530,11 +2523,16 @@ execute_deletion() {
   printf '\n'
   printf '%s\n' "$disk_after"
   printf '\n'
-  printf '削除後のディスク容量を以下のファイルに追記しました:\n'
-  printf '  %s\n' "$OUTPUT_FILE"
+  if (( report_rc == 0 )); then
+    printf '削除後のディスク容量を以下のファイルに追記しました:\n'
+    printf '  %s\n' "$OUTPUT_FILE"
+  fi
 
   if (( DEL_FILES_FAILED > 0 || DEL_DIRS_FAILED > 0 )); then
     err "一部のファイルまたはディレクトリの削除に失敗しました (ファイル失敗: ${DEL_FILES_FAILED}, ディレクトリ失敗: ${DEL_DIRS_FAILED})。"
+    return 1
+  fi
+  if (( report_rc != 0 )); then
     return 1
   fi
 
@@ -2553,9 +2551,10 @@ append_result_status() {
     printf 'ステータス: %s\n' "$status"
   } | append_report_block_atomic; then
     RESULT_WRITTEN=1
-  else
-    err "削除結果ステータスのレポート追記に失敗しました: ${OUTPUT_FILE}"
+    return 0
   fi
+  err "削除結果ステータスのレポート追記に失敗しました: ${OUTPUT_FILE}"
+  return 1
 }
 
 # ------------------------------------------------------------------------------

@@ -1660,6 +1660,11 @@ run_test_27_intermediate_path_symlink() {
   assert_file_contains "$report" "[多段リンクの途中]" "Test27: [多段リンクの途中] セクションを出力"
   assert_file_contains "$report" "${svc}/mid/linkdir -> real_parent" "Test27: 途中リンクが明示される"
   assert_file_contains "$report" "スキャン警告件数        : 0" "Test27: 途中リンクはスキャン警告に含めない"
+  local section_count link_lines
+  section_count="$(grep -c -- '^\[多段リンクの途中\]$' "$report" || true)"
+  assert_eq "$section_count" "1" "Test27: [多段リンクの途中] は 1 回だけ"
+  link_lines="$(awk '/^\[多段リンクの途中\]$/{f=1;next} /^\[/{f=0} f && /^  /{c++} END{print c+0}' "$report")"
+  assert_eq "$link_lines" "1" "Test27: 途中リンクの記載はエスケープ済みの 1 行だけ"
 }
 
 # ==============================================================================
@@ -1962,6 +1967,54 @@ run_test_36_struct_link_intermediate_display() {
   assert_contains "$rep" "${base}/front/logs/intra-web/mid/hop1 -> keep_dir" "Test36: 構造リンク配下の途中リンクが論理パスへ読み替えられる"
   assert_contains "$stdout_out" "[多段リンクの途中]" "Test36: 画面表示にも [多段リンクの途中] が出る"
   assert_contains "$stdout_out" "${base}/front/logs/intra-web/mid/hop1 -> keep_dir" "Test36: 画面表示の途中リンクも論理パス"
+  local section_count
+  section_count="$(grep -c -- '^\[多段リンクの途中\]$' "${out}/delete_target_list.txt" || true)"
+  assert_eq "$section_count" "1" "Test36: レポートの [多段リンクの途中] は 1 回だけ"
+}
+
+# ==============================================================================
+# Test 37: 削除結果の追記に失敗したときは、削除していても終了コード 1
+# ==============================================================================
+run_test_37_result_append_failure_exits_1() {
+  printf '\n=== Test 37: 削除結果の追記失敗は exit 1 ===\n'
+  if (( $(id -u) == 0 )); then
+    printf '  [SKIP] root 実行のため出力先の書き込み拒否を検証できません\n'
+    return 0
+  fi
+  local base="${TEST_ROOT}/t37/logs" out="${TEST_ROOT}/t37/out"
+  local svc="${base}/front/logs/intra-web"
+  mkdir -p -- "$svc" "$out"
+  make_old_file "${svc}/old.log" "${TWO_DAYS_AGO} 08:00:00"
+
+  local fifo="${TEST_ROOT}/t37/in.fifo"
+  mkfifo "$fifo"
+  local rc=0
+  bash "$TARGET_SCRIPT" -d "$base" -o "$out" < "$fifo" >"${TEST_ROOT}/t37/stdout" 2>"${TEST_ROOT}/t37/stderr" &
+  local spid=$!
+  exec 3>"$fifo"
+  local i
+  for (( i = 0; i < 150; i++ )); do
+    if [[ -f "${out}/delete_target_list.txt" ]]; then
+      break
+    fi
+    sleep 0.1
+  done
+  if [[ ! -f "${out}/delete_target_list.txt" ]]; then
+    printf 'n\n' >&3 || true
+    exec 3>&-
+    wait "$spid" || true
+    fail "Test37: 確認前にレポートが出ない"
+    return 0
+  fi
+  chmod a-w -- "$out"
+  printf 'y\n' >&3
+  exec 3>&-
+  wait "$spid" || rc=$?
+  chmod u+rwx -- "$out" || true
+
+  assert_eq "$rc" "1" "Test37: 結果追記に失敗したら exit 1"
+  assert_file_contains "${TEST_ROOT}/t37/stderr" "削除結果のレポート追記に失敗しました" "Test37: 追記失敗をエラー表示"
+  assert_not_exists "${svc}/old.log" "Test37: 追記に失敗しても削除自体は行われている"
 }
 
 # ==============================================================================
@@ -2003,6 +2056,7 @@ run_test_33_overlapping_structural_symlink
 run_test_34_unreadable_empty_dir_fails
 run_test_35_tmpdir_in_mid_and_c_locale_align
 run_test_36_struct_link_intermediate_display
+run_test_37_result_append_failure_exits_1
 
 printf '\n================================================================================\n'
 printf 'テスト結果サマリ: PASS=%d, FAIL=%d\n' "$PASS_COUNT" "$FAIL_COUNT"
