@@ -88,11 +88,12 @@ chmod +x ./cleanup_logs.sh
 
 ### 削除の直前確認と中断
 
-- 確認から削除までの間に状況が変わることがあるため、削除の直前に `current` シンボリックリンクを再解決し、新たに保護対象となったパスや、スキャン後に本日更新されたファイル、既に無いファイル、ディレクトリに置き換わったパスは削除せず、スキップとして記録します。
+- 確認後、ファイル削除と空ディレクトリ削除の各工程の開始時に `current` を再検索します。新しい保護先も残します。検索に失敗すると他サービスを含めて保護範囲を確定できないため、それ以降の削除を見合わせ、失敗として記録して終了コード 1 を返します。
+- 削除の直前に、対象のデバイス番号・inode 番号・種別をスキャン時と照合します。別の実体に替わったパス、本日更新されたファイル、既に無い項目はスキップします。照合と削除は別の処理です。実行中のディレクトリ移動やリンクの張り替えは避けてください。
 - 削除対象のディレクトリは、空のときだけ削除します。新しい項目が増えた、保護対象に入った、または配下の削除が失敗・スキップして空でないディレクトリは残し、スキップとして記録します。
 - 検索はすべて `-xdev`（単一ファイルシステム内）で行い、別マウントポイントの配下には降りません。別マウントを検出した場合はスキャン警告に記録し、マウントポイント自体は削除しません。
 - 削除は数千件ずつまとめて行います（1 件ずつ `rm` を起動しません）。5 秒ごとに進捗を標準エラーへ表示します。
-- レポートの書き出しと追記は同じディレクトリ内の一時ファイル経由で原子的に置き換えます。
+- レポートの書き出しと追記は同じディレクトリ内の一時ファイル経由で原子的に置き換えます。`--report-only` または削除対象がない場合は、初回の書き出しに結果を含めます。
 - 失敗（権限不足など）があったときは終了コード 1 です。スキップだけなら 0 です（`--fail-on-scan-warning` 指定時かつスキャン警告ありの場合は終了コード 3）。
 - `[削除失敗・スキップ詳細]` の各行は「種別（`F`=ファイル、`D`=ディレクトリ）TAB 状態（失敗 / スキップ）TAB パス TAB 理由」です。
 - Ctrl+C などのシグナル（INT / TERM / HUP）で止めた場合は、実行中の削除子プロセスを終了させたうえで未実行分をスキップとして記録し、`[削除実行結果]` に「ステータス: 中断 (...)」を書きます。削除の途中なら、中断日時と中断までの件数、失敗・スキップの詳細も書きます。
@@ -118,7 +119,7 @@ chmod +x ./cleanup_logs.sh
 
 ### 性能
 
-`find` の結果はいったん一時ファイルへ書き、名前に改行が無ければ改行区切りでまとめて読みます（bash の `read` は NUL 区切りだと 1 バイトずつ読むため）。構造一覧は 1 回の走査で、子の合計を親へ積み上げてディレクトリサイズを求めます。目安として、6 万件のツリーでレポート出力 (`-n`) は約 15〜17 秒、4 万件の削除を含む実行全体は約 18 秒です（以前は約 50 秒と約 180 秒）。
+`find` の結果はいったん一時ファイルへ書き、名前に改行が無ければ改行区切りでまとめて読みます（bash の `read` は NUL 区切りだと 1 バイトずつ読むため）。構造一覧は 1 回の走査で、子の合計を親へ積み上げてディレクトリサイズを求めます。従来の計測では、6 万件のツリーでレポート出力 (`-n`) は約 15〜17 秒、4 万件の削除を含む実行全体は約 18 秒でした。現在は削除直前にファイルの識別情報をまとめて照合するため、特にネットワーク上のファイルシステムでは所要時間が変わります。
 
 ## Windows で Excel に出力する
 
@@ -137,9 +138,9 @@ Linux 側で出力したテキストを、Tera Term の SSH SCP で Windows へ�
 - 長い注意・所見の行は、文字数に合わせて行の高さを広げます。
 - パスは大文字と小文字を区別して照合します（`Error.log` と `error.log` は別のファイルです）。
 - ベースディレクトリがシンボリックリンクのときは、current のリンク先（実パス）を構造一覧（論理パス）に読み替えて、保護の分析に使います。
-- レポートの途中切れ（`INVENTORY_TSV_END` が無い、`entry_count` と行数が違う、構造一覧が無い）を検出したときは、注意・警告に出します。
+- レポートの途中切れ（`INVENTORY_TSV_END` が無い、`entry_count` と行数が違う、構造一覧が無い）を検出したときは、注意・警告に出します。サイズが負の構造行や深さが不正な構造行は読み飛ばし、その件数を表示します。
 
-処理は、構造一覧の読み取り、集計・分析の走査、シート行の作成を小さな C# の補助クラス（`Add-Type`）で行います。`Add-Type` が使えない環境では、同じ結果を返す PowerShell の実装に自動で切り替えます（遅くなります。進捗ログにどちらを使ったかを書きます）。目安として、6 万件の構造と 4 万件の削除対象を含むレポートの 9 シート出力は約 30 秒です。印刷設定は最後にまとめて反映します。
+処理は、構造一覧の読み取り、集計・分析の走査、シート行の作成を小さな C# の補助クラス（`Add-Type`）で行います。`Add-Type` が使えない環境では、同じ結果を返す PowerShell の実装に自動で切り替えます（遅くなります。進捗ログにどちらを使ったかを書きます）。分析と削除対象シートはパスの索引を共有します。重複する `current` の保護範囲は、各リンク先の親パスを集合から検索して判定します。従来の計測では、6 万件の構造と 4 万件の削除対象を含むレポートの 9 シート出力は約 30 秒でした。印刷設定は最後にまとめて反映します。
 
 ```powershell
 # 設定・進捗ダイアログを起動して変換
@@ -149,6 +150,10 @@ powershell.exe -NoProfile -Sta -ExecutionPolicy Bypass -File .\Convert-CleanupRe
 powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\Convert-CleanupReportToExcel.ps1 -InputFile C:\Temp\delete_target_list.txt
 powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\Convert-CleanupReportToExcel.ps1 -InputFile C:\Temp\delete_target_list.txt -TreeMaxDepth 4 -SkipPageSetup
 powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\Convert-CleanupReportToExcel.ps1 -InputFile C:\Temp\delete_target_list.txt -SkipTreeSheet -SkipAnalytics
+powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\Convert-CleanupReportToExcel.ps1 -InputFile .\delete_target_list.txt -SkipSheets "分析,ディスク容量"
+
+# Excel を起動せずに構造行数、削除対象件数、警告数を確認
+powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\Convert-CleanupReportToExcel.ps1 -InputFile .\delete_target_list.txt -ParseOnly
 ```
 
 エクスプローラーで `Convert-CleanupReportToExcel.bat` をダブルクリック（またはレポートのテキストファイルを bat にドロップ）すると、最初に設定・進捗ダイアログが立ち上がります。ダイアログ画面では以下を設定・確認してから「Excel作成開始」で処理を実行できます。
@@ -162,9 +167,9 @@ powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\Convert-CleanupReportT
 
 ダイアログを使わずバッチ変換する場合は `Convert-CleanupReportToExcel.bat -NoDialog <レポート.txt>`（または `--no-dialog`、環境変数 `NO_DIALOG=1`）を指定します。自動実行などで終了時の `pause` を抑止したい場合は環境変数 `NO_PAUSE=1` を指定します。
 
-省略時の出力先は、入力と同じフォルダの同名 `.xlsx` です。`-OutputFile` で変更できます。
+省略時の出力先は、入力と同じフォルダの同名 `.xlsx` です。`-OutputFile` はファイル名まで指定してください。相対パスは PowerShell の現在位置を基準にします。保存には同じフォルダの一時ファイルを使い、保存完了後に既存のブックを置き換えます。置き換えに失敗したら、ブックを閉じて出力先の書き込み権限を確認してください。
 
-Tera Term マクロ `Fetch-CleanupReport.ttl` は、SSH SCP でテキストを受信したあと、同じフォルダの変換スクリプトを 64bit の PowerShell 5.1 で起動します。Tera Term 4.78 以降が必要です（Tera Term 5 でも動作します）。パスワードはマクロに書かず、Tera Term の入力ダイアログを使います。マクロファイルは CP932 (Shift_JIS) で、改行は LF です。受信の前に保存先の同名ファイルを削除します。保存先パスのフォルダ区切りは Tera Term 5 系では UTF8、4 系では Shift_JIS の正規表現で解釈し、ドライブ文字または UNC のフルパスのみ受け付けます。ユーザー名または秘密鍵のパスに空白があるときだけ引用符で囲み、IPv6 リテラルは自動で `[...]` 形式にします。受信の完了は、ファイルサイズが 3 秒変わらず、かつ `INVENTORY_TSV_END` の行のあとに `[削除実行結果]` と末尾改行付きステータス行が届いていることで判定します（LF / CRLF 両対応。回線が一時的に止まった途中ファイルや確認待ちのままのファイルを自動変換しません）。タイムアウトは最後にサイズが増えてから 600 秒のアイドル時間とし、Tera Term 5 で転送中の `filestat` が失敗しても書き込み共有でサイズ増加を検知します。`scprecv` が失敗して保存先ファイルが作成されない場合は約 30 秒の開始待ち後にエラー終了します。
+Tera Term マクロ `Fetch-CleanupReport.ttl` は、SSH SCP でテキストを受信したあと、同じフォルダの変換スクリプトを 64bit の PowerShell 5.1 で起動します。Tera Term 4.78 以降が必要です（Tera Term 5 でも動作します）。パスワードはマクロに書かず、Tera Term の入力ダイアログを使います。マクロファイルは CP932 (Shift_JIS) で、改行は LF です。**受信の前に保存先の同名ファイルを削除します。** 転送が失敗しても元のファイルは戻りません。前回のレポートを残す場合は、新しいファイル名を指定してください。保存先パスのフォルダ区切りは Tera Term 5 系では UTF8、4 系では Shift_JIS の正規表現で解釈し、ドライブ文字または UNC のフルパスのみ受け付けます。ユーザー名または秘密鍵のパスに空白があるときだけ引用符で囲み、IPv6 リテラルは自動で `[...]` 形式にします。受信の完了は、ファイルサイズが 3 秒変わらず、かつ `INVENTORY_TSV_END` の行のあとに `[削除実行結果]` と末尾改行付きステータス行が届いていることで判定します（LF / CRLF 両対応。回線が一時的に止まった途中ファイルや確認待ちのままのファイルを自動変換しません）。タイムアウトは最後にサイズが増えてから 600 秒のアイドル時間とし、Tera Term 5 で転送中の `filestat` が失敗しても書き込み共有でサイズ増加を検知します。`scprecv` が失敗して保存先ファイルが作成されない場合は約 30 秒の開始待ち後にエラー終了します。
 
 ```text
 ttpmacro.exe Fetch-CleanupReport.ttl 10.0.0.5 ec2-user /var/tmp/cleanup_reports/delete_target_list.txt C:\Temp\delete_target_list.txt 22
@@ -173,6 +178,8 @@ ttpmacro.exe Fetch-CleanupReport.ttl 10.0.0.5 ec2-user /var/tmp/cleanup_reports/
 秘密鍵を使う場合は、最後にポートと鍵ファイルを追加します。ホスト・ユーザー・リモートパス・ローカルパスを省略した場合はダイアログで入力します（ポート省略時は `22`、秘密鍵省略時はパスワード認証です）。
 
 GitHub の Web 画面で `Fetch-CleanupReport.ttl` 自体をコピーすると、CP932 が UTF-8 として読まれて日本語が崩れます。`Fetch-CleanupReport.ttl.b64` を開き、画面のコピーボタンでファイル全体をクリップボードへコピーしてから、`Restore-FetchCleanupReport.bat` をダブルクリックします（ローカルに保存した `.b64` ファイルを `Restore-FetchCleanupReport.bat` へドラッグ＆ドロップするか引数に渡して復元することもできます。終了時の `pause` は `NO_PAUSE=1` で抑止できます）。クリップボードまたはファイルのテキストをそのまま Base64 デコードし、SHA-256 が一致するときだけ、同じフォルダにバイト列が一致する `Fetch-CleanupReport.ttl` を書き出します。コピー時に付く末尾の改行、CRLF、BOM、ゼロ幅文字は取り除きます。SHA-256 が一致しない場合はファイルを書き換えません。
+
+マクロの復元では、`-SourceFile` と `-Destination` に同じパスを指定できません。Base64 として読めない文字がある場合は、該当行の内容を表示せず行番号を案内します。
 
 ## テスト実行
 
@@ -184,6 +191,10 @@ bash tests/test_cleanup_logs.sh
 ```powershell
 powershell.exe -NoProfile -Sta -ExecutionPolicy Bypass -File .\tests\test_convert_report.ps1
 powershell.exe -NoProfile -Sta -ExecutionPolicy Bypass -File .\tests\test_restore_ttl.ps1
+
+# Excel、WSL、クリップボード、Tera Term を使わないテスト
+powershell.exe -NoProfile -Sta -ExecutionPolicy Bypass -File .\tests\test_convert_report.ps1 -UnitOnly
+powershell.exe -NoProfile -Sta -ExecutionPolicy Bypass -File .\tests\test_restore_ttl.ps1 -UnitOnly
 ```
 
-`test_convert_report.ps1` は Excel と WSL（実レポートの生成）を使います。`test_restore_ttl.ps1` はクリップボードを一時的に使い（終了時に戻します）、Tera Term がインストールされていればマクロの受信完了判定も実行します。
+`-UnitOnly` を省略すると、変換テストは Excel と WSL（実レポートの生成）を使います。復元テストはクリップボードのテキストを一時的に入れ替え、終了時に戻します。bat の実行と Excel 出力も検証し、Tera Term がインストールされていればマクロの受信完了判定も実行します。

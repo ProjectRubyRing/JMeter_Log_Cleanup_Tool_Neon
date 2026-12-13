@@ -1,5 +1,8 @@
 ﻿#Requires -Version 5.1
 # Fetch-CleanupReport.ttl の Base64 復元と、Excel 変換 bat の起動を検証する。
+param([switch]$UnitOnly)
+
+if ($UnitOnly) { Write-Host '[SKIP] -UnitOnly のためクリップボード・bat・Excel・Tera Term の統合テストは省略します。' }
 $ErrorActionPreference = 'Stop'
 
 $script:PassCount = 0
@@ -84,7 +87,7 @@ function New-GitHubClipboard {
         'crlf' { return $canonical.Replace("`n", "`r`n") }
         'bom-crlf-blank' { return ([char]0xFEFF) + $canonical.Replace("`n", "`r`n") + "`r`n`r`n" }
         'zwsp' {
-            $lines = $canonical -split "`n", -1
+            $lines = $canonical.Split([char]10)
             for ($i = 0; $i -lt $lines.Length; $i++) {
                 if ($lines[$i].Length -gt 20 -and $lines[$i][0] -match '[A-Za-z0-9+/]') {
                     $lines[$i] = $lines[$i].Insert(10, [string]([char]0x200B))
@@ -94,7 +97,7 @@ function New-GitHubClipboard {
             return ($lines -join "`n")
         }
         'nbsp' {
-            $lines = $canonical -split "`n", -1
+            $lines = $canonical.Split([char]10)
             for ($i = 0; $i -lt $lines.Length; $i++) {
                 if ($lines[$i].Length -gt 20 -and $lines[$i][0] -match '[A-Za-z0-9+/]') {
                     $lines[$i] = $lines[$i] + [char]0x00A0
@@ -104,7 +107,7 @@ function New-GitHubClipboard {
             return ($lines -join "`r`n")
         }
         'data-uri-line' {
-            $lines = $canonical -split "`n", -1
+            $lines = $canonical.Split([char]10)
             for ($i = 0; $i -lt $lines.Length; $i++) {
                 if ($lines[$i].Length -gt 20 -and $lines[$i][0] -match '[A-Za-z0-9+/]') {
                     $lines[$i] = 'data:application/octet-stream;base64,' + $lines[$i]
@@ -141,7 +144,7 @@ try {
     Assert-True (-not (Test-Path -LiteralPath $tempTtl)) '拒否したときは ttl を作らない'
 
     $lines = New-Object System.Collections.Generic.List[string]
-    foreach ($line in ($canonical -split "`n", -1)) {
+    foreach ($line in $canonical.Split([char]10)) {
         [void]$lines.Add($line)
     }
     for ($i = $lines.Count - 1; $i -ge 0; $i--) {
@@ -185,6 +188,13 @@ try {
     try { [void](ConvertFrom-GitHubCopiedBase64 -Text $hugeLen) } catch { $threw = ($_.Exception.Message -match 'byte-length') }
     Assert-True $threw 'int64 範囲外の byte-length 行は拒否する'
 
+    $invalidMessage = ''
+    try { [void](ConvertFrom-GitHubCopiedBase64 -Text "# comment`nprivate text!") }
+    catch { $invalidMessage = $_.Exception.Message }
+    Assert-True ($invalidMessage.Contains('2 行目') -and -not $invalidMessage.Contains('private text')) '不正なコピーは内容を表示せず行番号を返す'
+
+    $sameFile = Join-Path $tempRoot 'same.b64'
+    Copy-Item -LiteralPath $b64Path -Destination $sameFile
     $prevEap = $ErrorActionPreference
     try {
         $ErrorActionPreference = 'Continue'
@@ -192,10 +202,14 @@ try {
         $rcConflict = $LASTEXITCODE
         & powershell.exe -NoProfile -ExecutionPolicy Bypass -File $restore -SourceFile $b64Path -Destination $tempRoot 2>&1 | Out-Null
         $rcDirDest = $LASTEXITCODE
+        & powershell.exe -NoProfile -ExecutionPolicy Bypass -File $restore -SourceFile $sameFile -Destination $sameFile 2>&1 | Out-Null
+        $rcSame = $LASTEXITCODE
     }
     finally {
         $ErrorActionPreference = $prevEap
     }
+    Assert-Equal $rcSame 1 '復元元への上書きを拒否する'
+    Assert-True (Test-SameBytesLocal -Left ([IO.File]::ReadAllBytes($sameFile)) -Right $b64Bytes) '復元元の Base64 を保持する'
     Assert-Equal $rcConflict 1 '-SourceFile と -FromClipboard の同時指定は失敗する'
     Assert-Equal $rcDirDest 1 '-Destination にフォルダを指定した場合は失敗する'
 
@@ -220,7 +234,27 @@ try {
     Assert-Equal $LASTEXITCODE 0 'ps1 は b64 ファイルから復元できる'
     $restored = [System.IO.File]::ReadAllBytes($tempTtl)
     Assert-True (Test-SameBytesLocal -Left $restored -Right $original) 'ps1 の書き出しはバイト一致する'
+    $aclBefore = (Get-Acl -LiteralPath $tempTtl).Sddl
+    [IO.File]::WriteAllText($tempTtl, 'previous')
+    Write-FetchCleanupReportTtl -Bytes $decoded.Bytes -Path $tempTtl
+    Assert-True (Test-SameBytesLocal -Left ([IO.File]::ReadAllBytes($tempTtl)) -Right $original) '既存ファイルも元のバイト列で置き換える'
+    Assert-Equal ((Get-Acl -LiteralPath $tempTtl).Sddl -ceq $aclBefore) $true '上書き時に元のアクセス権を維持する'
+    $lock = [IO.File]::Open($tempTtl, 'Open', 'Read', 'None')
+    $lockedFailed = $false
+    try { Write-FetchCleanupReportTtl -Bytes ([byte[]](1, 2)) -Path $tempTtl }
+    catch { $lockedFailed = $true }
+    finally { $lock.Dispose() }
+    Assert-True $lockedFailed 'ファイルがロックされている場合はエラーを返す'
+    Assert-True (Test-SameBytesLocal -Left ([IO.File]::ReadAllBytes($tempTtl)) -Right $original) '置換失敗時に元の内容を保持する'
+    Assert-Equal @(Get-ChildItem -LiteralPath $tempRoot -Filter '.restore-*.tmp' -Force).Count 0 '置換失敗時に一時ファイルを残さない'
 
+    if (-not $UnitOnly) {
+    # bat の既定出力もテスト用フォルダに隔離する。
+    $batDir = Join-Path $tempRoot 'bat'
+    [void][IO.Directory]::CreateDirectory($batDir)
+    Copy-Item -LiteralPath $restore, $restoreBat -Destination $batDir
+    $restoreBat = Join-Path $batDir 'Restore-FetchCleanupReport.bat'
+    $testTtl = Join-Path $batDir 'Fetch-CleanupReport.ttl'
     # Restore-FetchCleanupReport.bat: 別CWD + ! を含むパス + 相対 .b64 引数
     $bangB64Dir = Join-Path $tempRoot 'dir!bang'
     New-Item -ItemType Directory -Path $bangB64Dir | Out-Null
@@ -230,7 +264,7 @@ try {
         $env:NO_PAUSE = '1'
         & cmd.exe /c "`"$restoreBat`" `"-copy!test.b64`"" | Out-Null
         Assert-Equal $LASTEXITCODE 0 'Restore bat は別CWD・先頭ハイフン・感嘆符付き相対 .b64 引数を処理できる'
-        $afterRelRestore = [System.IO.File]::ReadAllBytes($ttlPath)
+        $afterRelRestore = [System.IO.File]::ReadAllBytes($testTtl)
         Assert-True (Test-SameBytesLocal -Left $afterRelRestore -Right $original) '相対 .b64 引数での bat 復元結果がバイト一致する'
     }
     finally {
@@ -253,7 +287,7 @@ try {
         $env:NO_PAUSE = '1'
         & cmd.exe /c "`"$restoreBat`""
         Assert-Equal $LASTEXITCODE 0 'bat はクリップボードから ttl を復元する'
-        $afterBat = [System.IO.File]::ReadAllBytes($ttlPath)
+        $afterBat = [System.IO.File]::ReadAllBytes($testTtl)
         Assert-True (Test-SameBytesLocal -Left $afterBat -Right $original) 'bat 復元後の ttl は元のバイト列と一致する'
         $clipboardOk = $true
     }
@@ -270,7 +304,7 @@ try {
         }
     }
 
-    $beforeCorrupt = [System.IO.File]::ReadAllBytes($ttlPath)
+    $beforeCorrupt = [System.IO.File]::ReadAllBytes($testTtl)
     $corruptBackup = $null
     $hadCorruptBackup = $false
     try {
@@ -283,7 +317,7 @@ try {
         $env:NO_PAUSE = '1'
         & cmd.exe /c "`"$restoreBat`""
         Assert-Equal $LASTEXITCODE 1 '壊れたクリップボードでは bat が失敗する'
-        $afterCorrupt = [System.IO.File]::ReadAllBytes($ttlPath)
+        $afterCorrupt = [System.IO.File]::ReadAllBytes($testTtl)
         Assert-True (Test-SameBytesLocal -Left $afterCorrupt -Right $beforeCorrupt) '失敗時は ttl を書き換えない'
     }
     catch {
@@ -298,17 +332,10 @@ try {
             [System.Windows.Forms.Clipboard]::Clear()
         }
     }
+    }
 }
 finally {
     Remove-Item -LiteralPath $tempRoot -Recurse -Force -ErrorAction SilentlyContinue
-    Remove-Item -LiteralPath ($ttlPath + '.tmp') -Force -ErrorAction SilentlyContinue
-    if (Test-Path -LiteralPath $ttlPath) {
-        $currentTtl = [System.IO.File]::ReadAllBytes($ttlPath)
-        if (-not (Test-SameBytesLocal -Left $currentTtl -Right $original)) {
-            [System.IO.File]::WriteAllBytes($ttlPath, $original)
-            Write-Fail 'ttl がテスト中に変わったため元のバイト列へ戻した'
-        }
-    }
 }
 
 & powershell.exe -NoProfile -ExecutionPolicy Bypass -File $converter
@@ -340,6 +367,7 @@ Assert-True ($batText -match '-ShowDialog') 'bat は既定で設定ダイアロ�
 $attr = & git -C $root check-attr binary -- Fetch-CleanupReport.ttl
 Assert-True ($attr -match 'binary:\s+set') 'ttl は改行変換されない binary 属性'
 
+if (-not $UnitOnly) {
 $fixtureDir = Join-Path $env:TEMP ('cleanup-bat-' + [guid]::NewGuid().ToString('N'))
 New-Item -ItemType Directory -Path $fixtureDir | Out-Null
 try {
@@ -610,6 +638,7 @@ end
     finally {
         Remove-Item -LiteralPath $macroDir -Recurse -Force -ErrorAction SilentlyContinue
     }
+}
 }
 
 Write-Host ''

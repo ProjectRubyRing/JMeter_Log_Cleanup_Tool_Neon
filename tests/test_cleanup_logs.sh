@@ -1401,9 +1401,7 @@ run_test_21_batch_delete() {
   for (( i = 1; i <= 2500; i++ )); do
     : > "${svc}/bulk/f_${i}.log"
   done
-  for (( i = 1; i <= 2100; i++ )); do
-    mkdir -- "${svc}/mid/chain/d_${i}"
-  done
+  mkdir -- "${svc}/mid/chain/d_"{1..2100}
   find "${svc}/bulk" "${svc}/mid" -mindepth 1 -exec touch -d "${TWO_DAYS_AGO} 08:00:00" -- {} +
 
   local rc=0
@@ -2017,6 +2015,94 @@ run_test_37_result_append_failure_exits_1() {
   assert_not_exists "${svc}/old.log" "Test37: 追記に失敗しても削除自体は行われている"
 }
 
+run_test_38_replaced_entries() {
+  printf '\n=== Test 38: 確認中の親リンク・同名ファイル・特殊ファイル・ディレクトリの差し替え ===\n'
+  local base="${TEST_ROOT}/t38/logs" out="${TEST_ROOT}/t38/out"
+  local svc="${base}/front/logs/intra-web" outside="${TEST_ROOT}/t38/outside"
+  local report="${out}/delete_target_list.txt" rc=0
+  local old="${TWO_DAYS_AGO} 08:00:00"
+  make_old_file "${svc}/mid/bulk/item" "$old"
+  make_old_file "${outside}/item" "$old"
+  make_old_file "${svc}/normal" "$old"
+  make_old_file "${svc}/replace" "$old"
+  make_old_file "${svc}/pipe" "$old"
+  mkdir -p -- "${svc}/mid/empty"
+  touch -d "$old" -- "${svc}/mid/empty"
+  {
+    wait_for_report_end "$report" || exit 1
+    mv -- "${svc}/mid/bulk" "${svc}/mid/moved"
+    ln -s -- "$outside" "${svc}/mid/bulk"
+    mv -- "${svc}/replace" "${svc}/saved"
+    make_old_file "${svc}/replace" "$old"
+    mv -- "${svc}/pipe" "${svc}/saved_pipe"
+    mkfifo -- "${svc}/pipe"
+    touch -d "$old" -- "${svc}/pipe"
+    mv -- "${svc}/mid/empty" "${svc}/mid/old_empty"
+    mkdir -- "${svc}/mid/empty"
+    printf 'y\n'
+  } | bash "$TARGET_SCRIPT" -d "$base" -o "$out" >/dev/null 2>&1 || rc=$?
+  assert_eq "$rc" "0" "Test38: 差し替えはスキップ"
+  assert_exists "${outside}/item" "Test38: 新しいリンク先のファイルを残す"
+  assert_exists "${svc}/replace" "Test38: 同名で古い別ファイルを残す"
+  assert_exists "${svc}/pipe" "Test38: FIFO を残す"
+  assert_exists "${svc}/mid/empty" "Test38: 別の空ディレクトリを残す"
+  assert_not_exists "${svc}/normal" "Test38: 変更のない候補は削除"
+  assert_file_contains "$report" '削除済みファイル数      : 1 件 (スキップ: 3 件, 失敗: 0 件)' "Test38: ファイルの件数"
+  assert_file_contains "$report" '削除済みディレクトリ数  : 0 件 (スキップ: 2 件, 失敗: 0 件)' "Test38: ディレクトリの件数"
+}
+
+run_test_39_newline_current() {
+  printf '\n=== Test 39: current のリンク先と中間リンクの末尾が改行 ===\n'
+  local base="${TEST_ROOT}/t39/logs" out="${TEST_ROOT}/t39/out"
+  local mid="${base}/back/logs/intra-api/mid" dest=$'gen\n' hop=$'hop\n'
+  local external="${TEST_ROOT}/t39/"$'external\n'
+  mkdir -p -- "${mid%/*}" "$external"
+  ln -s -- "$external" "$mid"
+  mkdir -p -- "${mid}/${dest}"
+  touch -d "${TWO_DAYS_AGO} 08:00:00" -- "${mid}/${dest}/keep"
+  make_old_file "${mid}/gen/drop" "${TWO_DAYS_AGO} 08:00:00"
+  make_old_symlink "$dest" "${mid}/${hop}"
+  make_old_symlink "$hop" "${mid}/current"
+  printf 'yes\n' | bash "$TARGET_SCRIPT" -d "$base" -o "$out" >/dev/null 2>&1
+  assert_exists "${mid}/${dest}/keep" "Test39: 末尾改行を含むリンク先を保護"
+  assert_exists "${mid}/${hop}" "Test39: 中間リンクを保護"
+  assert_not_exists "${mid}/gen/drop" "Test39: 改行のない別パスは削除"
+  assert_file_contains "${out}/delete_target_list.txt" "${mid}/current -> ${TEST_ROOT}/t39/external\n/gen\n" "Test39: リンク先の末尾をエスケープ"
+  assert_file_contains "${out}/delete_target_list.txt" "${mid}/hop\n -> gen\n" "Test39: 途中リンクの改行も維持"
+}
+
+run_test_40_recheck_failure() {
+  printf '\n=== Test 40: 削除直前の current 検索失敗 ===\n'
+  local base="${TEST_ROOT}/t40/logs" out="${TEST_ROOT}/t40/out" bin="${TEST_ROOT}/t40/bin"
+  local svc="${base}/front/logs/intra-web" report="${out}/delete_target_list.txt" rc=0
+  mkdir -p -- "${svc}/mid" "$bin"
+  make_old_file "${svc}/old" "${TWO_DAYS_AGO} 08:00:00"
+  cat > "${bin}/find" <<'EOF'
+#!/bin/bash
+if [[ -f "$REPORT" && "$*" == *'-name current'* ]]; then exit 1; fi
+exec /usr/bin/find "$@"
+EOF
+  chmod +x "${bin}/find"
+  printf 'y\n' | REPORT="$report" PATH="${bin}:$PATH" bash "$TARGET_SCRIPT" -d "$base" -o "$out" >/dev/null 2>&1 || rc=$?
+  assert_eq "$rc" "1" "Test40: 保護範囲を確認できない場合は失敗"
+  assert_exists "${svc}/old" "Test40: mid 外を含めて削除しない"
+  assert_file_contains "$report" 'current の保護範囲を確認できませんでした' "Test40: 失敗理由を記録"
+}
+
+run_test_41_newline_base() {
+  printf '\n=== Test 41: 末尾が改行のベースと出力先 ===\n'
+  local root="${TEST_ROOT}/t41" svc="front/logs/intra-web"
+  local base="${root}/logs"$'\n' out="${root}/out"$'\n'
+  make_old_file "${root}/logs/${svc}/untouched"
+  make_old_file "${base}/${svc}/old"
+  mkdir -p -- "${root}/out"
+  printf 'y\n' | bash "$TARGET_SCRIPT" -d "$base" -o "$out" >/dev/null 2>&1
+  assert_exists "${root}/logs/${svc}/untouched" "Test41: 末尾改行がない別のベースは変更しない"
+  assert_not_exists "${base}/${svc}/old" "Test41: 指定したベースの古いログだけを削除"
+  assert_exists "${out}/delete_target_list.txt" "Test41: 出力先の末尾改行も維持"
+  assert_file_contains "${out}/delete_target_list.txt" "${root}/logs\n/${svc}/old" "Test41: 一覧に正しいパスがある"
+}
+
 # ==============================================================================
 # テスト実行
 # ==============================================================================
@@ -2057,6 +2143,10 @@ run_test_34_unreadable_empty_dir_fails
 run_test_35_tmpdir_in_mid_and_c_locale_align
 run_test_36_struct_link_intermediate_display
 run_test_37_result_append_failure_exits_1
+run_test_38_replaced_entries
+run_test_39_newline_current
+run_test_40_recheck_failure
+run_test_41_newline_base
 
 printf '\n================================================================================\n'
 printf 'テスト結果サマリ: PASS=%d, FAIL=%d\n' "$PASS_COUNT" "$FAIL_COUNT"

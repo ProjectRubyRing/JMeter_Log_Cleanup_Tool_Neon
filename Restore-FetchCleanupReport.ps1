@@ -132,12 +132,15 @@ function ConvertFrom-GitHubCopiedBase64 {
     }
     $normalized = $normalized.Replace([string][char]0x2028, "`n").Replace([string][char]0x2029, "`n")
     $normalized = $normalized.Replace("`r`n", "`n").Replace("`r", "`n")
-    $lines = $normalized -split "`n", -1
+    # PowerShell 7 の -split に負の上限を渡すと、末尾から指定数の要素だけに分割される。
+    $lines = $normalized.Split([char]10)
 
     $declaredSha = ''
     $declaredLength = [int64]-1
     $payload = New-Object System.Text.StringBuilder
+    $lineNumber = 0
     foreach ($line in $lines) {
+        $lineNumber++
         $trim = $line.Trim()
         if ($trim.Length -eq 0) {
             continue
@@ -174,11 +177,7 @@ function ConvertFrom-GitHubCopiedBase64 {
             continue
         }
         if ($body -notmatch '^[A-Za-z0-9+/]+=*$') {
-            $preview = $body
-            if ($preview.Length -gt 40) {
-                $preview = $preview.Substring(0, 40)
-            }
-            throw "Base64 として読めない行があります: $preview"
+            throw "Base64 として読めない文字があります ($lineNumber 行目)。ファイル全体をコピーし直してください。"
         }
         [void]$payload.Append($body)
     }
@@ -260,7 +259,17 @@ function Write-FetchCleanupReportTtl {
         [System.IO.File]::WriteAllBytes($temp, $Bytes)
         if (Test-Path -LiteralPath $fullPath) {
             # $null は空文字になる。NullString だとバックアップ無しの Replace になる。
-            [System.IO.File]::Replace($temp, $fullPath, [NullString]::Value)
+            try {
+                [System.IO.File]::Replace($temp, $fullPath, [NullString]::Value)
+            }
+            catch [System.UnauthorizedAccessException] {
+                # ACL の再設定が許可されない場合も、所有者・グループ・アクセス権が
+                # 既に一致する場合に限り、メタデータの結合を必須にせず置換する。
+                $existingAcl = (Get-Acl -LiteralPath $fullPath -ErrorAction Stop).Sddl
+                $tempAcl = (Get-Acl -LiteralPath $temp -ErrorAction Stop).Sddl
+                if ([string]::IsNullOrEmpty($existingAcl) -or $existingAcl -cne $tempAcl) { throw }
+                [System.IO.File]::Replace($temp, $fullPath, [NullString]::Value, $true)
+            }
         }
         else {
             [System.IO.File]::Move($temp, $fullPath)
@@ -296,6 +305,9 @@ if ($MyInvocation.InvocationName -ne '.') {
             $resolvedSource = Resolve-ProviderPath -Path $SourceFile
             if (-not (Test-Path -LiteralPath $resolvedSource -PathType Leaf)) {
                 throw "Base64 ファイルが見つかりません: $SourceFile"
+            }
+            if ([string]::Equals($resolvedSource, $Destination, [StringComparison]::OrdinalIgnoreCase)) {
+                throw '復元元と書き出し先が同じです。別のファイルを指定してください。'
             }
             $text = [System.IO.File]::ReadAllText($resolvedSource)
         }

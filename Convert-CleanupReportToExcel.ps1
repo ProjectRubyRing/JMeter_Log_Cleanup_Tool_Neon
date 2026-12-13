@@ -49,7 +49,7 @@
   データテーブルの条件付き書式とオートフィルタをスキップして処理を高速化します。
 
 .PARAMETER SkipSheets
-  出力をスキップするシート名またはキーの配列（例: 'ディレクトリ構造', '分析'）。
+  出力をスキップするシート名またはキー。配列とカンマ区切りに対応します（例: 'ディレクトリ構造,分析'）。
 
 .EXAMPLE
   .\Convert-CleanupReportToExcel.bat
@@ -934,7 +934,8 @@ public static class CleanupReportFastV1
         int depth;
         if (!long.TryParse(f[6], NumberStyles.Integer, CultureInfo.InvariantCulture, out own) ||
             !long.TryParse(f[7], NumberStyles.Integer, CultureInfo.InvariantCulture, out agg) ||
-            !int.TryParse(f[9], NumberStyles.Integer, CultureInfo.InvariantCulture, out depth))
+            !int.TryParse(f[9], NumberStyles.Integer, CultureInfo.InvariantCulture, out depth) ||
+            own < 0 || agg < 0 || depth < 0 || depth > f[4].Length)
         {
             return 2;
         }
@@ -1625,7 +1626,8 @@ class CleanupReportFastPs {
         $depth = 0
         $inv = [System.Globalization.CultureInfo]::InvariantCulture
         $style = [System.Globalization.NumberStyles]::Integer
-        if (-not ([long]::TryParse($f[6], $style, $inv, [ref]$own) -and [long]::TryParse($f[7], $style, $inv, [ref]$agg) -and [int]::TryParse($f[9], $style, $inv, [ref]$depth))) {
+        if (-not ([long]::TryParse($f[6], $style, $inv, [ref]$own) -and [long]::TryParse($f[7], $style, $inv, [ref]$agg) -and [int]::TryParse($f[9], $style, $inv, [ref]$depth)) -or
+            $own -lt 0 -or $agg -lt 0 -or $depth -lt 0 -or $depth -gt $f[4].Length) {
             return 2
         }
         $e = [CleanupInventoryEntryPs]::new()
@@ -1891,9 +1893,16 @@ function ConvertFrom-TsvEscaped {
     return $sb.ToString()
 }
 
+# .NET のプロセス作業ディレクトリと PowerShell の現在位置は Set-Location 後に異なる。
+# 未作成の出力先も [] を含むパスも、ワイルドカードを展開せずに解決する。
+function Resolve-ReportFilePath {
+    param([string]$Path)
+    return $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($Path)
+}
+
 function Read-Utf8TextFile {
     param([string]$Path)
-    $bytes = [System.IO.File]::ReadAllBytes($Path)
+    $bytes = [System.IO.File]::ReadAllBytes((Resolve-ReportFilePath $Path))
     $offset = 0
     if ($bytes.Length -ge 3 -and $bytes[0] -eq 0xEF -and $bytes[1] -eq 0xBB -and $bytes[2] -eq 0xBF) {
         $offset = 3
@@ -2256,9 +2265,6 @@ function Add-ServiceSummaryLine {
     if ($Line -match '^[\s\-]+$') {
         return
     }
-    if ($Line -match '対象ディレクトリ|ファイル合計|空ディレクトリ|空になるディレクトリ') {
-        return
-    }
     if ($Line -notmatch '^(?<path>.*)\s{2,}(?<total>\d+)\s+件\s+(?<nonmid>\d+)\s+件\s+(?<mid>\d+)\s+件\s+(?<dirs>\d+)\s+件(?<note>.*)$') {
         return
     }
@@ -2511,7 +2517,7 @@ function New-ExportOptions {
         $map['DeleteFiles'] = $false
         $map['DeleteDirs'] = $false
     }
-    foreach ($skipItem in @($SkipSheets)) {
+    foreach ($skipItem in ($SkipSheets -split ',')) {
         if ([string]::IsNullOrWhiteSpace([string]$skipItem)) {
             continue
         }
@@ -2689,7 +2695,7 @@ function Get-CleanupReportPreview {
     if (-not (Test-Path -LiteralPath $Path -PathType Leaf)) {
         throw "入力ファイルが見つかりません: $Path"
     }
-    $fullPath = [System.IO.Path]::GetFullPath($Path)
+    $fullPath = Resolve-ReportFilePath $Path
     $fileInfo = New-Object System.IO.FileInfo $fullPath
     $depthAll = @{}
     $depthDirs = @{}
@@ -3094,7 +3100,8 @@ function ConvertFrom-CleanupReportText {
         [switch]$SkipInventoryEntries,
         $ProgressState = $null,
         [int]$ProgressStartPercent = 0,
-        [int]$ProgressEndPercent = 15
+        [int]$ProgressEndPercent = 15,
+        [ref]$InventoryIndex
     )
     Set-StrictMode -Version 2.0
     $report = New-CleanupReport
@@ -3121,7 +3128,7 @@ function ConvertFrom-CleanupReportText {
     $sizeText = ''
     if (-not [string]::IsNullOrEmpty($Path)) {
         $utf8 = New-Object System.Text.UTF8Encoding $false
-        $reader = New-Object System.IO.StreamReader ($Path, $utf8, $true, 65536)
+        $reader = New-Object System.IO.StreamReader ((Resolve-ReportFilePath $Path), $utf8, $true, 65536)
         $stream = $reader.BaseStream
         $totalUnits = [int64]$stream.Length
         $sizeText = Format-ByteSize $totalUnits
@@ -3261,6 +3268,12 @@ function ConvertFrom-CleanupReportText {
         [void]$report.ParseNotes.Add("構造一覧の行は深さ $depthLimit までです。ディレクトリサイズは配下のファイルとシンボリックリンクの見かけサイズの合計ですが、構造に基づく件数、削除見込のサイズ、保持の内訳、ファイルの上位・年齢の分析は、深さ $depthLimit までの行だけが対象です。削除対象一覧は深さ制限されていません。")
     }
     Add-CleanupWarnings -Report $report
+    # 分析と削除対象シートで同じパス索引を使う。単独解析ではレポートに索引を保持しない。
+    $index = $null
+    if ($null -ne $InventoryIndex) {
+        $index = Get-InventoryIndex $report
+        $InventoryIndex.Value = $index
+    }
     if ($SkipAnalytics) {
         if ($ShowProgress -or $null -ne $ProgressState) {
             Write-ConvertProgress -Message '解析完了（詳細分析はスキップ設定のため省略しました）。' -Percent $ProgressEndPercent -ProgressState $ProgressState
@@ -3270,7 +3283,7 @@ function ConvertFrom-CleanupReportText {
     if ($ShowProgress -or $null -ne $ProgressState) {
         Write-ConvertProgress -Message '解析完了。集計・分析を行っています...' -Percent $parseEnd -ProgressState $ProgressState
     }
-    $report.Analytics = Get-CleanupAnalytics -Report $report
+    $report.Analytics = Get-CleanupAnalytics -Report $report -InventoryIndex $index
     Assert-NotCancelled -ProgressState $ProgressState
     $warningList = New-Object System.Collections.Generic.List[string]
     foreach ($warning in @($report.Warnings)) {
@@ -4201,10 +4214,11 @@ function Test-UnixPathWithin {
 function Get-CurrentTargetPath {
     param($Link)
     $target = [string]$Link.Target
-    if ($target -match '^(.*)\s+\((循環シンボリックリンク|リンク先が存在しません|解決不可)') {
-        $target = $Matches[1].Trim()
+    if ($target -match '(?s)^(.*) \((循環シンボリックリンク|リンク先が存在しません|解決不可)') {
+        return $Matches[1]
     }
-    return $target.Trim()
+    # 末尾の空白や TSV から復元した改行も Linux のファイル名の一部。
+    return $target
 }
 
 function Get-OuterProtectedTargets {
@@ -4231,6 +4245,7 @@ function Get-OuterProtectedTargets {
         if ([string]::IsNullOrEmpty($target)) {
             continue
         }
+        if ($target.Length -gt 1) { $target = $target.TrimEnd('/') }
         $coversBase = $false
         if ($target -ceq '/') {
             $coversBase = $true
@@ -4270,12 +4285,12 @@ function Get-OuterProtectedTargets {
         if ([string]::IsNullOrEmpty([string]$target)) {
             continue
         }
-        $covered = $false
-        foreach ($parent in $outer) {
-            if (Test-UnixPathWithin -Child $target -Parent $parent) {
-                $covered = $true
-                break
-            }
+        # 全組み合わせを比較せず、区切り位置ごとに親パスを集合から検索する。
+        $covered = ($target -cne '/' -and $seenTargets.Contains('/'))
+        $slash = $target.LastIndexOf('/')
+        while (-not $covered -and $slash -gt 0) {
+            $covered = $seenTargets.Contains($target.Substring(0, $slash))
+            $slash = $target.LastIndexOf('/', $slash - 1)
         }
         if ($covered) {
             $skipped++
@@ -6729,11 +6744,9 @@ function Close-ExcelInstance {
             $process = Get-Process -Id $id -ErrorAction SilentlyContinue
             if ($null -eq $process) { continue }
             if ($process.ProcessName -ne 'EXCEL') { continue }
-            if ($null -ne $SpawnedStartTimes -and $SpawnedStartTimes.ContainsKey($id)) {
-                $sameProc = $false
-                try { $sameProc = ($process.StartTime -eq $SpawnedStartTimes[$id]) } catch { $sameProc = $false }
-                if (-not $sameProc) { continue }
-            }
+            if ($null -eq $SpawnedStartTimes -or -not $SpawnedStartTimes.ContainsKey($id)) { continue }
+            try { $sameProc = ($process.StartTime -eq $SpawnedStartTimes[$id]) } catch { $sameProc = $false }
+            if (-not $sameProc) { continue }
             if (-not $process.HasExited) {
                 try { [void]$process.WaitForExit(400) } catch {}
             }
@@ -6771,20 +6784,21 @@ function Export-CleanupReportToExcel {
     if ($selectedDefs.Count -eq 0) {
         throw '出力するシートを1つ以上選択してください。'
     }
-    $inputFull = [System.IO.Path]::GetFullPath($InputFile)
+    $inputFull = Resolve-ReportFilePath $InputFile
     if ([string]::IsNullOrWhiteSpace($OutputFile)) {
         $directory = [System.IO.Path]::GetDirectoryName($inputFull)
         $baseName = [System.IO.Path]::GetFileNameWithoutExtension($inputFull)
         $OutputFile = Join-Path $directory ($baseName + '.xlsx')
     }
-    $outputFull = [System.IO.Path]::GetFullPath($OutputFile)
+    $outputFull = Resolve-ReportFilePath $OutputFile
+    if (Test-Path -LiteralPath $outputFull -PathType Container) {
+        throw "出力先がフォルダです。xlsx ファイル名まで指定してください: $outputFull"
+    }
     if ($outputFull -eq $inputFull) {
         throw '出力ファイルが入力ファイルと同じです。別のパスを指定してください。'
     }
     $outputDirectory = [System.IO.Path]::GetDirectoryName($outputFull)
-    if (-not (Test-Path -LiteralPath $outputDirectory)) {
-        New-Item -ItemType Directory -Path $outputDirectory -Force | Out-Null
-    }
+    [void][System.IO.Directory]::CreateDirectory($outputDirectory)
 
     Assert-NotCancelled -ProgressState $ProgressState
     $modeText = '高速処理 (C#) を使用'
@@ -6799,11 +6813,16 @@ function Export-CleanupReportToExcel {
         (-not [bool]$Options.IncludeSheets['DeleteFiles']) -and
         (-not [bool]$Options.IncludeSheets['DeleteDirs'])
     )
+    $sharedInventoryIndex = $null
+    $indexParams = @{}
+    if ($Options.IncludeSheets['DeleteFiles'] -or $Options.IncludeSheets['DeleteDirs']) {
+        $indexParams.InventoryIndex = [ref]$sharedInventoryIndex
+    }
     $parseEndPercent = 18
     # ファイル全体を文字列にせず 1 行ずつ読む (大きなレポートでもメモリを抑える)
     $report = ConvertFrom-CleanupReportText -Path $inputFull -ShowProgress `
         -SkipAnalytics:([bool]$Options.SkipAnalytics) `
-        -SkipInventoryEntries:$skipInventory `
+        -SkipInventoryEntries:$skipInventory @indexParams `
         -ProgressState $ProgressState -ProgressStartPercent 2 -ProgressEndPercent $parseEndPercent
 
     $treeCountForSheet = 0
@@ -6857,11 +6876,6 @@ function Export-CleanupReportToExcel {
     }
     if ($weightTotal -le 0.0) { $weightTotal = 1.0 }
 
-    $sharedInventoryIndex = $null
-    if (([bool]$Options.IncludeSheets['DeleteFiles'] -or [bool]$Options.IncludeSheets['DeleteDirs']) -and $report.InventoryEntries.Count -gt 0) {
-        $sharedInventoryIndex = Get-InventoryIndex $report
-    }
-
     $before = Get-ExcelProcessIds
     $excel = $null
     $workbook = $null
@@ -6899,14 +6913,8 @@ function Export-CleanupReportToExcel {
             }
         }
         else {
-            Start-Sleep -Milliseconds 150
-            $after = Get-ExcelProcessIds
-            foreach ($id in @($after.Keys)) {
-                if (-not $before.ContainsKey($id)) {
-                    $spawnedIds += [int]$id
-                }
-            }
-            $spawned = ($spawnedIds.Count -gt 0)
+            # PID を特定できないとき、同時に起動した別の Excel は強制終了しない。
+            $spawned = ($before.Count -eq 0 -and $excel.Workbooks.Count -eq 0)
         }
         foreach ($sid in $spawnedIds) {
             $sp = Get-Process -Id $sid -ErrorAction SilentlyContinue
@@ -7051,16 +7059,23 @@ function Export-CleanupReportToExcel {
         $workbook.SaveAs($tempOutputFull, 51)
         $workbook.Close($false)
         $workbook = $null
-        if (Test-Path -LiteralPath $outputFull) {
+        Assert-NotCancelled -ProgressState $ProgressState
+        if ([System.IO.File]::Exists($outputFull)) {
+            # PowerShell の $null は空文字に変換されるため、バックアップなしを明示する。
             try {
-                [System.IO.File]::Replace($tempOutputFull, $outputFull, $null)
+                [System.IO.File]::Replace($tempOutputFull, $outputFull, [NullString]::Value)
             }
-            catch {
-                Move-Item -LiteralPath $tempOutputFull -Destination $outputFull -Force
+            catch [System.UnauthorizedAccessException] {
+                # ACL の再設定が許可されない場合も、所有者・グループ・アクセス権が
+                # 既に一致する場合に限り、メタデータの結合を必須にせず置換する。
+                $existingAcl = (Get-Acl -LiteralPath $outputFull -ErrorAction Stop).Sddl
+                $tempAcl = (Get-Acl -LiteralPath $tempOutputFull -ErrorAction Stop).Sddl
+                if ([string]::IsNullOrEmpty($existingAcl) -or $existingAcl -cne $tempAcl) { throw }
+                [System.IO.File]::Replace($tempOutputFull, $outputFull, [NullString]::Value, $true)
             }
         }
         else {
-            Move-Item -LiteralPath $tempOutputFull -Destination $outputFull -Force
+            [System.IO.File]::Move($tempOutputFull, $outputFull)
         }
         $tempOutputFull = ''
         Write-ConvertProgress -Message "Excelブックの出力が完了しました: $outputFull" -Percent 100 -ProgressState $ProgressState
@@ -7899,7 +7914,7 @@ function New-CleanupReportDialog {
         }
         $fullPath = ''
         try {
-            $fullPath = [System.IO.Path]::GetFullPath($cleanPath)
+            $fullPath = Resolve-ReportFilePath $cleanPath
         }
         catch {
             $d.State.IsScanning = $false
@@ -8047,7 +8062,7 @@ function New-CleanupReportDialog {
                 }
                 return
             }
-            $inputPath = [System.IO.Path]::GetFullPath($inputPath)
+            $inputPath = Resolve-ReportFilePath $inputPath
             if ([string]::IsNullOrWhiteSpace($outputPath)) {
                 $dir = [System.IO.Path]::GetDirectoryName($inputPath)
                 $base = [System.IO.Path]::GetFileNameWithoutExtension($inputPath)
@@ -8055,7 +8070,7 @@ function New-CleanupReportDialog {
                 $d.TxtOutput.Text = $outputPath
             }
             else {
-                $outputPath = [System.IO.Path]::GetFullPath($outputPath)
+                $outputPath = Resolve-ReportFilePath $outputPath
             }
         }
         catch {
@@ -8733,7 +8748,7 @@ if ($MyInvocation.InvocationName -ne '.') {
             if (-not (Test-Path -LiteralPath $InputFile -PathType Leaf)) {
                 throw "入力ファイルが見つかりません: $InputFile"
             }
-            $parsed = ConvertFrom-CleanupReportText -Path ([System.IO.Path]::GetFullPath($InputFile)) -SkipAnalytics:([bool]$SkipAnalytics)
+            $parsed = ConvertFrom-CleanupReportText -Path $InputFile -SkipAnalytics:([bool]$SkipAnalytics)
             Write-Output ('サービス行: {0}' -f $parsed.InventoryServices.Count)
             Write-Output ('構造行: {0}' -f $parsed.InventoryEntries.Count)
             Write-Output ('削除対象ファイル: {0}' -f $parsed.DeleteFiles.Count)

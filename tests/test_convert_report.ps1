@@ -1,5 +1,8 @@
 ﻿#Requires -Version 5.1
 # Convert-CleanupReportToExcel.ps1 の読み取りと Excel 書式を検証する。
+param([switch]$UnitOnly)
+
+if ($UnitOnly) { Write-Host '[SKIP] -UnitOnly のため WSL・Excel・ダイアログの統合テストは省略します。' }
 $ErrorActionPreference = 'Stop'
 
 $script:PassCount = 0
@@ -468,6 +471,8 @@ function ConvertTo-WslPath {
     return "/mnt/$drive$rest"
 }
 
+$utf8 = New-Object System.Text.UTF8Encoding $false
+if (-not $UnitOnly) {
 $wsl = Get-Command wsl.exe -ErrorAction SilentlyContinue
 if ($null -ne $wsl) {
     $tempRoot = Join-Path $env:TEMP ('cleanup-contract-' + [guid]::NewGuid().ToString('N'))
@@ -525,7 +530,6 @@ function Get-SpawnedExcelIds {
 $beforeExcel = @(Get-Process -Name excel -ErrorAction SilentlyContinue | ForEach-Object { $_.Id })
 $xlsx = Join-Path $env:TEMP ('cleanup-report-' + [guid]::NewGuid().ToString('N') + '.xlsx')
 $fixturePath = Join-Path $env:TEMP ('cleanup-report-' + [guid]::NewGuid().ToString('N') + '.txt')
-$utf8 = New-Object System.Text.UTF8Encoding $false
 [System.IO.File]::WriteAllText($fixturePath, $fixture, $utf8)
 
 $excel = $null
@@ -724,6 +728,46 @@ finally {
         }
     }
 }
+}
+
+$skipNames = New-ExportOptions -SkipSheets @('Tree, 分析', 'Disk')
+Assert-True (-not ($skipNames.IncludeSheets.Tree -or $skipNames.IncludeSheets.Analysis -or $skipNames.IncludeSheets.Disk)) 'SkipSheets はカンマ区切りと配列を併用できる'
+
+$oddPaths = @'
+[検出された current シンボリックリンク (除外対象)]
+  /logs/current -> /logs/gen\n
+  /logs/a/current -> /logs/gen\n/child
+  /logs/b/current -> /logs/gen\n/child/deep
+  /logs/c/current -> /logs/gen2
+[サービス別 削除対象件数]
+/logs/対象ディレクトリ/front/logs/intra-web  1 件  1 件  0 件  0 件
+INVENTORY_TSV_BEGIN
+H	base_dir	/logs
+E	-	-	D	/logs/gen\n		0	21	2026-01-02 00:00:00	1
+E	-	-	D	/logs/gen2		0	8	2026-01-02 00:00:00	1
+E	-	-	D	/logs/gen		0	50	2026-01-02 00:00:00	1
+E	-	-	F	/logs/badsize		-1	1	2026-01-02 00:00:00	1
+E	-	-	F	/logs/badagg		0	-1	2026-01-02 00:00:00	1
+E	-	-	F	/logs/baddepth		0	0	2026-01-02 00:00:00	-1
+E	-	-	F	/logs/huge		0	0	2026-01-02 00:00:00	2147483647
+INVENTORY_TSV_END
+'@
+try {
+    foreach ($fallback in @($false, $true)) {
+        Initialize-ReportFast -ForcePowerShell:$fallback
+        $parsedIndex = $null
+        $odd = ConvertFrom-CleanupReportText -Text $oddPaths -InventoryIndex ([ref]$parsedIndex)
+        Assert-Equal $odd.InventoryEntries.Count 3 "負のサイズや不正な深さを読み飛ばす (PS=$fallback)"
+        Assert-Equal $odd.Analytics.ProtectedBytes 29 "末尾改行を持つ保護先は別パス (PS=$fallback)"
+        Assert-Equal $odd.Analytics.ProtectedNestedSkipped 2 "多段の親子関係を検出 (PS=$fallback)"
+        Assert-Equal $odd.ServiceSummaries.Count 1 "見出しと同じ文字を含むサービスパスも集計 (PS=$fallback)"
+        Assert-True ([object]::ReferenceEquals($parsedIndex["/logs/gen`n"], $odd.InventoryEntries[0])) "解析時の索引を出力に再利用できる (PS=$fallback)"
+        Assert-True (([string]($odd.Warnings -join ' ')).Contains('4 行')) "不正な構造行を警告する (PS=$fallback)"
+    }
+}
+finally {
+    Initialize-ReportFast
+}
 
 # --- オプション・プレビュー・処理時間予定・スキップ出力・ダイアログ機能の検証 ---
 $defaultOpts = New-ExportOptions
@@ -762,6 +806,20 @@ $previewLimitedFile = Join-Path $env:TEMP ('cleanup-preview-lim-' + [guid]::NewG
 try {
     [System.IO.File]::WriteAllText($previewFile, $fixture, $utf8)
     [System.IO.File]::WriteAllText($previewLimitedFile, $limitedFixture, $utf8)
+    Push-Location -LiteralPath $env:TEMP
+    try {
+        $relative = [IO.Path]::GetFileName($previewFile)
+        Assert-Equal (Get-CleanupReportPreview -Path $relative).Path $previewFile 'プレビューは PowerShell の現在位置から読み取る'
+        Assert-Equal (ConvertFrom-CleanupReportText -Path $relative).InventoryEntries.Count $report.InventoryEntries.Count '解析でも相対パスを解決する'
+        Assert-Equal (Resolve-ReportFilePath 'dest[1].xlsx') (Join-Path $env:TEMP 'dest[1].xlsx') '未作成の出力先も現在位置を基準に解決する'
+        $dirRejected = $false
+        try { [void](Export-CleanupReportToExcel -InputFile $relative -OutputFile $env:TEMP) }
+        catch { $dirRejected = ($_.Exception.Message -match 'フォルダ') }
+        Assert-True $dirRejected 'フォルダへの出力は Excel 起動前に拒否する'
+    }
+    finally {
+        Pop-Location
+    }
     $prev = Get-CleanupReportPreview -Path $previewFile
     Assert-Equal ([int]$prev.InventoryEntryCount) 5 'プレビューの構造行数'
     Assert-Equal ([int]$prev.InventoryDirCount) 2 'プレビューのディレクトリ行数'
@@ -859,6 +917,7 @@ try {
     Assert-True $cancelledCaught 'CancelRequested=true で OperationCanceledException を送出'
     Assert-True (-not (Test-Path -LiteralPath $cancelOut)) 'キャンセル時は xlsx を作成しない'
 
+    if (-not $UnitOnly) {
     # カスタムオプション (階層制限 + ディレクトリのみ + 印刷設定・書式スキップ) の Excel 出力検証
     $filteredXlsx = Join-Path $env:TEMP ('cleanup-filtered-' + [guid]::NewGuid().ToString('N') + '.xlsx')
     $skippedXlsx = Join-Path $env:TEMP ('cleanup-skipped-' + [guid]::NewGuid().ToString('N') + '.xlsx')
@@ -1039,6 +1098,7 @@ try {
                 Stop-Process -Id $proc.Id -Force -ErrorAction SilentlyContinue
             }
         }
+    }
     }
 }
 finally {
@@ -1389,6 +1449,7 @@ $rfQualityWarnCount = @($rfParsed.Warnings | Where-Object { $_ -like 'データ�
 Assert-True ($rfQualityWarnCount -gt 0 -and $rfQualityWarnCount -lt $rfParsed.Analytics.QualityNotes.Count) '概要のデータ品質警告は種類別に集約される'
 Assert-True ([bool]$rfParsed.Analytics.DuBeforeApproximate) '概算注記を検出する'
 
+if (-not $UnitOnly) {
 $rfDepth4Fixture = $reportFixesFixture -replace 'H\tmax_depth\tunlimited', "H`tmax_depth`t4"
 
 $rfTxt1 = Join-Path $env:TEMP ('cleanup-rf1-' + [guid]::NewGuid().ToString('N') + '.txt')
@@ -1548,6 +1609,7 @@ finally {
         }
     }
 }
+}
 
 # Phase 2 ユニット回帰テスト (純粋関数・パーサ・分析・プレビュー・結果シート・旧形式E16)
 Assert-Equal (ConvertFrom-TsvEscaped '\T\N\R\t\n\r\\') ("\T\N\R`t`n`r\") 'ConvertFrom-TsvEscaped は大文字 \T \N \R を誤変換しない'
@@ -1638,6 +1700,7 @@ try {
     Assert-True $caughtCancel2 '既存出力ファイルがあってもキャンセル時は例外送出'
     Assert-Equal ([System.IO.File]::ReadAllText($p2Xlsx, $utf8NoBom2)) 'ORIGINAL-SENTINEL' 'キャンセル時に既存出力ファイルを破壊しない'
 
+    if (-not $UnitOnly) {
     # 旧形式レポート (構造一覧なし) + 未集計チャンク + 別FS未走査の Excel 出力検証
     [void](Export-CleanupReportToExcel -InputFile $p2Txt -OutputFile $p2Xlsx -Options (New-ExportOptions -SkipPageSetup $true -SkipSheets @('ディレクトリ構造', 'ディスク容量', '削除対象ファイル', '削除対象ディレクトリ', 'currentリンク')))
     $p2OpenBefore = @(Get-Process -Name excel -ErrorAction SilentlyContinue | ForEach-Object { $_.Id })
@@ -1668,6 +1731,7 @@ try {
     Assert-True $foundUncountedRow '削除結果シートに未集計チャンク行が出力される'
     $p2Wb.Close($false)
     $p2Wb = $null
+    }
 }
 catch {
     Write-Fail ('Phase 2 Excel検証で例外: ' + $_.Exception.Message)
