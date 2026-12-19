@@ -234,11 +234,19 @@ try {
     Assert-Equal $LASTEXITCODE 0 'ps1 は b64 ファイルから復元できる'
     $restored = [System.IO.File]::ReadAllBytes($tempTtl)
     Assert-True (Test-SameBytesLocal -Left $restored -Right $original) 'ps1 の書き出しはバイト一致する'
-    $aclBefore = (Get-Acl -LiteralPath $tempTtl).Sddl
+    # File.Replace (ReplaceFile) は継承された ACE を明示的な ACE として写すことがあり、
+    # SDDL の文字列は環境 (GitHub Actions の Windows など) で変わる。所有者・グループと、
+    # 実際に効くアクセス権 (主体・権限・許可/拒否の組) が同じかで比べる。
+    function Get-EffectiveAclKey([string]$LiteralPath) {
+        $acl = Get-Acl -LiteralPath $LiteralPath
+        $rules = @($acl.Access | ForEach-Object { '{0}|{1}|{2}' -f $_.IdentityReference.Value, [int]$_.FileSystemRights, $_.AccessControlType } | Sort-Object -Unique)
+        return ('O=' + $acl.Owner + ';G=' + $acl.Group + ';' + ($rules -join ';'))
+    }
+    $aclBefore = Get-EffectiveAclKey $tempTtl
     [IO.File]::WriteAllText($tempTtl, 'previous')
     Write-FetchCleanupReportTtl -Bytes $decoded.Bytes -Path $tempTtl
     Assert-True (Test-SameBytesLocal -Left ([IO.File]::ReadAllBytes($tempTtl)) -Right $original) '既存ファイルも元のバイト列で置き換える'
-    Assert-Equal ((Get-Acl -LiteralPath $tempTtl).Sddl) $aclBefore '上書き時に元のアクセス権を維持する'
+    Assert-Equal (Get-EffectiveAclKey $tempTtl) $aclBefore '上書き時に元のアクセス権を維持する'
     $lock = [IO.File]::Open($tempTtl, 'Open', 'Read', 'None')
     $lockedFailed = $false
     try { Write-FetchCleanupReportTtl -Bytes ([byte[]](1, 2)) -Path $tempTtl }
