@@ -238,7 +238,7 @@ try {
     [IO.File]::WriteAllText($tempTtl, 'previous')
     Write-FetchCleanupReportTtl -Bytes $decoded.Bytes -Path $tempTtl
     Assert-True (Test-SameBytesLocal -Left ([IO.File]::ReadAllBytes($tempTtl)) -Right $original) '既存ファイルも元のバイト列で置き換える'
-    Assert-Equal ((Get-Acl -LiteralPath $tempTtl).Sddl -ceq $aclBefore) $true '上書き時に元のアクセス権を維持する'
+    Assert-Equal ((Get-Acl -LiteralPath $tempTtl).Sddl) $aclBefore '上書き時に元のアクセス権を維持する'
     $lock = [IO.File]::Open($tempTtl, 'Open', 'Read', 'None')
     $lockedFailed = $false
     try { Write-FetchCleanupReportTtl -Bytes ([byte[]](1, 2)) -Path $tempTtl }
