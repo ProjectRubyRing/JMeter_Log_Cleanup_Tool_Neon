@@ -1,9 +1,9 @@
 name: CI
 
+# 同じリポジトリのブランチは push で実行する (プルリクエストにも結果が表示される)
 on:
   push:
-    branches: [main]
-  pull_request:
+  workflow_dispatch:
 
 permissions:
   contents: read
