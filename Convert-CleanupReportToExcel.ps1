@@ -5006,7 +5006,7 @@ function New-CleanupFindings {
         $status = [string]$Report.Deletion.Status
     }
     if ($status -match 'キャンセル') {
-        [void]$lines.Add('削除はキャンセルされ、ファイルは消していません。')
+        [void]$lines.Add('削除はキャンセルされたため、ファイルは削除していません。')
     }
     elseif ($status -match '中断') {
         $duringDeletion = ($status -match '削除の途中') -or (-not [string]::IsNullOrWhiteSpace([string]$Report.Deletion.UncountedChunk)) -or ($null -ne $Report.Deletion.FilesDeleted) -or ($null -ne $Report.Deletion.DirsDeleted)
@@ -5026,7 +5026,7 @@ function New-CleanupFindings {
             [void]$lines.Add($intMsg)
         }
         else {
-            [void]$lines.Add('削除を始める前に中断されました。ファイルは消していません。')
+            [void]$lines.Add('削除を始める前に中断されたため、ファイルは削除していません。')
         }
     }
     elseif ($mode -match 'レポート出力のみ' -or $status -match 'レポート出力のみ') {
@@ -5036,7 +5036,7 @@ function New-CleanupFindings {
         [void]$lines.Add('削除対象はなく、削除は実行していません。')
     }
     elseif ($Analytics.DeletionExecuted) {
-        [void]$lines.Add('削除は実行されています。')
+        [void]$lines.Add('削除を実行済みです。')
     }
     elseif ($mode -match '確認後に削除') {
         [void]$lines.Add('確認のあと削除するモードです。この一覧は削除前のものです。')
@@ -5074,7 +5074,7 @@ function New-CleanupFindings {
         [void]$lines.Add('削除対象のディレクトリはありません。')
     }
     else {
-        [void]$lines.Add("削除対象のディレクトリは $($Analytics.ReclaimDirCount) 件です。配下の集計はファイルと二重になるため削除見込に足していません。ここは件数だけです。")
+        [void]$lines.Add("削除対象のディレクトリは $($Analytics.ReclaimDirCount) 件です。ディレクトリ配下のサイズは削除対象ファイルと重なるため、削除見込には含めず件数だけを示しています。")
     }
 
     if ($null -ne $Report.Deletion.FilesDeleted) {
@@ -5139,7 +5139,7 @@ function New-CleanupFindings {
         [void]$lines.Add("更新日時が一番古いファイルは $fullPath で、$($Analytics.OldestFile.Mtime) です。")
     }
     if ($null -ne $Analytics.HeaviestAge) {
-        [void]$lines.Add("削除見込が最も多い経過は $($Analytics.HeaviestAge.Name) で、$(Format-ByteSizeJa $Analytics.HeaviestAge.DeleteBytes)です。")
+        [void]$lines.Add("経過日数別では、削除見込が最も多いのは「$($Analytics.HeaviestAge.Name)」で、$(Format-ByteSizeJa $Analytics.HeaviestAge.DeleteBytes)です。")
     }
     if ($Report.CurrentLinks.Count -gt 0) {
         $warnLinks = 0
@@ -5149,9 +5149,9 @@ function New-CleanupFindings {
         [void]$lines.Add("current リンクは $($Report.CurrentLinks.Count) 件です。そのうち注意が必要なものは $warnLinks 件です。")
     }
     if ($null -ne $Analytics.ProtectedBytes) {
-        $protectedSentence = "警告のない current リンク先ディレクトリの配下全体（基準日以降も含む）で、サイズが分かるものは $(Format-ByteSizeJa $Analytics.ProtectedBytes)です。入れ子のリンク先は外側のディレクトリサイズだけを足しています。"
+        $protectedSentence = "current で保護しているリンク先ディレクトリ（警告のあるものを除く）の配下は、基準日以降の分も含めて $(Format-ByteSizeJa $Analytics.ProtectedBytes)です（サイズが分かるものだけ）。リンク先が入れ子のときは、外側のディレクトリだけを数えています。"
         if ([int]$Analytics.ProtectedNestedSkipped -gt 0) {
-            $protectedSentence += "内側として除外したリンク先は $($Analytics.ProtectedNestedSkipped) 件です。"
+            $protectedSentence += "内側にあるため数えなかったリンク先は $($Analytics.ProtectedNestedSkipped) 件です。"
         }
         [void]$lines.Add($protectedSentence)
     }
@@ -5189,14 +5189,14 @@ function New-CleanupFindings {
         $candSentence += "。基準日以降のため残すもの（8サービスの配下か、current の保護対象に限る）は $($retention.FreshCount) 件、$(Format-ByteSizeJa $retention.FreshBytes)です。"
         [void]$lines.Add($candSentence)
         if ([int]$retention.ProtectedOldCount -gt 0) {
-            $keep = "current の保護で残る、基準日より前のファイルとリンクだけは $($retention.ProtectedOldCount) 件、$(Format-ByteSizeJa $retention.ProtectedOldBytes)です。削除見込には含まれません。"
+            $keep = "current の保護により残す、基準日より前のファイルとリンクは $($retention.ProtectedOldCount) 件、$(Format-ByteSizeJa $retention.ProtectedOldBytes)です。削除見込には含まれません。"
             if ([int64]$retention.ProtectedOldBytes -gt [int64]$Analytics.ReclaimFileBytes) {
                 $keep += "保護で残る古いデータの方が削除見込より大きいので、残している世代が想定どおりか確認してください。"
             }
             [void]$lines.Add($keep)
         }
         else {
-            [void]$lines.Add('current の保護で残っている、基準日より前のファイルとリンクだけは 0 件です。')
+            [void]$lines.Add('current の保護により残す、基準日より前のファイルとリンクはありません。')
         }
         if ([int]$retention.IntermediateLinkCount -gt 0) {
             [void]$lines.Add("多段 current リンクの途中にあるリンク自身で基準日より前のものは $($retention.IntermediateLinkCount) 件、$(Format-ByteSizeJa $retention.IntermediateLinkBytes)です（最終リンク先の配下は current の保護に含まれます）。")
@@ -5253,7 +5253,7 @@ function New-CleanupFindings {
     }
     [void]$lines.Add('サイズはファイルとシンボリックリンクの見かけバイト数です。リンク先は辿っていません。ディレクトリ自身のメタデータサイズはディレクトリサイズの合計に含めていません。削除見込には、削除対象のファイルとリンク自身のサイズだけを入れ、ディレクトリ配下の集計は入れていません。')
     [void]$lines.Add('これは抽出した標本ではなく、レポートに含まれる範囲の全件です。信頼区間は付けていません。')
-    [void]$lines.Add('df の使用率と du の使用量は、集計の単位が違うため同じ量としては比較できません。')
+    [void]$lines.Add('df の使用率はファイルシステム全体、du の使用量は対象ディレクトリだけの値です。範囲が違うため、そのまま比べることはできません。')
 
     $mismatch = 0
     foreach ($row in $Analytics.Consistency) {

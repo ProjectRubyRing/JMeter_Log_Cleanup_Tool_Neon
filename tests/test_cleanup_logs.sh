@@ -654,7 +654,7 @@ run_test_8_inventory_sizes() {
   declare -A ENTRY_MTIME=()
   declare -A SERVICE_EXISTS=()
   declare -A SERVICE_BYTES=()
-  local in_block=0 line fields_line
+  local in_block=0 line
   while IFS= read -r line || [[ -n "$line" ]]; do
     if [[ "$line" == "INVENTORY_TSV_BEGIN" ]]; then
       in_block=1
@@ -2104,6 +2104,67 @@ run_test_41_newline_base() {
 }
 
 # ==============================================================================
+# Test 42: 確認応答の前後の空白・CR と大文字小文字
+# ==============================================================================
+run_test_42_answer_normalization() {
+  printf '\n=== Test 42: 確認応答の正規化 (CR・空白・大文字小文字) ===\n'
+  local resp idx=0 base out_dir out
+  for resp in $'y\r' $'yes\r' ' y ' 'YeS' $'\ty'; do
+    idx=$(( idx + 1 ))
+    base="${TEST_ROOT}/t42_${idx}/logs"
+    out_dir="${TEST_ROOT}/t42_${idx}/out"
+    make_old_file "${base}/front/logs/intra-web/old.log" "${TWO_DAYS_AGO} 00:00:00"
+    out="$(printf '%s\n' "$resp" | bash "$TARGET_SCRIPT" -d "$base" -o "$out_dir" 2>/dev/null)" || true
+    assert_contains "$out" "削除処理を開始します" "Test42[${idx}]: 応答を削除の承認として扱う"
+    assert_not_exists "${base}/front/logs/intra-web/old.log" "Test42[${idx}]: 古いファイルを削除"
+  done
+  # y で始まるだけの語や n はキャンセルのまま
+  for resp in 'yy' 'no' $'n\r' 'y es'; do
+    idx=$(( idx + 1 ))
+    base="${TEST_ROOT}/t42_${idx}/logs"
+    out_dir="${TEST_ROOT}/t42_${idx}/out"
+    make_old_file "${base}/front/logs/intra-web/old.log" "${TWO_DAYS_AGO} 00:00:00"
+    out="$(printf '%s\n' "$resp" | bash "$TARGET_SCRIPT" -d "$base" -o "$out_dir" 2>/dev/null)" || true
+    assert_contains "$out" "削除をキャンセルしました" "Test42[${idx}]: y / yes 以外はキャンセル"
+    assert_exists "${base}/front/logs/intra-web/old.log" "Test42[${idx}]: キャンセル時は残す"
+  done
+}
+
+# ==============================================================================
+# Test 43: 構造一覧の属性とパスの読み取り (TAB・改行・空白・\ を含む名前)
+# 属性部とパスを別フィールドで読むため、名前の文字で属性がずれないことを確かめる。
+# ==============================================================================
+run_test_43_record_fields_with_special_names() {
+  printf '\n=== Test 43: 特殊文字を含む名前の属性読み取り ===\n'
+  local base="${TEST_ROOT}/t43/logs"
+  local out_dir="${TEST_ROOT}/t43/out"
+  local svc="${base}/back/logs/sf-api"
+  local report="${out_dir}/delete_target_list.txt"
+  local name
+  mkdir -p -- "${svc}/mid/d1"
+  for name in $'a\tb.log' $'c\nd.log' 'e\f.log' ' lead.log' 'trail.log ' $'\t' '12345'; do
+    printf '1234567' > "${svc}/${name}"
+    touch -d "${TWO_DAYS_AGO} 01:02:03" -- "${svc}/${name}"
+    printf '12' > "${svc}/mid/d1/${name}"
+    touch -d "${TODAY} 00:00:01" -- "${svc}/mid/d1/${name}"
+  done
+  bash "$TARGET_SCRIPT" -n -d "$base" -o "$out_dir" > /dev/null 2>&1
+  assert_file_contains "$report" $'E\tback\tsf-api\tF\t'"${svc}"$'/a\\tb.log\t\t7\t7\t'"${TWO_DAYS_AGO} 01:02:03"$'\t4' "Test43: TAB を含む名前の属性"
+  assert_file_contains "$report" $'E\tback\tsf-api\tF\t'"${svc}"$'/c\\nd.log\t\t7\t7\t' "Test43: 改行を含む名前の属性"
+  assert_file_contains "$report" $'E\tback\tsf-api\tF\t'"${svc}"$'/e\\\\f.log\t\t7\t7\t' "Test43: \\ を含む名前の属性"
+  assert_file_contains "$report" $'E\tback\tsf-api\tF\t'"${svc}"$'/\\t\t\t7\t7\t' "Test43: TAB だけの名前の属性"
+  assert_file_contains "$report" $'E\tback\tsf-api\tF\t'"${svc}"$'/ lead.log\t\t7\t7\t' "Test43: 先頭空白の名前"
+  assert_file_contains "$report" $'E\tback\tsf-api\tF\t'"${svc}"$'/trail.log \t\t7\t7\t' "Test43: 末尾空白の名前"
+  assert_file_contains "$report" $'E\tback\tsf-api\tF\t'"${svc}"$'/mid/d1/12345\t\t2\t2\t'"${TODAY} 00:00:01"$'\t6' "Test43: 数字だけの名前"
+  assert_file_contains "$report" '削除対象ファイル総数    : 7 件' "Test43: 古い 7 件だけを削除対象にする"
+  assert_file_contains "$report" '削除対象ディレクトリ総数: 0 件' "Test43: 本日更新のファイルがある mid ディレクトリは残す"
+  assert_file_contains "$report" $'H\tentry_count\t' "Test43: entry_count を書く"
+  local entries
+  entries="$(awk '/^INVENTORY_TSV_BEGIN$/ { f = 1; next } /^INVENTORY_TSV_END$/ { f = 0 } f && /^E\t/ { n++ } END { print n + 0 }' "$report")"
+  assert_file_contains "$report" $'H\tentry_count\t'"$entries" "Test43: entry_count と E 行数が一致"
+}
+
+# ==============================================================================
 # テスト実行
 # ==============================================================================
 run_test_1_full_e2e
@@ -2147,6 +2208,8 @@ run_test_38_replaced_entries
 run_test_39_newline_current
 run_test_40_recheck_failure
 run_test_41_newline_base
+run_test_42_answer_normalization
+run_test_43_record_fields_with_special_names
 
 printf '\n================================================================================\n'
 printf 'テスト結果サマリ: PASS=%d, FAIL=%d\n' "$PASS_COUNT" "$FAIL_COUNT"
