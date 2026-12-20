@@ -809,9 +809,12 @@ try {
     Push-Location -LiteralPath $env:TEMP
     try {
         $relative = [IO.Path]::GetFileName($previewFile)
-        Assert-Equal (Get-CleanupReportPreview -Path $relative).Path $previewFile 'プレビューは PowerShell の現在位置から読み取る'
+        # TEMP が 8.3 形式の短い名前 (例: RUNNER~1) でも、PowerShell の現在位置は長い名前になる。
+        # 期待値は現在位置を基準に作る。
+        $locationDir = (Get-Location).ProviderPath
+        Assert-Equal (Get-CleanupReportPreview -Path $relative).Path (Join-Path $locationDir $relative) 'プレビューは PowerShell の現在位置から読み取る'
         Assert-Equal (ConvertFrom-CleanupReportText -Path $relative).InventoryEntries.Count $report.InventoryEntries.Count '解析でも相対パスを解決する'
-        Assert-Equal (Resolve-ReportFilePath 'dest[1].xlsx') (Join-Path $env:TEMP 'dest[1].xlsx') '未作成の出力先も現在位置を基準に解決する'
+        Assert-Equal (Resolve-ReportFilePath 'dest[1].xlsx') (Join-Path $locationDir 'dest[1].xlsx') '未作成の出力先も現在位置を基準に解決する'
         $dirRejected = $false
         try { [void](Export-CleanupReportToExcel -InputFile $relative -OutputFile $env:TEMP) }
         catch { $dirRejected = ($_.Exception.Message -match 'フォルダ') }

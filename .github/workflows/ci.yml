@@ -1,0 +1,52 @@
+name: CI
+
+# 同じリポジトリのブランチは push で実行する (プルリクエストにも結果が表示される)
+on:
+  push:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  shell:
+    name: cleanup_logs.sh (bash / ShellCheck)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: 構文チェック
+        run: |
+          bash -n cleanup_logs.sh
+          bash -n tests/test_cleanup_logs.sh
+      - name: ShellCheck
+        run: shellcheck -S warning cleanup_logs.sh tests/test_cleanup_logs.sh
+      - name: テスト
+        run: bash tests/test_cleanup_logs.sh
+
+  windows:
+    name: Excel 変換・マクロ復元 (${{ matrix.shell }})
+    runs-on: windows-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        # powershell = Windows PowerShell 5.1、pwsh = PowerShell 7
+        include:
+          - shell: powershell
+            exe: powershell.exe
+          - shell: pwsh
+            exe: pwsh.exe
+    defaults:
+      run:
+        shell: ${{ matrix.shell }}
+    steps:
+      - uses: actions/checkout@v4
+      - name: バージョン
+        run: $PSVersionTable | Format-Table -AutoSize | Out-String -Width 200
+      - name: 変換スクリプトのテスト (Excel を使わない範囲)
+        run: |
+          & ${{ matrix.exe }} -NoProfile -Sta -ExecutionPolicy Bypass -File .\tests\test_convert_report.ps1 -UnitOnly
+          exit $LASTEXITCODE
+      - name: マクロ復元のテスト (クリップボード・Tera Term を使わない範囲)
+        run: |
+          & ${{ matrix.exe }} -NoProfile -Sta -ExecutionPolicy Bypass -File .\tests\test_restore_ttl.ps1 -UnitOnly
+          exit $LASTEXITCODE

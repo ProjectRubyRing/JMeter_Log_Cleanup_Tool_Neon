@@ -50,6 +50,7 @@ readonly TSV_SPECIAL_CHARS=$'\\\t\n\r'
 # スクリプト自身のパス解決
 # ------------------------------------------------------------------------------
 # コマンド置換は末尾の改行を削る。同名の別パスと取り違えないよう NUL まで読む。
+# shellcheck disable=SC2034 # nameref で呼び出し元の変数へ書き込む
 read_link_path() {
   local -n destination="$1"
   shift
@@ -797,6 +798,7 @@ split_path_components() {
 }
 
 # 物理パスが構造リンク先またはベース実パス配下なら、レポート出力用の論理パスへ読み替える
+# shellcheck disable=SC2034 # nameref で呼び出し元の変数へ書き込む
 real_to_display_path() {
   local p="$1"
   local -n display_path="$2"
@@ -1298,9 +1300,11 @@ collect_inventory_and_scan() {
   local base_prefix="${BASE_DIR%/}"
   local base_len=${#base_prefix}
   local rows="${WORK_DIR}/inventory.rows"
-  # 1 件につき 2 つの NUL 区切りフィールド:
-  # 「種別 TAB サイズ TAB 深さ TAB デバイス:inode TAB エポック時刻 TAB 更新日時 TAB パス」と「リンク先」
-  local fmt='%y\t%s\t%d\t%D:%i\t%T@\t%TY-%Tm-%Td %TH:%TM:%TS\t%p\0%l\0'
+  # 1 件につき 3 つの NUL 区切りフィールド:
+  # 「種別 TAB サイズ TAB 深さ TAB デバイス:inode TAB エポック時刻 TAB 更新日時」「パス」「リンク先」
+  # パスを別フィールドにすると、属性部は TAB を含まない値だけになるため read の IFS 分割で
+  # 一度に読める (長いパスを含む文字列を何度も切り出してコピーしない)。
+  local fmt='%y\t%s\t%d\t%D:%i\t%T@\t%TY-%Tm-%Td %TH:%TM:%TS\0%p\0%l\0'
 
   local -A slot_of=()
   local -a slot_tier=() slot_service=() slot_prefix=() slot_bytes=()
@@ -1411,7 +1415,7 @@ collect_inventory_and_scan() {
 
     find_cmd+=(-printf "$fmt")
     find_rc=0
-    run_with_record_progress "$raw" 2 'ディレクトリ構造を取得中' \
+    run_with_record_progress "$raw" 3 'ディレクトリ構造を取得中' \
       env LC_ALL="$ORIGINAL_LC_ALL" LC_NUMERIC=C "${find_cmd[@]}" || find_rc=$?
     if (( find_rc != 0 )); then
       any_find_rc=$find_rc
@@ -1421,7 +1425,7 @@ collect_inventory_and_scan() {
     fi
     entries_in_walk=0
     if [[ -s "$raw" ]]; then
-      entries_in_walk=$(( $(tr -cd '\0' < "$raw" | wc -c) / 2 ))
+      entries_in_walk=$(( $(tr -cd '\0' < "$raw" | wc -c) / 3 ))
     fi
     total_entries=$(( total_entries + entries_in_walk ))
   done
@@ -1432,7 +1436,7 @@ collect_inventory_and_scan() {
   local -A dir_kept_count=()
   local -A dir_del_count=()
   local -A parent_prot_cache=()
-  local rec ltarget ftype rest fsize fdepth file_id ftepoch fmtime fpath parent
+  local ltarget ftype fsize fdepth file_id ftepoch fmtime fpath parent
   local kind aggregate contrib etier eservice epath elink rel top rest_rel svc_name slot
   local mtime_sec p_real p_parent_real parent_prot kept_cnt del_cnt is_xdev
   local in_mid=0
@@ -1474,26 +1478,17 @@ collect_inventory_and_scan() {
     last_parent_prot=0
     last_parent_prot_known=0
 
-    while IFS= read -r -d "$walk_delim" rec && IFS= read -r -d "$walk_delim" ltarget; do
+    # 属性部の各値は空にならず TAB も含まない。パスとリンク先は TAB や改行を含んでもよいので
+    # IFS を空にして別に読む。
+    while IFS=$'\t' read -r -d "$walk_delim" ftype fsize fdepth file_id ftepoch fmtime &&
+      IFS= read -r -d "$walk_delim" fpath &&
+      IFS= read -r -d "$walk_delim" ltarget; do
       count=$(( count + 1 ))
       if (( (count & 4095) == 0 && SECONDS - last_progress >= PROGRESS_INTERVAL )); then
         progress "$(printf 'ファイルとシンボリックリンクのサイズを集計中: %d / %d 件 (経過 %d 秒)' "$count" "$total_entries" "$(( SECONDS - start_seconds ))")"
         last_progress=$SECONDS
       fi
 
-      # %y は 1 文字。続く数値・デバイス・時刻に TAB は含まれず、パスは最後なので TAB を含んでもよい
-      ftype="${rec:0:1}"
-      rest="${rec:2}"
-      fsize="${rest%%$'\t'*}"
-      rest="${rest#*$'\t'}"
-      fdepth="${rest%%$'\t'*}"
-      rest="${rest#*$'\t'}"
-      file_id="${rest%%$'\t'*}"
-      rest="${rest#*$'\t'}"
-      ftepoch="${rest%%$'\t'*}"
-      rest="${rest#*$'\t'}"
-      fmtime="${rest%%$'\t'*}"
-      fpath="${rest#*$'\t'}"
       fmtime="${fmtime%%.*}"
 
       if [[ -z "$fpath" || -z "$fsize" || "$fsize" == *[!0-9]* || -z "$fdepth" || "$fdepth" == *[!0-9]* ]]; then
@@ -2979,9 +2974,14 @@ main() {
   if ! read -r answer; then
     answer=""
   fi
+  # Windows で作った応答ファイルや一部の端末は末尾に CR を付ける。前後の空白・CR を除き、
+  # 大文字小文字を区別せずに y / yes を判定する (それ以外はこれまでどおりキャンセル)。
+  answer="${answer//$'\r'/}"
+  answer="${answer#"${answer%%[![:space:]]*}"}"
+  answer="${answer%"${answer##*[![:space:]]}"}"
 
-  case "$answer" in
-    y|Y|yes|YES|Yes)
+  case "${answer,,}" in
+    y|yes)
       printf '\n%s\n' "削除処理を開始します..."
       # || で受けると関数内でも errexit が無効になり、一覧の書き込み失敗後も削除が続く。
       execute_deletion
